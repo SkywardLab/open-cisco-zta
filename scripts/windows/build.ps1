@@ -82,7 +82,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $mingwBinutils 'dlltool.exe'))) {
 }
 if (Test-Path -LiteralPath (Join-Path $mingwBinutils 'dlltool.exe')) {
     $env:PATH = "$mingwBinutils;$env:PATH"
-    $env:RUSTFLAGS = (($env:RUSTFLAGS, "-Cdlltool=$(Join-Path $mingwBinutils 'dlltool.exe')") -join ' ').Trim()
+    $gcc = Join-Path $mingwBinutils 'x86_64-w64-mingw32-gcc.exe'
+    if (-not (Test-Path -LiteralPath $gcc)) { $gcc = Join-Path $mingwBinutils 'gcc.exe' }
+    $env:RUSTFLAGS = (($env:RUSTFLAGS, "-Cdlltool=$(Join-Path $mingwBinutils 'dlltool.exe')", "-Clinker=$gcc") -join ' ').Trim()
 }
 $rustcExe = Join-Path $cargoDir 'rustc.exe'
 $sysroot = (& $rustcExe --print sysroot 2>$null).Trim()
