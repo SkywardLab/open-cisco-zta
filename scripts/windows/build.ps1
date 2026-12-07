@@ -47,10 +47,14 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $sourceDir = Join-Path $WorkDir 'open-cisco-zta'
 if (-not (Test-Path -LiteralPath (Join-Path $sourceDir '.git'))) {
-    Invoke-Checked $GitExe @('clone', '--branch', $UpstreamTag, $RepoUrl, $sourceDir) 'git clone'
+    # Force LF before the checkout: Git for Windows defaults to CRLF, which
+    # makes LF patch context fail to apply.
+    Invoke-Checked $GitExe @('-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'clone', '--branch', $UpstreamTag, $RepoUrl, $sourceDir) 'git clone'
 }
 Invoke-Checked $GitExe @('-C', $sourceDir, 'config', 'core.autocrlf', 'false') 'git config autocrlf'
 Invoke-Checked $GitExe @('-C', $sourceDir, 'config', 'core.eol', 'lf') 'git config eol'
+Invoke-Checked $GitExe @('-C', $sourceDir, 'reset', '--hard', 'HEAD') 'git reset baseline'
+Invoke-Checked $GitExe @('-C', $sourceDir, 'clean', '-fd') 'git clean baseline'
 
 $actualCommit = (& $GitExe -C $sourceDir rev-parse HEAD 2>$null).Trim()
 if ($LASTEXITCODE -ne 0) { Fail 'Unable to read upstream commit' }
