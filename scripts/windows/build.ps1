@@ -24,13 +24,6 @@ function Fail([string]$Message) {
     throw $Message
 }
 
-function ConvertTo-MsysPath([string]$Path) {
-    $full = [IO.Path]::GetFullPath($Path)
-    if ($full -match '^([A-Za-z]):\\(.*)$') {
-        return '/' + $Matches[1].ToLowerInvariant() + '/' + ($Matches[2] -replace '\\', '/')
-    }
-    return ($full -replace '\\', '/')
-}
 
 function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
     & $Exe @Arguments
@@ -94,30 +87,24 @@ if (Test-Path -LiteralPath (Join-Path $mingwBinutils 'dlltool.exe')) {
     if (-not (Test-Path -LiteralPath $gcc)) { $gcc = Join-Path $mingwBinutils 'gcc.exe' }
     $env:RUSTFLAGS = (($env:RUSTFLAGS, "-Cdlltool=$(Join-Path $mingwBinutils 'dlltool.exe')", "-Clinker=$gcc") -join ' ').Trim()
 }
+$msysRoot = 'C:\src\tools\msys64'
+$msysBin = Join-Path $msysRoot 'usr\bin'
+$msysPerl = Join-Path $msysBin 'perl.exe'
+$msysMake = Join-Path $msysBin 'make.exe'
+if (-not (Test-Path -LiteralPath $msysPerl)) {
+    Fail "MSYS2 perl not found: $msysPerl (install with: pacman -S perl make)"
+}
+if (-not (Test-Path -LiteralPath $msysMake)) {
+    Fail "MSYS2 make not found: $msysMake (install with: pacman -S perl make)"
+}
+# OpenSSL's vendored build requires a Unix-path Perl with ExtUtils::MakeMaker
+# and GNU make. PortableGit's trimmed Perl provides neither, so use MSYS2.
+$env:PATH = "$msysBin;$env:PATH"
 $perlRoot = 'C:\src\tools\strawberry-perl'
 $perlExe = Join-Path $perlRoot 'perl\bin\perl.exe'
-$msysPerlBin = 'C:\src\tools\portablegit\usr\bin'
-$msysPerl = Join-Path $msysPerlBin 'perl.exe'
-if (Test-Path -LiteralPath $msysPerl) {
-    # OpenSSL's Configure requires a Unix-path Perl (Git for Windows/MSYS2).
-    $env:PATH = "$env:PATH;$msysPerlBin"
-    # PortableGit's Perl lacks Locale::Maketext::Simple, so borrow that one
-    # module from Strawberry. Do not add Strawberry's whole lib directory:
-    # its Config.pm belongs to a different Perl version and breaks the MSYS
-    # interpreter. PERL5LIB must use MSYS paths (/c/...): the Cygwin parser
-    # mangles Windows drive paths.
-    $shimRoot = Join-Path $WorkDir 'perl-shim'
-    $shimModule = Join-Path $shimRoot 'Locale\Maketext\Simple.pm'
-    $shimSource = Join-Path $perlRoot 'perl\lib\Locale\Maketext\Simple.pm'
-    if (Test-Path -LiteralPath $shimSource) {
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $shimModule) | Out-Null
-        Copy-Item -LiteralPath $shimSource -Destination $shimModule -Force
-        $env:PERL5LIB = ConvertTo-MsysPath $shimRoot
-    }
-}
 if (Test-Path -LiteralPath $perlExe) {
-    # Strawberry provides nasm; keep it after the MSYS Perl so `perl` resolves
-    # to the Unix-path implementation.
+    # Strawberry provides nasm for OpenSSL's assembly sources. Keep it after
+    # the MSYS2 bin directory so `perl` still resolves to the MSYS2 build.
     $env:PATH = "$env:PATH;$(Join-Path $perlRoot 'perl\bin');$(Join-Path $perlRoot 'c\bin')"
 }
 $rustcExe = Join-Path $cargoDir 'rustc.exe'
