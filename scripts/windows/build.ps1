@@ -76,7 +76,13 @@ foreach ($name in $patches) {
 
 $cargoDir = Split-Path -Parent $CargoExe
 $env:PATH = "$cargoDir;$env:PATH"
-$rustcVersion = (& (Join-Path $cargoDir 'rustc.exe') -Vv 2>&1 | Out-String).Trim()
+$rustcExe = Join-Path $cargoDir 'rustc.exe'
+$sysroot = (& $rustcExe --print sysroot 2>$null).Trim()
+$selfContained = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
+if (Test-Path -LiteralPath (Join-Path $selfContained 'dlltool.exe')) {
+    $env:PATH = "$selfContained;$env:PATH"
+}
+$rustcVersion = (& $rustcExe -Vv 2>&1 | Out-String).Trim()
 $cargoVersion = (& $CargoExe -V 2>&1 | Out-String).Trim()
 
 if (-not $SkipTests) {
