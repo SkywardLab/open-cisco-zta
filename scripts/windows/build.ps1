@@ -92,7 +92,13 @@ $msysPerlBin = 'C:\src\tools\portablegit\usr\bin'
 $msysPerl = Join-Path $msysPerlBin 'perl.exe'
 if (Test-Path -LiteralPath $msysPerl) {
     # OpenSSL's Configure requires a Unix-path Perl (Git for Windows/MSYS2).
+    # PortableGit ships a minimal Perl; borrow Strawberry's pure-Perl modules.
     $env:PATH = "$env:PATH;$msysPerlBin"
+    # MSYS Perl's cygwin path parser mangles Windows drive paths in PERL5LIB
+    # ("C:\\..." becomes "C \\..."), so pass the MSYS form (/c/src/...).
+    $perlLib = Join-Path $perlRoot 'perl\lib'
+    $perlLibMsys = '/' + $perlLib.Substring(0, 1).ToLowerInvariant() + '/' + ($perlLib.Substring(3) -replace '\\', '/')
+    $env:PERL5LIB = $perlLibMsys
 }
 if (Test-Path -LiteralPath $perlExe) {
     # Strawberry provides nasm; keep it after the MSYS Perl so `perl` resolves
