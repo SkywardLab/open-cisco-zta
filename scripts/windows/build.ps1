@@ -76,7 +76,10 @@ foreach ($name in $patches) {
 
 $cargoDir = Split-Path -Parent $CargoExe
 $env:PATH = "$cargoDir;$env:PATH"
-$mingwBinutils = 'C:\src\tools\mingw-binutils\mingw64\bin'
+$mingwBinutils = 'C:\src\tools\winlibs\mingw64\bin'
+if (-not (Test-Path -LiteralPath (Join-Path $mingwBinutils 'dlltool.exe'))) {
+    $mingwBinutils = 'C:\src\tools\mingw-binutils\mingw64\bin'
+}
 if (Test-Path -LiteralPath (Join-Path $mingwBinutils 'dlltool.exe')) {
     $env:PATH = "$mingwBinutils;$env:PATH"
     $env:RUSTFLAGS = (($env:RUSTFLAGS, "-Cdlltool=$(Join-Path $mingwBinutils 'dlltool.exe')") -join ' ').Trim()
