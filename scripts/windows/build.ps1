@@ -24,6 +24,14 @@ function Fail([string]$Message) {
     throw $Message
 }
 
+function ConvertTo-MsysPath([string]$Path) {
+    $full = [IO.Path]::GetFullPath($Path)
+    if ($full -match '^([A-Za-z]):\\(.*)$') {
+        return '/' + $Matches[1].ToLowerInvariant() + '/' + ($Matches[2] -replace '\\', '/')
+    }
+    return ($full -replace '\\', '/')
+}
+
 function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) {
@@ -92,13 +100,20 @@ $msysPerlBin = 'C:\src\tools\portablegit\usr\bin'
 $msysPerl = Join-Path $msysPerlBin 'perl.exe'
 if (Test-Path -LiteralPath $msysPerl) {
     # OpenSSL's Configure requires a Unix-path Perl (Git for Windows/MSYS2).
-    # PortableGit ships a minimal Perl; borrow Strawberry's pure-Perl modules.
     $env:PATH = "$env:PATH;$msysPerlBin"
-    # MSYS Perl's cygwin path parser mangles Windows drive paths in PERL5LIB
-    # ("C:\\..." becomes "C \\..."), so pass the MSYS form (/c/src/...).
-    $perlLib = Join-Path $perlRoot 'perl\lib'
-    $perlLibMsys = '/' + $perlLib.Substring(0, 1).ToLowerInvariant() + '/' + ($perlLib.Substring(3) -replace '\\', '/')
-    $env:PERL5LIB = $perlLibMsys
+    # PortableGit's Perl lacks Locale::Maketext::Simple, so borrow that one
+    # module from Strawberry. Do not add Strawberry's whole lib directory:
+    # its Config.pm belongs to a different Perl version and breaks the MSYS
+    # interpreter. PERL5LIB must use MSYS paths (/c/...): the Cygwin parser
+    # mangles Windows drive paths.
+    $shimRoot = Join-Path $WorkDir 'perl-shim'
+    $shimModule = Join-Path $shimRoot 'Locale\Maketext\Simple.pm'
+    $shimSource = Join-Path $perlRoot 'perl\lib\Locale\Maketext\Simple.pm'
+    if (Test-Path -LiteralPath $shimSource) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $shimModule) | Out-Null
+        Copy-Item -LiteralPath $shimSource -Destination $shimModule -Force
+        $env:PERL5LIB = ConvertTo-MsysPath $shimRoot
+    }
 }
 if (Test-Path -LiteralPath $perlExe) {
     # Strawberry provides nasm; keep it after the MSYS Perl so `perl` resolves
