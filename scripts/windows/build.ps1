@@ -86,6 +86,19 @@ if (Test-Path -LiteralPath (Join-Path $mingwBinutils 'dlltool.exe')) {
     if (-not (Test-Path -LiteralPath $gcc)) { $gcc = Join-Path $mingwBinutils 'gcc.exe' }
     $env:RUSTFLAGS = (($env:RUSTFLAGS, "-Cdlltool=$(Join-Path $mingwBinutils 'dlltool.exe')", "-Clinker=$gcc") -join ' ').Trim()
 }
+$perlRoot = 'C:\src\tools\strawberry-perl'
+$perlExe = Join-Path $perlRoot 'perl\bin\perl.exe'
+$msysPerlBin = 'C:\src\tools\portablegit\usr\bin'
+$msysPerl = Join-Path $msysPerlBin 'perl.exe'
+if (Test-Path -LiteralPath $msysPerl) {
+    # OpenSSL's Configure requires a Unix-path Perl (Git for Windows/MSYS2).
+    $env:PATH = "$env:PATH;$msysPerlBin"
+}
+if (Test-Path -LiteralPath $perlExe) {
+    # Strawberry provides nasm; keep it after the MSYS Perl so `perl` resolves
+    # to the Unix-path implementation.
+    $env:PATH = "$env:PATH;$(Join-Path $perlRoot 'perl\bin');$(Join-Path $perlRoot 'c\bin')"
+}
 $rustcExe = Join-Path $cargoDir 'rustc.exe'
 $sysroot = (& $rustcExe --print sysroot 2>$null).Trim()
 $selfContained = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
