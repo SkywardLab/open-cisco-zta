@@ -38,6 +38,31 @@ pub struct SsoClaims {
     pub identifiers: HashMap<String, String>,
 }
 
+/// Build a redacted DHA response dump for opt-in protocol debugging.
+/// Header names come from the shared sensitive list; JWT/Bearer values inside
+/// the body and non-sensitive headers are masked as well.
+fn format_dha_dump(
+    status: http::StatusCode,
+    headers: &[(String, String)],
+    body: &str,
+) -> String {
+    let mut dump = format!("status: {}\r\n", status);
+    for (name, value) in headers {
+        if crate::dataplane::mux::is_sensitive_header(name) {
+            dump.push_str(&format!("{}: <redacted>\r\n", name));
+        } else {
+            dump.push_str(&format!(
+                "{}: {}\r\n",
+                name,
+                crate::dataplane::mux::redact_secrets(value)
+            ));
+        }
+    }
+    dump.push_str("\r\n");
+    dump.push_str(&crate::dataplane::mux::redact_secrets(body));
+    dump
+}
+
 pub struct EnrollmentService {
     bootstrap_url: String,
 }
@@ -348,6 +373,12 @@ impl EnrollmentService {
             .await?;
 
         let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         let jwt_type = resp
             .headers()
             .get("SSE-Enroll-JWT-Type")
@@ -355,7 +386,11 @@ impl EnrollmentService {
             .unwrap_or("")
             .to_string();
         // Raw response dump for protocol analysis, opt-in via OCZ_DUMP_DHA=1.
-        let dump_headers: Vec<(String, String)> = if std::env::var("OCZ_DUMP_DHA").ok().as_deref() == Some("1") {
+        // Disabled by default. Writes under <ConfigDir>/debug (the installer
+        // restricts ConfigDir to SYSTEM + Administrators) and redacts JWT and
+        // Bearer values before touching disk.
+        let dump_enabled = std::env::var("OCZ_DUMP_DHA").ok().as_deref() == Some("1");
+        let dump_headers: Vec<(String, String)> = if dump_enabled {
             resp.headers()
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
@@ -364,25 +399,26 @@ impl EnrollmentService {
             Vec::new()
         };
         let text = resp.text().await?;
-        if !dump_headers.is_empty() {
-            const SENSITIVE: &[&str] = &["set-cookie", "cookie", "authorization", "dpop", "proxy-authorization"];
-            let mut dump = format!("status: {}\r\n", status);
-            for (k, v) in &dump_headers {
-                let lowered = k.to_ascii_lowercase();
-                if SENSITIVE.contains(&lowered.as_str()) {
-                    dump.push_str(&format!("{}: <redacted>\r\n", k));
-                } else {
-                    dump.push_str(&format!("{}: {}\r\n", k, v));
-                }
+        if dump_enabled {
+            let debug_dir = crate::config::ConfigManager::default_dir().join("debug");
+            if fs::create_dir_all(&debug_dir).is_ok() {
+                let dump = format_dha_dump(status, &dump_headers, &text);
+                let _ = fs::write(debug_dir.join("dha_reg_response_dump.txt"), dump.as_bytes());
             }
-            dump.push_str("\r\n");
-            dump.push_str(&text);
-            let _ = std::fs::write("C:/tmp/dha_reg_response_dump.txt", &dump);
         }
 
         if !status.is_success() {
-            tracing::error!("DHA registration failed with status {}: {}", status, text);
-            bail!("DHA registration rejected with HTTP {}: {}", status, text);
+            tracing::error!(
+                "DHA registration failed with status {} (content-type {}, {} bytes)",
+                status,
+                if content_type.is_empty() {
+                    "<none>"
+                } else {
+                    content_type.as_str()
+                },
+                text.len()
+            );
+            bail!("DHA registration rejected with HTTP {}", status);
         }
 
         tracing::info!("DHA registration succeeded (SSE-Enroll-JWT-Type: {})", jwt_type);
@@ -1284,4 +1320,30 @@ fn tpm_pubkey_pem(pub_blob: &[u8]) -> Result<String> {
     }
     pem.push_str("-----END PUBLIC KEY-----");
     Ok(pem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dha_dump_redacts_credentials() {
+        let jwt = ["ey", "J", "abc", ".", "def", ".", "ghi"].concat();
+        let bearer = ["abc", ".", "def", ".", "ghi"].concat();
+        let headers = vec![
+            ("Dpop".to_string(), jwt.clone()),
+            ("Authorization".to_string(), format!("Bearer {bearer}")),
+            ("SSE-Enroll-JWT-Type".to_string(), "JWT".to_string()),
+        ];
+        let body = format!("{{\"dha_jwt\":\"{jwt}\",\"hint\":\"Bearer {bearer}\"}}");
+        let dump = format_dha_dump(http::StatusCode::OK, &headers, &body);
+
+        assert!(dump.contains("Dpop: <redacted>"), "{dump}");
+        assert!(dump.contains("Authorization: <redacted>"), "{dump}");
+        assert!(dump.contains("SSE-Enroll-JWT-Type: JWT"), "{dump}");
+        assert!(!dump.contains(&jwt), "JWT leaked: {dump}");
+        assert!(!dump.contains(&bearer), "Bearer leaked: {dump}");
+        assert!(dump.contains("<redacted-jwt>"), "{dump}");
+        assert!(dump.contains("Bearer <redacted>"), "{dump}");
+    }
 }

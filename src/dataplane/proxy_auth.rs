@@ -260,16 +260,17 @@ pub async fn exchange_auth_code(
 
     let parsed = parse_http1(&response_bytes)?;
     tracing::info!(
-        "SSO token exchange response: {} bytes, status={}, head={:?}",
-        response_bytes.len(),
+        "SSO token exchange response: status={}, content_type={}, {} bytes",
         parsed.status,
-        String::from_utf8_lossy(&response_bytes[..response_bytes.len().min(400)])
+        parsed.content_type.as_deref().unwrap_or("<none>"),
+        response_bytes.len()
     );
     if parsed.status != 200 {
         bail!(
-            "SSO token exchange failed with HTTP {}: {}",
+            "SSO token exchange failed with HTTP {} ({} bytes, content-type {})",
             parsed.status,
-            parsed.body
+            response_bytes.len(),
+            parsed.content_type.as_deref().unwrap_or("<none>")
         );
     }
     let json: serde_json::Value =
@@ -284,6 +285,7 @@ pub async fn exchange_auth_code(
 
 struct RawHttp1 {
     status: u16,
+    content_type: Option<String>,
     body: String,
 }
 
@@ -307,12 +309,15 @@ fn parse_http1(raw: &[u8]) -> Result<RawHttp1> {
         .unwrap_or(0);
 
     let mut chunked = false;
+    let mut content_type = None;
     for line in header_part.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("transfer-encoding")
                 && v.to_lowercase().contains("chunked")
             {
                 chunked = true;
+            } else if k.trim().eq_ignore_ascii_case("content-type") {
+                content_type = Some(v.trim().to_string());
             }
         }
     }
@@ -324,6 +329,7 @@ fn parse_http1(raw: &[u8]) -> Result<RawHttp1> {
     };
     Ok(RawHttp1 {
         status,
+        content_type,
         body: String::from_utf8_lossy(&body).into_owned(),
     })
 }
@@ -411,4 +417,18 @@ pub fn stored_token_endpoint() -> (String, String, String) {
         })
         .unwrap_or_else(|| "https://login.ztna.sse.cisco.com/callback".to_string());
     (host, path, callback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_http1_extracts_status_and_content_type() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let parsed = parse_http1(raw).expect("parse");
+        assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.content_type.as_deref(), Some("application/json"));
+        assert_eq!(parsed.body, "{}");
+    }
 }

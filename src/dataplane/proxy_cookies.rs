@@ -20,11 +20,17 @@ use http::header::{HeaderMap, SET_COOKIE};
 
 const COOKIE_FILE: &str = "proxy_cookies.json";
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Cookies without `Max-Age`/`Expires` are treated as 45-minute sessions.
+const DEFAULT_TTL_SECS: u64 = 45 * 60;
+/// No cookie may live longer than 24 hours from the moment it is parsed.
+const MAX_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct StoredCookie {
     name: String,
     value: String,
-    /// Unix epoch seconds after which the cookie must not be sent (0 = session cookie).
+    /// Unix epoch seconds after which the cookie must not be sent (0 = legacy
+    /// session cookie loaded from an old file; resolved against file mtime).
     #[serde(default)]
     expires: u64,
 }
@@ -45,9 +51,17 @@ fn store() -> &'static RwLock<Store> {
     STORE.get_or_init(|| {
         let mut map = Store::new();
         if let Some(dir) = BASE_DIR.get() {
-            if let Ok(text) = fs::read_to_string(dir.join(COOKIE_FILE)) {
+            let path = dir.join(COOKIE_FILE);
+            let now = now_epoch();
+            if let Ok(text) = fs::read_to_string(&path) {
+                let issued_at = fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(now);
                 if let Ok(parsed) = serde_json::from_str::<Store>(&text) {
-                    map = parsed;
+                    map = normalize_loaded(parsed, issued_at, now);
                 }
             }
         }
@@ -116,28 +130,92 @@ fn parse_http_date_utc(s: &str) -> Option<u64> {
     Some(secs)
 }
 
-fn parse_set_cookie(raw: &str) -> Option<StoredCookie> {
+#[derive(Debug)]
+enum ParsedSetCookie {
+    Set(StoredCookie),
+    Delete(String),
+}
+
+/// Parse a `Set-Cookie` value into either a store action or a deletion.
+///
+/// Precedence and limits:
+///   * `Max-Age` wins over `Expires`;
+///   * `Max-Age <= 0` deletes the cookie immediately;
+///   * a past `Expires` also deletes it;
+///   * with neither attribute the cookie gets a 45-minute TTL;
+///   * every expiry is capped at 24 hours from `now`.
+fn parse_set_cookie(raw: &str, now: u64) -> Option<ParsedSetCookie> {
     let mut parts = raw.split(';');
     let pair = parts.next()?.trim();
     let (name, value) = pair.split_once('=')?;
     let name = name.trim().to_string();
     let value = value.trim().to_string();
-    if name.is_empty() || value.is_empty() {
+    if name.is_empty() {
         return None;
     }
-    let mut expires = 0u64;
+
+    let mut max_age: Option<i64> = None;
+    let mut expires_attr: Option<u64> = None;
     for attr in parts {
         let attr = attr.trim();
-        if let Some(v) = attr
-            .strip_prefix("Expires=")
-            .or_else(|| attr.strip_prefix("expires="))
-        {
-            if let Some(t) = parse_http_date_utc(v) {
-                expires = t;
+        let Some((key, val)) = attr.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("max-age") {
+            if let Ok(age) = val.trim().trim_matches('"').parse::<i64>() {
+                max_age = Some(age);
+            }
+        } else if key.eq_ignore_ascii_case("expires") {
+            if let Some(t) = parse_http_date_utc(val) {
+                expires_attr = Some(t);
             }
         }
     }
-    Some(StoredCookie { name, value, expires })
+
+    let expires = if let Some(age) = max_age {
+        if age <= 0 {
+            return Some(ParsedSetCookie::Delete(name));
+        }
+        now.saturating_add((age as u64).min(MAX_TTL_SECS))
+    } else if let Some(t) = expires_attr {
+        if t <= now {
+            return Some(ParsedSetCookie::Delete(name));
+        }
+        t.min(now.saturating_add(MAX_TTL_SECS))
+    } else {
+        now.saturating_add(DEFAULT_TTL_SECS)
+    };
+
+    // An empty value is a deletion even if the attributes were not explicit.
+    if value.is_empty() {
+        return Some(ParsedSetCookie::Delete(name));
+    }
+
+    Some(ParsedSetCookie::Set(StoredCookie {
+        name,
+        value,
+        expires,
+    }))
+}
+
+/// Apply one `Set-Cookie` to a bucket, removing same-name and expired entries.
+/// Returns true when the bucket changed and should be persisted.
+fn apply_captured(bucket: &mut Vec<StoredCookie>, raw: &str, now: u64) -> bool {
+    let Some(parsed) = parse_set_cookie(raw, now) else {
+        return false;
+    };
+    let before = bucket.clone();
+    match parsed {
+        ParsedSetCookie::Delete(name) => {
+            bucket.retain(|c| c.name != name && c.expires > now);
+        }
+        ParsedSetCookie::Set(cookie) => {
+            bucket.retain(|c| c.name != cookie.name && c.expires > now);
+            bucket.push(cookie);
+        }
+    }
+    *bucket != before
 }
 
 /// Record every `Set-Cookie` returned by the proxy for `host`.
@@ -152,26 +230,21 @@ pub fn capture(host: &str, headers: &HeaderMap) {
         let bucket = guard.entry(host.to_string()).or_default();
         for raw in headers.get_all(SET_COOKIE) {
             let Ok(raw) = raw.to_str() else { continue };
-            let Some(cookie) = parse_set_cookie(raw) else { continue };
-            bucket.retain(|c| c.name != cookie.name && (c.expires == 0 || c.expires > now));
-            bucket.push(cookie);
-            changed = true;
+            if apply_captured(bucket, raw, now) {
+                changed = true;
+            }
         }
-        bucket.retain(|c| c.expires == 0 || c.expires > now);
         if changed {
             persist_locked(&guard);
         }
     }
 }
 
-/// The `Cookie` header value to echo for `host`, if any live cookies exist.
-pub fn cookie_header(host: &str) -> Option<String> {
-    let now = now_epoch();
-    let guard = store().read().ok()?;
-    let bucket = guard.get(host)?;
+/// Serialize the live cookies of a bucket. Expired entries are never sent.
+fn live_cookie_header(bucket: &[StoredCookie], now: u64) -> Option<String> {
     let live: Vec<String> = bucket
         .iter()
-        .filter(|c| c.expires == 0 || c.expires > now)
+        .filter(|c| c.expires > now)
         .map(|c| format!("{}={}", c.name, c.value))
         .collect();
     if live.is_empty() {
@@ -181,17 +254,60 @@ pub fn cookie_header(host: &str) -> Option<String> {
     }
 }
 
+/// A legacy session cookie (`expires == 0`) is anchored to the cookie file's
+/// mtime: it gets the default TTL from then, never an unlimited lifetime.
+fn normalize_loaded(map: Store, issued_at: u64, now: u64) -> Store {
+    let mut out = Store::new();
+    for (host, cookies) in map {
+        let mut kept = Vec::new();
+        for mut cookie in cookies {
+            if cookie.expires == 0 {
+                cookie.expires = issued_at.saturating_add(DEFAULT_TTL_SECS);
+            }
+            if cookie.expires > now {
+                kept.push(cookie);
+            }
+        }
+        if !kept.is_empty() {
+            out.insert(host, kept);
+        }
+    }
+    out
+}
+
+/// The `Cookie` header value to echo for `host`, if any live cookies exist.
+pub fn cookie_header(host: &str) -> Option<String> {
+    let now = now_epoch();
+    let guard = store().read().ok()?;
+    let bucket = guard.get(host)?;
+    live_cookie_header(bucket, now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const NOW: u64 = 1_800_000_000; // 2027-01-15T08:00:00Z
+
+    fn parsed(raw: &str) -> ParsedSetCookie {
+        parse_set_cookie(raw, NOW).expect("cookie should parse")
+    }
+
+    fn stored(raw: &str) -> StoredCookie {
+        match parsed(raw) {
+            ParsedSetCookie::Set(cookie) => cookie,
+            ParsedSetCookie::Delete(name) => panic!("expected Set for {name}, got Delete"),
+        }
+    }
+
     #[test]
     fn test_parse_set_cookie_posture() {
-        let raw = "posture-cookie=eyJhbGciOiJFQ0RILUVTK0EyNTZLVyJ9.x.y.z; Expires=Fri, 04 Dec 2026 09:31:32 GMT; Path=/; Secure";
-        let c = parse_set_cookie(raw).expect("should parse");
-        assert_eq!(c.name, "posture-cookie");
-        assert!(c.value.starts_with("eyJ"));
-        assert!(c.expires > 1_700_000_000);
+        let raw = "posture-cookie=value; Expires=Fri, 04 Dec 2026 09:31:32 GMT; Path=/; Secure";
+        // 2026-12-04 is in the past relative to NOW, so this deletes.
+        match parsed(raw) {
+            ParsedSetCookie::Delete(name) => assert_eq!(name, "posture-cookie"),
+            ParsedSetCookie::Set(_) => panic!("expired cookie must delete"),
+        }
     }
 
     #[test]
@@ -202,36 +318,150 @@ mod tests {
     }
 
     #[test]
-    fn test_cookie_header_order_and_expiry() {
-        let map: Store = [
-            (
-                "proxy".to_string(),
-                vec![
-                    StoredCookie {
-                        name: "a".into(),
-                        value: "1".into(),
-                        expires: 0,
-                    },
-                    StoredCookie {
-                        name: "b".into(),
-                        value: "2".into(),
-                        expires: now_epoch() + 3600,
-                    },
-                    StoredCookie {
-                        name: "dead".into(),
-                        value: "3".into(),
-                        expires: now_epoch() - 10,
-                    },
-                ],
-            ),
-        ]
+    fn max_age_takes_priority_over_expires() {
+        let cookie = stored("a=1; Max-Age=120; Expires=Wed, 09 Jun 2100 10:18:14 GMT");
+        assert_eq!(cookie.expires, NOW + 120);
+    }
+
+    #[test]
+    fn default_ttl_is_45_minutes() {
+        let cookie = stored("session=value");
+        assert_eq!(cookie.expires, NOW + 45 * 60);
+    }
+
+    #[test]
+    fn expiry_is_capped_at_24_hours() {
+        let by_max_age = stored("a=1; Max-Age=200000");
+        assert_eq!(by_max_age.expires, NOW + 24 * 60 * 60);
+
+        let by_expires = stored("b=2; Expires=Wed, 09 Jun 2100 10:18:14 GMT");
+        assert_eq!(by_expires.expires, NOW + 24 * 60 * 60);
+    }
+
+    #[test]
+    fn max_age_zero_or_negative_deletes() {
+        assert!(matches!(
+            parsed("a=1; Max-Age=0"),
+            ParsedSetCookie::Delete(name) if name == "a"
+        ));
+        assert!(matches!(
+            parsed("a=1; Max-Age=-1"),
+            ParsedSetCookie::Delete(name) if name == "a"
+        ));
+
+        let mut bucket = vec![StoredCookie {
+            name: "a".into(),
+            value: "old".into(),
+            expires: NOW + 60,
+        }];
+        assert!(apply_captured(&mut bucket, "a=gone; Max-Age=0", NOW));
+        assert!(bucket.is_empty());
+    }
+
+    #[test]
+    fn capture_replaces_same_name_and_drops_expired() {
+        let mut bucket = vec![
+            StoredCookie {
+                name: "a".into(),
+                value: "old".into(),
+                expires: NOW + 60,
+            },
+            StoredCookie {
+                name: "dead".into(),
+                value: "x".into(),
+                expires: NOW - 1,
+            },
+            StoredCookie {
+                name: "b".into(),
+                value: "keep".into(),
+                expires: NOW + 60,
+            },
+        ];
+        assert!(apply_captured(&mut bucket, "a=new; Max-Age=120", NOW));
+        assert_eq!(bucket.len(), 2);
+        assert!(bucket.iter().any(|c| c.name == "b"));
+        let a = bucket.iter().find(|c| c.name == "a").expect("a present");
+        assert_eq!(a.value, "new");
+        assert_eq!(a.expires, NOW + 120);
+        assert!(!bucket.iter().any(|c| c.name == "dead"));
+    }
+
+    #[test]
+    fn same_name_replacement_is_reported_as_change() {
+        let mut bucket = vec![StoredCookie {
+            name: "a".into(),
+            value: "old".into(),
+            expires: NOW + 60,
+        }];
+        // A same-size replacement still has to be persisted to disk.
+        assert!(apply_captured(&mut bucket, "a=new; Max-Age=120", NOW));
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(bucket[0].value, "new");
+    }
+
+    #[test]
+    fn old_session_cookie_is_not_replayed_forever() {
+        let map: Store = [(
+            "proxy".to_string(),
+            vec![StoredCookie {
+                name: "s".into(),
+                value: "v".into(),
+                expires: 0,
+            }],
+        )]
         .into_iter()
         .collect();
-        let live: Vec<String> = map["proxy"]
-            .iter()
-            .filter(|c| c.expires == 0 || c.expires > now_epoch())
-            .map(|c| format!("{}={}", c.name, c.value))
-            .collect();
-        assert_eq!(live.join("; "), "a=1; b=2");
+
+        // File written two hours ago: the 45-minute default TTL has elapsed.
+        let old = normalize_loaded(map.clone(), NOW - 2 * 60 * 60, NOW);
+        assert!(old.is_empty(), "stale session cookie must not load");
+
+        // File written ten minutes ago: still inside the 45-minute window.
+        let recent = normalize_loaded(map, NOW - 10 * 60, NOW);
+        assert_eq!(recent["proxy"][0].expires, NOW - 10 * 60 + 45 * 60);
+    }
+
+    #[test]
+    fn expired_cookie_is_not_sent() {
+        let bucket = vec![
+            StoredCookie {
+                name: "live".into(),
+                value: "1".into(),
+                expires: NOW + 1,
+            },
+            StoredCookie {
+                name: "dead".into(),
+                value: "2".into(),
+                expires: NOW - 1,
+            },
+            StoredCookie {
+                name: "legacy".into(),
+                value: "3".into(),
+                expires: 0,
+            },
+        ];
+        assert_eq!(live_cookie_header(&bucket, NOW).as_deref(), Some("live=1"));
+    }
+
+    #[test]
+    fn cookie_header_order_and_expiry() {
+        let bucket = vec![
+            StoredCookie {
+                name: "a".into(),
+                value: "1".into(),
+                expires: NOW + 60,
+            },
+            StoredCookie {
+                name: "b".into(),
+                value: "2".into(),
+                expires: NOW + 120,
+            },
+            StoredCookie {
+                name: "dead".into(),
+                value: "3".into(),
+                expires: NOW - 10,
+            },
+        ];
+        assert_eq!(live_cookie_header(&bucket, NOW).as_deref(), Some("a=1; b=2"));
     }
 }
