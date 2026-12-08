@@ -38,6 +38,13 @@ pub struct SsoClaims {
     pub identifiers: HashMap<String, String>,
 }
 
+/// Returns true for the intermediate DHA JWT type that still requires a
+/// `dhaEnrollDone` exchange. Only the final `DHA_ENROLL_DONE_JWT` carries the
+/// ACME identifiers this client needs.
+fn is_init_jwt_type(jwt_type: &str) -> bool {
+    jwt_type.trim().eq_ignore_ascii_case("dha-enroll-init-jwt")
+}
+
 pub struct EnrollmentService {
     bootstrap_url: String,
 }
@@ -311,6 +318,15 @@ impl EnrollmentService {
             bail!("DHA registration rejected with HTTP {}: {}", status, text);
         }
 
+        if is_init_jwt_type(&jwt_type) {
+            bail!(
+                "DHA registration returned an intermediate `dha-enroll-init-jwt` \
+                 (SSE-Enroll-JWT-Type: {}); this client requires the final \
+                 `DHA_ENROLL_DONE_JWT`. Complete the `dhaEnrollDone` exchange first.",
+                jwt_type
+            );
+        }
+
         tracing::info!("DHA registration succeeded (SSE-Enroll-JWT-Type: {})", jwt_type);
 
         let trimmed = text.trim().trim_matches('"');
@@ -445,5 +461,20 @@ impl EnrollmentService {
         tracing::info!("Saved client private key to {:?}", key_file);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_init_jwt_type;
+
+    #[test]
+    fn detects_intermediate_dha_jwt_type() {
+        assert!(is_init_jwt_type("dha-enroll-init-jwt"));
+        assert!(is_init_jwt_type("DHA-Enroll-Init-JWT"));
+        assert!(is_init_jwt_type("  dha-enroll-init-jwt  "));
+        assert!(!is_init_jwt_type(""));
+        assert!(!is_init_jwt_type("JWT"));
+        assert!(!is_init_jwt_type("dha-enroll-done-jwt"));
     }
 }

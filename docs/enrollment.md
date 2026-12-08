@@ -135,6 +135,8 @@ The client registers its hardware identity with Cisco Umbrella:
    The `Dpop` proof embeds `elb_ath` (hash of `sso_jwt`), `dr_ath` (hash of `dr_jwt`), and `body_hash`.
 6. The server responds with `DHA_ENROLL_DONE_JWT`. This JWT contains the authoritative ACME identity URIs and serves as the bearer token to satisfy the ACME challenge.
 
+   The endpoint may instead return an intermediate `dha-enroll-init-jwt` (`SSE-Enroll-JWT-Type: dha-enroll-init-jwt`) that still has to be exchanged at `dhaEnrollDone` before the ACME identifiers exist. The client rejects that intermediate type with an explicit error instead of parsing it as the final token.
+
 ---
 
 ### Phase 5: ACME Certificate Issuance (RFC 8555 + Cisco Extensions)
