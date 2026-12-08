@@ -172,7 +172,7 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过�
 2. 从浏览器 Cookie 复制 `AUTHCODE_SSO_JWT` 的值，**原样写入** `C:\ProgramData\open-cisco-zta\config\proxy_auth_token_inbox.txt`（ASCII、无换行也行）。
 3. watch 自动检测 → decode `authorization_code` → 用 TPM 设备证书 mTLS 到 `client.ztna.sse.cisco.com/oauth2/v1/token` 交换 → 写入 `proxy_auth_token` → 运行中客户端下次请求自动重载；成功后 inbox 自动归档为 `.done-<unix_ts>`，失败则留文件每 3s 重试。
 
-验证：`powershell -File packaging\windows\service\test-auth-watch.ps1 -CookieFile <你的cookie文件>`（仓库内脚本；检查 token 刷新、inbox 归档、门户 200）。日志 `C:\Program Files\open-cisco-zta\logs\service.log` 里搜 `auth-watch`。
+验证：`powershell -File packaging\windows\test-auth-watch.ps1 -CookieFile <你的cookie文件> -Portal <门户地址>`（仓库内脚本；检查 token 刷新、inbox 归档、门户 200）。日志 `C:\Program Files\open-cisco-zta\logs\service.log` 里搜 `auth-watch`。
 
 ### 手动刷新（备用）
 

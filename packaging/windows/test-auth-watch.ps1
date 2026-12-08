@@ -2,8 +2,9 @@
 # and confirm the daemon exchanges it and refreshes proxy_auth_token automatically.
 param(
     [Parameter(Mandatory=$true)][string]$CookieFile,
-    [string]$ConfigDir = 'C:\Users\Administrator\AppData\Roaming\open-cisco-zta',
-    [string]$Portal = 'https://10.51.115.22:25000/portal/'
+    [Parameter(Mandatory=$true)][string]$Portal,
+    [string]$ConfigDir = 'C:\ProgramData\open-cisco-zta\config',
+    [string]$InstallDir = 'C:\Program Files\open-cisco-zta'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,7 +12,7 @@ $env:https_proxy=''; $env:http_proxy=''; $env:all_proxy=''
 
 $inbox = Join-Path $ConfigDir 'proxy_auth_token_inbox.txt'
 $tokenFile = Join-Path $ConfigDir 'proxy_auth_token'
-$log = 'C:\tmp\ztna-svc\logs\service.log'
+$log = Join-Path $InstallDir 'logs\service.log'
 
 function Line($msg){ Write-Host $msg -ForegroundColor Cyan }
 
