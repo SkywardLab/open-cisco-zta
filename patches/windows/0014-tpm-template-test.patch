@@ -1,0 +1,50 @@
+From 15ca1d86e60426d68485a7ea22063feee829fa58 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Wed, 9 Dec 2026 04:39:04 +0800
+Subject: [PATCH] test(tpm): assert the TPMT_PUBLIC content length, not the
+ TPM2B_PUBLIC one
+
+signing_template() returns the 24-byte TPMT_PUBLIC content; create_signing_key()
+prepends the 2-byte size prefix when building TPM2B_PUBLIC, which is what makes
+Duo's publickey-* files 88 bytes. The old assertion compared the content length
+against the full blob size and had been failing since it was added (CI only runs
+cargo build --release, never cargo test). Document both sides explicitly.
+---
+ src/crypto/tpm_sign.rs | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/src/crypto/tpm_sign.rs b/src/crypto/tpm_sign.rs
+index 174dbab..01c0fe4 100644
+--- a/src/crypto/tpm_sign.rs
++++ b/src/crypto/tpm_sign.rs
+@@ -320,10 +320,13 @@ mod windows {
+         command(CC_CREATE_PRIMARY, &[RH_OWNER], true, &params)
+     }
+ 
+-    /// `TPMT_PUBLIC` template for the SSE computer signing key. Empty `unique`
+-    /// is required because `SensitiveDataOrigin` lets the TPM generate it; the
+-    /// resulting public area is 88 bytes, the size Duo's `publickey-*` files
+-    /// have (the ECDSA scheme adds two bytes over a scheme-NULL key).
++    /// `TPMT_PUBLIC` **content** for the SSE computer signing key — 24 bytes,
++    /// **without** the 2-byte `TPM2B_PUBLIC` size prefix. Callers wrap it
++    /// themselves (see `create_signing_key`), so this is not the 88-byte blob
++    /// that ends up in Duo's `publickey-*` files. Empty `unique` is required
++    /// because `SensitiveDataOrigin` lets the TPM generate it; once filled in
++    /// by the TPM the public area is 88 bytes (the ECDSA scheme adds two bytes
++    /// over a scheme-NULL key).
+     pub(super) fn signing_template() -> Vec<u8> {
+         let mut public = Vec::new();
+         public.extend(ALG_ECC.to_be_bytes());
+@@ -470,8 +473,10 @@ mod tests {
+     #[test]
+     fn test_signing_template_layout() {
+         let t = crate::crypto::tpm_sign::windows::signing_template();
+-        // 88 bytes is the size of Duo's publickey-* files.
+-        assert_eq!(t.len(), 88);
++        // Returns the TPMT_PUBLIC *content* only: 24 bytes. The 88-byte size
++        // Duo writes to `publickey-*` belongs to the full TPM2B_PUBLIC, whose
++        // 2-byte length prefix is added by `create_signing_key()`.
++        assert_eq!(t.len(), 24);
+         assert_eq!(&t[0..2], &0x0023u16.to_be_bytes()); // ECC
+         assert_eq!(&t[2..4], &0x000Bu16.to_be_bytes()); // SHA-256 nameAlg
+         assert_eq!(

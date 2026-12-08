@@ -144,7 +144,7 @@ The `ConfigSync` service keeps corporate routing rules up-to-date:
 - Uses GitHub redirect inspection (`/releases/latest`) to bypass strict GitHub API rate limits.
 - Persists release status in a 24-hour cache file (`.update_cache.json`).
 - Compares SemVer versions and prints an unobtrusive notification banner to `stderr` upon process completion.
-- Can be suppressed via `OPEN_CISCO_ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
+- Can be suppressed via `ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
 
 ---
 
@@ -330,8 +330,8 @@ To maintain posture credibility with Cisco's identity checks, the selected OS pr
   - When `sudo open-cisco-zta run` is invoked, `ConfigManager::default_dir()` inspects `std::env::var("SUDO_USER")`.
   - It resolves the real user's home directory via `libc::getpwnam_r` and reads from `/home/<SUDO_USER>/.config/open-cisco-zta`.
   - This ensures users can enroll without `sudo` and run the tunnel with `sudo` without needing to duplicate keys or re-enroll as root.
-- **Environment override:** `OPEN_CISCO_ZTA_CONFIG_DIR` overrides the default path (evaluated after the `--config-dir` CLI option).
-- **Systemd background service:** When running as a system daemon ([`systemd/open-cisco-zta.service`](../systemd/open-cisco-zta.service)), the process runs as root directly where `SUDO_USER` is absent. A drop-in unit specifying `Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta` instructs the daemon to load the user's enrollment. The service includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet` so root can read the user's restricted private keys (`0600`) and write policy updates (`enrollment.json`, `ztna_config.json`) during background syncs.
+- **Environment override:** `ZTA_CONFIG_DIR` overrides the default path (evaluated after the `--config-dir` CLI option).
+- **Systemd background service:** When running as a system daemon ([`systemd/open-cisco-zta.service`](../systemd/open-cisco-zta.service)), the process runs as root directly where `SUDO_USER` is absent. A drop-in unit specifying `Environment=ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta` instructs the daemon to load the user's enrollment. The service includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet` so root can read the user's restricted private keys (`0600`) and write policy updates (`enrollment.json`, `ztna_config.json`) during background syncs.
 
 ---
 
@@ -350,7 +350,15 @@ open-cisco-zta/
 ├── scripts/                  # Build and release automation scripts
 ├── systemd/                  # Background systemd service unit template
 ├── src/
-│   ├── main.rs               # CLI entry point (subcommands: enroll, run, status, sync)
+│   ├── main.rs               # Binary entry point: parse args, init shared state, dispatch
+│   ├── cli.rs                # clap definition of the command surface (`--help` lives here)
+│   ├── commands/             # One module per workflow; every dispatch target lives here
+│   │   ├── acme.rs           # acme / acme-renew / acme-create-key
+│   │   ├── auth.rs           # auth / reauth + the background SSO token watcher
+│   │   ├── diag.rs           # status / renewal-status / sync / posture-post / import-official
+│   │   ├── enrollment.rs     # enroll / dev-reg / dha-init / dha-register / dha-done
+│   │   ├── run.rs            # run: TUN + SOCKS5 + Fake-IP DNS bootstrap
+│   │   └── tpm.rs            # tpm-create-key
 │   ├── lib.rs                # Library exports
 │   ├── config/               # Configuration management and data models
 │   │   ├── mod.rs            # ConfigManager (cross-platform path resolution)

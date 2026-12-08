@@ -16,7 +16,7 @@ pub struct UpdateCache {
 
 /// Checks if update checking has been explicitly disabled via environment variables.
 pub fn is_update_check_disabled() -> bool {
-    if let Ok(val) = std::env::var("OPEN_CISCO_ZTA_NO_UPDATE_CHECK") {
+    if let Ok(val) = std::env::var("ZTA_NO_UPDATE_CHECK") {
         if val == "1" || val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes") {
             return true;
         }

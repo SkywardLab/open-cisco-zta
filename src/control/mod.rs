@@ -1,6 +1,9 @@
 pub mod browser;
+#[cfg(target_os = "windows")]
+pub mod cdp;
 pub mod enroll;
 pub mod import_official;
+pub mod renewal;
 pub mod sync;
 pub mod system_check;
 pub mod update_check;

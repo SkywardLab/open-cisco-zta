@@ -49,7 +49,7 @@ impl ConfigManager {
     pub fn default_dir() -> PathBuf {
         if let Some(custom) = CUSTOM_CONFIG_DIR.get() {
             custom.clone()
-        } else if let Ok(custom) = std::env::var("OPEN_CISCO_ZTA_CONFIG_DIR") {
+        } else if let Ok(custom) = std::env::var("ZTA_CONFIG_DIR") {
             PathBuf::from(custom)
         } else if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("open-cisco-zta")

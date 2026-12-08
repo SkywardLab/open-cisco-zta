@@ -643,6 +643,35 @@ pub struct CertInfo {
     pub san_entries: Vec<String>,
 }
 
+/// Decode a PEM certificate into DER (takes the first CERTIFICATE block).
+pub fn cert_pem_to_der(pem: &[u8]) -> Result<Vec<u8>> {
+    let cert = openssl::x509::X509::from_pem(pem)
+        .context("cert_pem_to_der: failed to parse PEM certificate")?;
+    Ok(cert.to_der().context("cert_pem_to_der: DER encode failed")?)
+}
+
+/// Whole days until a DER-encoded leaf certificate expires.
+///
+/// Returns a negative number when the certificate has already expired.
+/// Uses OpenSSL's `Asn1Time::diff` (signed seconds) so an expiry a few hours
+/// away reads as 0 days, and a past expiry reads negative — no string parsing
+/// and no chrono dependency. Ties to real wall-clock (UTC) via `days_from_now(0)`.
+pub fn days_until_expiry(leaf_der: &[u8]) -> Result<i64> {
+    use openssl::asn1::Asn1Time;
+
+    let cert = openssl::x509::X509::from_der(leaf_der)
+        .context("days_until_expiry: failed to parse leaf DER")?;
+    let now = Asn1Time::days_from_now(0)?;
+    let diff = cert
+        .not_after()
+        .diff(&now)
+        .context("days_until_expiry: time diff failed")?;
+
+    // OpenSSL's TimeDiff.days is `now - notAfter` in whole days (i32),
+    // so negate it to get "days until expiry" (positive in the future).
+    Ok(-(diff.days as i64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,5 +683,78 @@ mod tests {
 
         let h2 = TlsConfig::for_h2(None, None);
         assert_eq!(h2.alpn_protocols, b"\x02h2");
+    }
+
+    fn cert_expiring_in(days: u32) -> Vec<u8> {
+        use openssl::asn1::Asn1Time;
+        use openssl::hash::MessageDigest;
+        use openssl::pkey::PKey;
+        use openssl::rsa::Rsa;
+        use openssl::x509::X509;
+
+        let rsa = Rsa::generate(2048).unwrap();
+        let key = PKey::from_rsa(rsa).unwrap();
+        let mut b = X509::builder().unwrap();
+        b.set_version(2).unwrap();
+        let serial = openssl::asn1::Asn1Integer::from_bn(
+            &openssl::bn::BigNum::from_u32(1).unwrap(),
+        ).unwrap();
+        b.set_serial_number(&serial).unwrap();
+        b.set_subject_name(&openssl::x509::X509NameBuilder::new().unwrap().build()).unwrap();
+        b.set_issuer_name(&openssl::x509::X509NameBuilder::new().unwrap().build()).unwrap();
+        b.set_pubkey(&key).unwrap();
+        b.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        b.set_not_after(&Asn1Time::days_from_now(days).unwrap()).unwrap();
+        b.sign(&key, MessageDigest::sha256()).unwrap();
+        b.build().to_der().unwrap()
+    }
+
+    #[test]
+    fn test_days_until_expiry_future_and_past() {
+        // Asn1Time day granularity: allow +/-1 day of slack around the boundary.
+        let far = days_until_expiry(&cert_expiring_in(100)).unwrap();
+        assert!((99..=100).contains(&far), "100-day cert reported {} days", far);
+
+        let near = days_until_expiry(&cert_expiring_in(10)).unwrap();
+        assert!((9..=10).contains(&near), "10-day cert reported {} days", near);
+
+        let past_der = {
+            use openssl::asn1::Asn1Time;
+            use openssl::hash::MessageDigest;
+            use openssl::pkey::PKey;
+            use openssl::rsa::Rsa;
+            use openssl::x509::X509;
+            let rsa = Rsa::generate(2048).unwrap();
+            let key = PKey::from_rsa(rsa).unwrap();
+            let mut b = X509::builder().unwrap();
+            b.set_version(2).unwrap();
+            let serial2 = openssl::asn1::Asn1Integer::from_bn(
+                &openssl::bn::BigNum::from_u32(2).unwrap(),
+            ).unwrap();
+            b.set_serial_number(&serial2).unwrap();
+            b.set_subject_name(&openssl::x509::X509NameBuilder::new().unwrap().build()).unwrap();
+            b.set_issuer_name(&openssl::x509::X509NameBuilder::new().unwrap().build()).unwrap();
+            b.set_pubkey(&key).unwrap();
+            let old = Asn1Time::from_str("20200101000000Z").unwrap();
+            let older = Asn1Time::from_str("20190101000000Z").unwrap();
+            b.set_not_before(&older).unwrap();
+            b.set_not_after(&old).unwrap();
+            b.sign(&key, MessageDigest::sha256()).unwrap();
+            b.build().to_der().unwrap()
+        };
+        let past = days_until_expiry(&past_der).unwrap();
+        assert!(past < 0, "expired cert reported {} days", past);
+    }
+
+    #[test]
+    fn test_cert_pem_to_der() {
+        use openssl::pkey::PKey;
+        use openssl::rsa::Rsa;
+        use openssl::x509::X509;
+        let der = cert_expiring_in(5);
+        let x = X509::from_der(&der).unwrap();
+        let pem = x.to_pem().unwrap();
+        assert_eq!(cert_pem_to_der(&pem).unwrap(), der);
+        let _ = PKey::from_rsa(Rsa::generate(512).unwrap()).unwrap();
     }
 }

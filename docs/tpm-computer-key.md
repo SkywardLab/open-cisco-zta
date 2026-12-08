@@ -50,8 +50,19 @@ open-cisco-zta tpm-create-key --out-dir C:\ProgramData\Duo\Keys --sign-test
 - 自建 key 后 DHA 会创建一条新的服务端设备记录（本次为 `1000000028e702c1`），但没有证书。若用它去“恢复”已有设备的 posture，会得到与现有证书标识不一致的新 deviceid，风险高，未验证。
 - `C:\ProgramData\Duo\Keys` 下同时存在多对 `privatekey-*` 时，`enroll` 取**最旧**的一对。测试自建 key 前应先把官方 key 移走，否则仍会用官方的。
 
+## 仍可做的客户端 parity 排查（不改变边界）
+
+下面几项是首次签发路径上尚未充分验证的“官方对齐”开关；它们只是排查客户端差异，不代表能绕过 CA 策略：
+
+- `ZTA_ACME_ACCOUNT_CNG=<container>`：让首次签发的 ACME JWS 也使用持久化 CNG/TPM account key，对齐官方 `GetAccountPubKey` / `SignDataWithAccountKey`。此前只有续期路径暴露该开关。
+- `ZTA_ACME_CSR_KEY=<pem>`：用已有私钥构造 CSR，验证服务端是否要求 CSR 公钥与设备持久化密钥一致。此前也只有续期路径暴露该开关。
+- `ZTA_ACME_ACCOUNT_ONLY_EXISTING=1`：用 ACME `onlyReturnExisting` 探测给定 account key 是否已被 CA 接受。
+- `ZTA_SAN_DHAID` / `ZTA_SAN_MAP_FILE`：对齐 DHA done JWT 中的权威标识，排除标识拼装差异。
+
+任何一项若仍返回 `rejectedIdentifier`，都按服务端签发策略处理，不要替换在用身份或反复创建新设备记录。
+
 ## 相关文档
 
-- `packaging/windows/DEPLOY.md`——部署前提与 `tpm-create-key` 用法。
-- `docs/uninstall-identity-sop.md`——已有身份的备份/恢复 SOP。
+- `packaging/windows/DEPLOY.md`——部署前提与 `tpm-create-key` 用法；明确区分"已有身份"与"全新机器"两类目标机。
+- `docs/uninstall-identity-sop.md`——已有身份的备份/恢复 SOP，以及「证书到期续期」章节（`renewal-status` / `acme-renew` 的边界）。
 - `docs/enrollment.md`——完整 enroll 流程与 ACME 细节。

@@ -7,3 +7,10 @@
 0007-p1-hardening.patch
 0008-tpm-create-key.patch
 0009-reauth-browser-capture.patch
+0010-renewal-acme-parity.patch
+0011-posture-software-sign.patch
+0012-warning-cleanup.patch
+0013-main-split.patch
+0014-tpm-template-test.patch
+0015-env-prefix.patch
+0016-tree-completeness.patch

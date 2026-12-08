@@ -24,6 +24,7 @@ use anyhow::{bail, Context, Result};
 const ST_NO_SESSIONS: u16 = 0x8001;
 const ST_SESSIONS: u16 = 0x8002;
 const CC_CREATE_PRIMARY: u32 = 0x0000_0131;
+const CC_CREATE: u32 = 0x0000_0153;
 const CC_LOAD: u32 = 0x0000_0157;
 const CC_SIGN: u32 = 0x0000_015D;
 const CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
@@ -41,6 +42,8 @@ const ST_HASHCHECK: u16 = 0x8024;
 // FixedTPM|FixedParent|SensitiveDataOrigin|UserWithAuth|Restricted|Decrypt
 // (values per TSS.Net ObjectAttr — cross-verified against a real TPM dump)
 const DUO_PRIMARY_ATTRS: u32 = 0x0003_0072;
+// FixedTPM|FixedParent|SensitiveDataOrigin|UserWithAuth|Sign (no restricted).
+const SIGN_KEY_ATTRS: u32 = 0x0004_0072;
 
 /// Signs `data` with the TPM-resident key described by the Duo key blobs.
 /// Returns the minimal DER-encoded ECDSA signature.
@@ -53,6 +56,26 @@ pub fn tpm_sign(priv_blob: &[u8], pub_blob: &[u8], data: &[u8]) -> Result<Vec<u8
     {
         let _ = (priv_blob, pub_blob, data);
         bail!("TPM signing is only implemented on Windows (TBS API)")
+    }
+}
+
+/// Creates a TPM-resident ECDSA P-256 signing key under Duo's deterministic
+/// storage primary and returns the pair in Duo's on-disk shape:
+/// `(TPM2B_PRIVATE including its size prefix, TPMT_PUBLIC without it)`.
+///
+/// The 88-byte public area uses an `ECDSA/SHA-256` scheme, matching the Duo
+/// computer-key files; the matching private area is 96 bytes. Devices that
+/// never installed the official client can use this pair for DHA device
+/// registration. Note that Cisco ACME still decides separately whether to
+/// issue a client certificate for the device.
+pub fn create_signing_key() -> Result<(Vec<u8>, Vec<u8>)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::create_signing_key()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        bail!("TPM key creation is only implemented on Windows (TBS API)")
     }
 }
 
@@ -297,6 +320,72 @@ mod windows {
         command(CC_CREATE_PRIMARY, &[RH_OWNER], true, &params)
     }
 
+    /// `TPMT_PUBLIC` **content** for the SSE computer signing key — 24 bytes,
+    /// **without** the 2-byte `TPM2B_PUBLIC` size prefix. Callers wrap it
+    /// themselves (see `create_signing_key`), so this is not the 88-byte blob
+    /// that ends up in Duo's `publickey-*` files. Empty `unique` is required
+    /// because `SensitiveDataOrigin` lets the TPM generate it; once filled in
+    /// by the TPM the public area is 88 bytes (the ECDSA scheme adds two bytes
+    /// over a scheme-NULL key).
+    pub(super) fn signing_template() -> Vec<u8> {
+        let mut public = Vec::new();
+        public.extend(ALG_ECC.to_be_bytes());
+        public.extend(ALG_SHA256.to_be_bytes());
+        public.extend(SIGN_KEY_ATTRS.to_be_bytes());
+        public.extend(0u16.to_be_bytes()); // authPolicy size 0
+        public.extend(ALG_NULL.to_be_bytes()); // symmetric NULL (signing key)
+        public.extend(ALG_ECDSA.to_be_bytes()); // scheme ECDSA
+        public.extend(ALG_SHA256.to_be_bytes()); // scheme hash
+        public.extend(CURVE_NIST_P256.to_be_bytes());
+        public.extend(ALG_NULL.to_be_bytes()); // kdf NULL
+        public.extend(0u16.to_be_bytes()); // unique.x size 0
+        public.extend(0u16.to_be_bytes()); // unique.y size 0
+        public
+    }
+
+    pub(super) fn create_signing_key() -> Result<(Vec<u8>, Vec<u8>)> {
+        let tbs = Tbs::connect().context("failed to open TBS context")?;
+
+        let resp = tbs.submit(&create_primary_cmd(), 8192)?;
+        let parent = u32::from_be_bytes([resp[10], resp[11], resp[12], resp[13]]);
+
+        // TPM2B_SENSITIVE_CREATE: empty userAuth, empty data.
+        let mut params = Vec::new();
+        params.extend(4u16.to_be_bytes());
+        params.extend(0u16.to_be_bytes());
+        params.extend(0u16.to_be_bytes());
+        let public = signing_template();
+        params.extend((public.len() as u16).to_be_bytes());
+        params.extend_from_slice(&public);
+        params.extend(0u16.to_be_bytes()); // outsideInfo size 0
+        params.extend([0u8; 4]); // TPML_PCR_SELECTION { count = 0 }
+
+        let resp = tbs.submit(&command(CC_CREATE, &[parent], true, &params), 8192)?;
+        tbs.flush(parent);
+
+        // TPMS_CREATION_DATA follows outPublic; only the first two TPMS are used.
+        let tag = u16::from_be_bytes([resp[0], resp[1]]);
+        let p = if tag == ST_SESSIONS {
+            &resp[14..]
+        } else {
+            &resp[10..]
+        };
+        let plen = u16::from_be_bytes([p[0], p[1]]) as usize;
+        if p.len() < 2 + plen + 2 {
+            bail!("TPM2_Create response truncated (outPrivate)");
+        }
+        let priv_blob = p[..2 + plen].to_vec();
+        let q = &p[2 + plen..];
+        let ulen = u16::from_be_bytes([q[0], q[1]]) as usize;
+        if q.len() < 2 + ulen {
+            bail!("TPM2_Create response truncated (outPublic)");
+        }
+        // Callers store TPM2B_PRIVATE as-is and TPMT_PUBLIC without its size
+        // prefix, which is exactly how the Duo key files are shaped.
+        let pub_blob = q[2..2 + ulen].to_vec();
+        Ok((priv_blob, pub_blob))
+    }
+
     /// Minimal ASN.1 DER `SEQUENCE(INTEGER r, INTEGER s)` (with sign padding).
     pub(super) fn der_ecdsa(r: &[u8], s: &[u8]) -> Vec<u8> {
         let r = der_integer(r);
@@ -379,5 +468,24 @@ mod tests {
         assert_eq!(u16::from_be_bytes([params[6], params[7]]), 26);
         // public starts with ECC type
         assert_eq!(&params[8..10], &0x0023u16.to_be_bytes());
+    }
+
+    #[test]
+    fn test_signing_template_layout() {
+        let t = crate::crypto::tpm_sign::windows::signing_template();
+        // Returns the TPMT_PUBLIC *content* only: 24 bytes. The 88-byte size
+        // Duo writes to `publickey-*` belongs to the full TPM2B_PUBLIC, whose
+        // 2-byte length prefix is added by `create_signing_key()`.
+        assert_eq!(t.len(), 24);
+        assert_eq!(&t[0..2], &0x0023u16.to_be_bytes()); // ECC
+        assert_eq!(&t[2..4], &0x000Bu16.to_be_bytes()); // SHA-256 nameAlg
+        assert_eq!(
+            u32::from_be_bytes([t[4], t[5], t[6], t[7]]),
+            0x0004_0072
+        ); // sign attrs
+        // scheme = ECDSA (0x0018) + hash SHA-256, not NULL.
+        assert_eq!(&t[12..14], &0x0018u16.to_be_bytes());
+        assert_eq!(&t[14..16], &0x000Bu16.to_be_bytes());
+        assert_eq!(&t[16..18], &0x0003u16.to_be_bytes()); // P-256
     }
 }

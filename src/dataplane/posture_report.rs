@@ -34,8 +34,13 @@
 //!                                then `C:\ProgramData\Duo\Keys` as a legacy
 //!                                bootstrap fallback)
 //! - `ZTA_POSTURE_SIGN_MODE`     `tpm` (in-process TBS signing), `subprocess`
-//!                                (duosign.exe), or `auto` (default: TPM
-//!                                first, external signer as fallback)
+//!                                (duosign.exe), `auto` (default: TPM
+//!                                first, external signer as fallback), or
+//!                                `software` (plaintext P-256 PEM signing for
+//!                                TPM-less hosts such as cloud VMs)
+//! - `ZTA_POSTURE_PRIVKEY_PEM`    plaintext P-256 private key (PKCS#8 PEM) for
+//!                                `software` mode. Must be the private half of
+//!                                the server-registered device public key.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,6 +64,11 @@ const ENV_SIGNER: &str = "ZTA_POSTURE_SIGNER";
 const ENV_PRIVKEY: &str = "ZTA_POSTURE_PRIVKEY";
 const ENV_PUBKEY: &str = "ZTA_POSTURE_PUBKEY";
 const ENV_SIGN_MODE: &str = "ZTA_POSTURE_SIGN_MODE";
+/// PEM-encoded plaintext P-256 private key (PKCS#8 or SEC1) used by the
+/// `software` sign mode on hosts with no TPM (e.g. cloud VMs). The key MUST be
+/// the private half of the public key the server has on file for this device,
+/// otherwise the posture endpoint answers `400 Payload does not match signature`.
+const ENV_PRIVKEY_PEM: &str = "ZTA_POSTURE_PRIVKEY_PEM";
 
 const DEFAULT_SSE_HOST: &str = "sseposture-routing-commercial.k8s.5c10.org";
 
@@ -117,11 +127,24 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
             );
             return;
         }
-        let (privkey, pubkey) = match resolve_keys() {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::info!("Posture self-report not started: {e:#}");
+        // `software` mode signs with a plaintext PEM key (cloud VMs without a
+        // TPM) and does not need the Duo TPM key blobs, so skip their lookup.
+        let (privkey, pubkey) = if sign_mode == "software" {
+            if std::env::var(ENV_PRIVKEY_PEM).is_err() {
+                tracing::info!(
+                    "Posture self-report not started: {ENV_SIGN_MODE}=software \
+                     requires {ENV_PRIVKEY_PEM}"
+                );
                 return;
+            }
+            (PathBuf::new(), PathBuf::new())
+        } else {
+            match resolve_keys() {
+                Ok(k) => k,
+                Err(e) => {
+                    tracing::info!("Posture self-report not started: {e:#}");
+                    return;
+                }
             }
         };
         if !payload_path.exists() {
@@ -329,7 +352,12 @@ pub async fn run_once(
         .unwrap_or_else(|| "auto".to_string());
     let signer = resolve_signer(base_dir);
 
-    let (privkey, pubkey) = match device_id {
+    let (privkey, pubkey) = if sign_mode == "software" {
+        // Cloud-VM path: no TPM key blobs needed; sign_payload reads the
+        // plaintext PEM key from ZTA_POSTURE_PRIVKEY_PEM directly.
+        (PathBuf::new(), PathBuf::new())
+    } else {
+        match device_id {
         Some(id) => {
             // Our own store first, then Duo's key store (bootstrap), then the
             // config dir — all survive a Duo Desktop uninstall.
@@ -362,6 +390,7 @@ pub async fn run_once(
             }
         }
         None => resolve_keys()?,
+        }
     };
 
     let client = reqwest::Client::builder()
@@ -400,8 +429,8 @@ fn frozen_payload_str(payload_path: &Path) -> Result<String> {
 /// the Windows local-time API. No external timestamp crate needed.
 #[cfg(target_os = "windows")]
 fn local_timestamp_string() -> String {
-    
     #[repr(C)]
+    #[allow(non_snake_case)] // Win32 SYSTEMTIME field names
     struct SYSTEMTIME {
         wYear: u16,
         wMonth: u16,
@@ -450,6 +479,7 @@ fn posture_regen_enabled() -> bool {
 #[cfg(target_os = "windows")]
 fn utc_timestamp_string() -> String {
     #[repr(C)]
+    #[allow(non_snake_case)] // Win32 SYSTEMTIME field names
     struct SYSTEMTIME {
         wYear: u16,
         wMonth: u16,
@@ -599,9 +629,9 @@ pub(crate) async fn post_once(
         .as_object_mut()
         .ok_or_else(|| anyhow!("frozen payload must be a JSON object"))?;
     // Fresh report txid, unless the caller pins the enrollment txid
-    // (OPEN_CISCO_ZTA_KEEP_TXID) so the attestation is linked to the
+    // (ZTA_KEEP_TXID) so the attestation is linked to the
     // DHA enrollment's duo_enrollment_token server-side.
-    if std::env::var("OPEN_CISCO_ZTA_KEEP_TXID").is_err() {
+    if std::env::var("ZTA_KEEP_TXID").is_err() {
         obj.insert("txid".into(), Value::String(uuid::Uuid::new_v4().to_string()));
     }
 
@@ -612,12 +642,12 @@ pub(crate) async fn post_once(
 
     let (signature, via) = sign_payload(signer, privkey, pubkey, &payload_b64, sign_mode)?;
 
-    // Optional registration_signature (OPEN_CISCO_ZTA_REG_SIG=<pem path>):
+    // Optional registration_signature (ZTA_REG_SIG=<pem path>):
     // ECDSA over SHA256(SHA256(decoded payload)), ASN.1 DER, base64 — same
     // construction as registration/complete. Needed so the server can link
     // the attestation report to the DHA enrollment (the enroll key is only
     // known from the registration payload).
-    let reg_sig: Value = match std::env::var("OPEN_CISCO_ZTA_REG_SIG") {
+    let reg_sig: Value = match std::env::var("ZTA_REG_SIG") {
         Ok(pem_path) => {
             use sha2::{Digest, Sha256};
             let pem = std::fs::read_to_string(&pem_path)
@@ -802,6 +832,33 @@ fn sign_payload(
     payload_b64: &str,
     mode: &str,
 ) -> Result<(String, &'static str)> {
+    // Software ECDSA-P256 signing for hosts without a TPM (cloud VMs). Signs
+    // the same digest chain as the TPM/duosign paths — SHA256(SHA256(decoded
+    // payload)) — so the server verifies it identically. Requires a plaintext
+    // private key whose public half matches the device key registered server-side.
+    if mode == "software" {
+        use p256::ecdsa::signature::hazmat::PrehashSigner;
+        use p256::pkcs8::DecodePrivateKey;
+        let pem_path = std::env::var(ENV_PRIVKEY_PEM)
+            .with_context(|| format!("{ENV_SIGN_MODE}=software requires {ENV_PRIVKEY_PEM}"))?;
+        let pem = fs::read_to_string(&pem_path)
+            .with_context(|| format!("read {ENV_PRIVKEY_PEM} {pem_path}"))?;
+        let signing_key = p256::ecdsa::SigningKey::from_pkcs8_pem(&pem)
+            .context("parse P-256 private key (PKCS#8 PEM; convert SEC1 with `openssl pkcs8 -topk8 -nocrypt`)")?;
+        let payload_bytes: Vec<u8> = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            payload_b64.as_bytes(),
+        )
+        .context("decode base64 payload for software signing")?;
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(&sha2::Sha256::digest(&payload_bytes));
+        let sig: p256::ecdsa::Signature = signing_key
+            .sign_prehash(&digest[..])
+            .context("software ECDSA sign failed")?;
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_der());
+        return Ok((sig_b64, "software"));
+    }
+
     let priv_blob = fs::read(privkey).with_context(|| format!("read {}", privkey.display()))?;
     let pub_blob = fs::read(pubkey).with_context(|| format!("read {}", pubkey.display()))?;
 

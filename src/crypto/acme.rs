@@ -305,7 +305,7 @@ impl AcmeClient {
         // Experiment hook: RFC 8555 "onlyReturnExisting" lets us probe whether
         // the current JWS key already has an account with the CA (i.e. whether
         // the official enrollment reused this key). No account is created.
-        let payload = if std::env::var("OCZ_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
+        let payload = if std::env::var("ZTA_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
             serde_json::to_vec(&serde_json::json!({ "onlyReturnExisting": true }))?
         } else {
             serde_json::to_vec(&serde_json::json!({
@@ -317,7 +317,7 @@ impl AcmeClient {
             .send_jws(new_account_url, new_nonce_url, &payload, &[])
             .await?;
 
-        if std::env::var("OCZ_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
+        if std::env::var("ZTA_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
             println!("  [ACME account probe] onlyReturnExisting -> HTTP {status} body={text}");
         }
 

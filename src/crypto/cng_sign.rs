@@ -182,8 +182,7 @@ pub fn export_pubkey_coords_prov(
     provider: &str,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     use windows_sys::Win32::Security::Cryptography::{
-        NCryptExportKey, NCryptFreeObject, NCRYPT_FLAGS, NCRYPT_KEY_HANDLE,
-        NCRYPT_PROV_HANDLE,
+        NCryptExportKey, NCryptFreeObject, NCRYPT_FLAGS,
     };
 
     unsafe {
@@ -243,6 +242,86 @@ pub fn export_pubkey_coords_prov(
 #[cfg(not(windows))]
 pub fn export_pubkey_coords(_key_name: &str) -> Result<(Vec<u8>, Vec<u8>)> {
     bail!("CNG key export is only available on Windows")
+}
+
+/// Create a persisted ECDSA P-256 CNG key for use as the ACME account key.
+///
+/// This mirrors the official agent's persisted account key path (its
+/// `AcmeEnroller` calls `GetAccountPubKey` / `SignDataWithAccountKey` on a
+/// machine-stable key rather than an ephemeral one). The private part never
+/// leaves the CNG provider: with `MS_PLATFORM_CRYPTO_PROVIDER` it is
+/// TPM-resident, with `MS_KEY_STORAGE_PROVIDER` it is software-persisted.
+///
+/// `machine = true` creates a `LM` key visible to the service; `overwrite`
+/// maps to `NCRYPT_OVERWRITE_KEY_FLAG`.
+#[cfg(windows)]
+pub fn create_p256_key_prov(
+    container: &str,
+    provider: &str,
+    machine: bool,
+    overwrite: bool,
+) -> Result<()> {
+    use windows_sys::Win32::Security::Cryptography::{
+        NCryptCreatePersistedKey, NCryptFinalizeKey, NCryptFreeObject,
+        NCryptOpenStorageProvider, NCRYPT_ECDSA_P256_ALGORITHM, NCRYPT_FLAGS,
+        NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_OVERWRITE_KEY_FLAG,
+        NCRYPT_PROV_HANDLE,
+    };
+
+    unsafe {
+        let provider_name: Vec<u16> = provider
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut prov: NCRYPT_PROV_HANDLE = 0;
+        let st = NCryptOpenStorageProvider(&mut prov, provider_name.as_ptr(), 0);
+        if st != 0 {
+            bail!("NCryptOpenStorageProvider({provider}) failed: {st:#x}");
+        }
+
+        let key_name: Vec<u16> = container.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut flags: NCRYPT_FLAGS = if machine { NCRYPT_MACHINE_KEY_FLAG } else { 0 };
+        if overwrite {
+            flags |= NCRYPT_OVERWRITE_KEY_FLAG;
+        }
+        let mut key: NCRYPT_KEY_HANDLE = 0;
+        let st = NCryptCreatePersistedKey(
+            prov,
+            &mut key,
+            NCRYPT_ECDSA_P256_ALGORITHM,
+            key_name.as_ptr(),
+            0,
+            flags,
+        );
+        if st != 0 {
+            let _ = NCryptFreeObject(prov);
+            bail!(
+                "NCryptCreatePersistedKey({container}) in {provider} failed: {st:#x} \
+                 (if the container already exists, pass --force)"
+            );
+        }
+
+        let st = NCryptFinalizeKey(key, 0);
+        if st != 0 {
+            let _ = NCryptFreeObject(key);
+            let _ = NCryptFreeObject(prov);
+            bail!("NCryptFinalizeKey({container}) failed: {st:#x}");
+        }
+
+        let _ = NCryptFreeObject(key);
+        let _ = NCryptFreeObject(prov);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn create_p256_key_prov(
+    _container: &str,
+    _provider: &str,
+    _machine: bool,
+    _overwrite: bool,
+) -> Result<()> {
+    bail!("CNG key creation is only available on Windows")
 }
 
 /// Parse a `BCRYPT_ECDSA_SIGNATURE` blob: magic "ECS1" (4 bytes),

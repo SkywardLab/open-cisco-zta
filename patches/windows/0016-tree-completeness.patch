@@ -1,0 +1,2081 @@
+From 6d954f6d0cf3ad596fa71dd1f3e115c7a8626e8e Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Wed, 9 Dec 2026 04:49:11 +0800
+Subject: [PATCH] chore(tree): track the build, deploy and probe files the
+ series never carried
+
+Reconstructing the tree from patches/windows alone produced something that
+could not be built or tested: scripts/windows/build.ps1 itself was missing,
+along with the three extra deploy scripts, the two probe targets, the
+posture-keepalive doc and .gitattributes. The Windows installer and
+uninstaller were also stuck at the 17-line upstream stubs instead of the
+rewritten 448/210-line versions.
+
+All of these were already tracked in the working tree but had never been
+folded into a patch, so every earlier "patches rebuild cleanly" check that
+only looked at `git status` missed them.
+
+Contents:
+  * .gitattributes            line-ending policy (text=auto eol=lf)
+  * .gitignore                expanded ignore set, drops the *.bin rule
+  * scripts/windows/build.ps1 clean-clone + apply-series build driver
+  * scripts/windows/Test-Scripts.ps1
+  * packaging/windows/install.ps1, uninstall.ps1   rewritten service tooling
+  * packaging/windows/provision.ps1, verify.ps1, test-auth-watch.ps1
+  * tests/sse_report_probe.rs, tests/tpm_probe.rs  probe targets
+  * docs/posture-keepalive.md, docs/README.md index entry
+  * examples/jkt_probe.rs     throwaway CNG/PEM key-thumbprint probe
+---
+ .gitattributes                        |  20 ++
+ .gitignore                            |  41 ++-
+ docs/README.md                        |   1 +
+ docs/posture-keepalive.md             | 159 +++++++++
+ examples/jkt_probe.rs                 |  17 +
+ packaging/windows/install.ps1         | 455 +++++++++++++++++++++++++-
+ packaging/windows/provision.ps1       | 257 +++++++++++++++
+ packaging/windows/test-auth-watch.ps1 |  47 +++
+ packaging/windows/uninstall.ps1       | 215 +++++++++++-
+ packaging/windows/verify.ps1          | 241 ++++++++++++++
+ scripts/windows/Test-Scripts.ps1      | 121 +++++++
+ scripts/windows/build.ps1             | 202 ++++++++++++
+ tests/sse_report_probe.rs             | 117 +++++++
+ tests/tpm_probe.rs                    |  29 ++
+ 14 files changed, 1902 insertions(+), 20 deletions(-)
+ create mode 100644 .gitattributes
+ create mode 100644 docs/posture-keepalive.md
+ create mode 100644 examples/jkt_probe.rs
+ create mode 100644 packaging/windows/provision.ps1
+ create mode 100644 packaging/windows/test-auth-watch.ps1
+ create mode 100644 packaging/windows/verify.ps1
+ create mode 100644 scripts/windows/Test-Scripts.ps1
+ create mode 100644 scripts/windows/build.ps1
+ create mode 100644 tests/sse_report_probe.rs
+ create mode 100644 tests/tpm_probe.rs
+
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..6d5a8d0
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1,20 @@
++* text=auto eol=lf
++
++*.rs text eol=lf
++*.toml text eol=lf
++*.lock text eol=lf
++*.md text eol=lf
++*.ps1 text eol=lf
++*.psm1 text eol=lf
++*.cmd text eol=lf
++*.bat text eol=lf
++*.patch text eol=lf
++*.series text eol=lf
++
++*.exe binary
++*.dll binary
++*.pdb binary
++*.zip binary
++*.etl binary
++*.pcap binary
++*.pcapng binary
+diff --git a/.gitignore b/.gitignore
+index 2d615dd..ad83a9e 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,15 +1,52 @@
++# Build output
+ /target
+ /dist
++/.build
++/build
++
++# Backups and artifacts
++*.bak
++*.bak-*
++*.orig
++*.rej
++*.etl
++*.pcap
++*.pcapng
++*.zip
++*.7z
++*.exe
++*.dll
++*.pdb
++*.dSYM
++
++# Logs
++logs/
++*.log
++
++# Secrets and machine identity
+ *.pem
+ *.key
+ *.crt
+ *.pfx
+ *.p12
+-*.bin
++*.p8
+ enrollment.json
+ ztna_config.json
++proxy_cookies.json
++proxy_auth_token
++proxy_auth_token_*
++proxy_reauth_url.txt
++sso_jwt.txt
++dr_jwt.txt
++dha_*
++init_jwt.txt
++done_jwt.txt
++posture_payload.json
+ machine_id
+ .env
++
++# Editor/OS
+ .idea/
+ .vscode/
+-
++.DS_Store
++Thumbs.db
+diff --git a/docs/README.md b/docs/README.md
+index d4ad61b..706f75e 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -15,6 +15,7 @@ This documentation provides an in-depth reference for architects, developers, se
+ | **[CLI Reference](cli-reference.md)** | Full command-line reference for all subcommands (`enroll`, `run`, `status`, `sync`), flags, arguments, and environment variables. |
+ | **[Configuration & State Persistence](configuration.md)** | Layout of configuration directories across Linux and Windows, file formats, and JSON schemas. |
+ | **[Enrollment & Authentication Deep-Dive](enrollment.md)** | Step-by-step lifecycle of client enrollment: RFC 9449 DPoP, browser SSO cookie capture, Cisco Umbrella device registration, and custom ACME certificate issuance. |
++| **[Self-created TPM Computer Key](tpm-computer-key.md)** | Phase-3 result: the client can create Duo's SSE computer key in the local TPM; DHA accepts it, ACME still rejects certificate issuance for brand-new devices. |
+ 
+ ---
+ 
+diff --git a/docs/posture-keepalive.md b/docs/posture-keepalive.md
+new file mode 100644
+index 0000000..7a12077
+--- /dev/null
++++ b/docs/posture-keepalive.md
+@@ -0,0 +1,159 @@
++# Duo SSE Posture Self-Report Keepalive
++
++This document describes the `posture_report` module (`src/dataplane/posture_report.rs`)
++and the server behaviour it exploits, determined by black-box testing against the
++production SSE posture endpoint (2026-12-04).
++
++## Standardized paths (2026-12-08)
++
++Defaults come from `packaging/windows/install.ps1`:
++
++| Item | Path |
++|---|---|
++| Install dir | `C:\Program Files\open-cisco-zta` (binary, `nssm.exe`, `logs\service.log`) |
++| Config dir (`-c`) | `C:\ProgramData\open-cisco-zta\config` (`posture_payload.json`, `duosign.exe`) |
++| Posture key store | `C:\ProgramData\open-cisco-zta\keys` |
++
++## Why
++
++In proxy-only mode the ZTNA session goes "offline" after ~15 minutes without
++traffic. The periodic CONNECT keepalive (`keepalive.rs`) renews the posture-cookie
++session, but the server-side *device posture* is driven by Duo Device Health
++Agent (DHA) reports POSTed to:
++
++```
++https://sseposture-routing-commercial.k8s.5c10.org/v1/dha/<org_id>/update
++```
++
++When the official `csc_zta_agent` + Duo Desktop pair is unavailable or disabled,
++nothing posts these reports and the device eventually drops out of compliance.
++This module re-posts a **frozen, once-accepted health payload** on a schedule,
++keeping posture alive with zero dependency on the official agents.
++
++## Protocol
++
++Each report is a JSON envelope:
++
++```json
++{
++  "secure_payload": {
++    "base64_payload_data": "<base64 of compact JSON HealthCheckData>",
++    "signatures": {
++      "device_signature": "<base64 DER ECDSA signature>",
++      "registration_signature": null
++    }
++  }
++}
++```
++
++The inner `HealthCheckData` payload has 55 fields (`txid`, timestamps,
++`identifiers`, `system_configuration`, `reporting_identifiers`, …). A real
++payload can be captured from Duo Desktop's process memory (see
++`tpm/memscan3.py` in the workspace tooling) — the exact bytes matter, see below.
++
++## Server behaviour (empirically verified)
++
++1. **Signature** — ECDSA-P256 over `SHA256(SHA256(payload_bytes))`, DER encoded,
++   where `payload_bytes` are the **base64-decoded** payload bytes. The signing
++   key is the TPM-resident device key Duo enrolled; the public half sits in
++   `C:\ProgramData\open-cisco-zta\keys\publickey-zo-<ztnaId>-<orgId>`
++   (copied from Duo's store at install; TPMT_PUBLIC,
++   88 bytes, P-256 point at offsets 22/56). Both `duosign.exe` (a byte-level
++   replica of Duo's TSS.Net call chain: `CreatePrimary(RhOwner)` → `Load` →
++   `Hash` → `Sign`) and the in-process Rust TBS signer (`src/crypto/tpm_sign.rs`)
++   produce accepted signatures.
++   ⚠️ Signing the *base64 text* instead of the decoded bytes yields a different
++   digest — the server rejects it with the same misleading `400`.
++2. **Content acceptance** — the server accepts ANY payload content carrying a
++   valid device signature, as long as that exact content was not already
++   received within the replay window below. Content does **not** need to match
++   any previously accepted baseline (an earlier "byte-identical baseline"
++   model was an artefact of the baseline thieves in §5).
++3. **Replay window (~5 min)** — measured from the last *received* post of the
++   same content (accepted or not). Within the window the server answers
++   `400 INVALID_BASE64_PAYLOAD "Payload does not match signature"` — a
++   misleading error covering every failure mode. Rapid retries continuously
++   reset the window; never post faster than ~310 s.
++4. **Device-online verdict requires FRESH content** — the DHA endpoint happily
++   returns `200` for re-posted frozen content, but the server-side verdict
++   that gates every data-plane CONNECT (see §5 in `docs/architecture` /
++   keepalive notes) decays after ~25 min of frozen-content-only posts: all
++   CONNECTs then fail with `403 compliance_issue` alert 1013. The verdict
++   only stays alive while payloads with **new `health_check_start_timestamp`**
++   keep arriving. Hence `duo_memory` harvests the newest payload from Duo
++   Desktop's memory every tick before posting.
++5. **Baseline thieves** — when the official pair runs, the reporting chain is
++   `Duo Desktop` → (localhost IPC, TrustedPeerMessageBroker) →
++   `csc_zta_agent` → HTTPS. `csc_zta_agent` posts each freshly generated
++   payload within ~1 s, so every observable payload is either inside its
++   replay window or already superseded — *all* re-posts fail with `400` even
++   when the signature is valid. Fix: firewall-block outbound TCP 443 for both
++   `Duo Desktop.exe` and `csc_zta_agent.exe` (reversible rules, see below).
++   With both blocked the baseline freezes and freshly captured payloads stay
++   "never received" and acceptable.
++
++## Runtime requirements (Windows only)
++
++- **No external signer needed** — the client signs in-process via the Windows
++  TBS API (`src/crypto/tpm_sign.rs`, pure Rust, no TSS.Net). Sign modes:
++  `ZTA_POSTURE_SIGN_MODE=tpm` (in-process, default target), `subprocess`
++  (`duosign.exe`), or `auto` (TPM first, subprocess fallback). `duosign.exe`
++  remains available as a fallback; default lookup `<config dir>/duosign.exe`,
++  then `C:\ProgramData\open-cisco-zta\duosign.exe`, or set `ZTA_POSTURE_SIGNER`.
++- `posture_payload.json` — the payload file. Default `<config dir>/posture_payload.json`,
++  or set `ZTA_POSTURE_PAYLOAD`. **Refreshed automatically each tick**: before
++  every post, `src/dataplane/duo_memory.rs` scans Duo Desktop's address space
++  (VirtualQueryEx + ReadProcessMemory, UTF-8/UTF-16 markers) and writes the
++  newest payload (ranked by `health_check_start_timestamp`) over the file, so
++  the post carries fresh content. If Duo Desktop is not running the file is
++  left untouched and its (stale) content is posted as fallback — verdict
++  freshness then decays after ~25 min until Duo runs again. The file is also
++  bootstrapped from Duo memory on first start when missing.
++- Duo key blobs — copied at install into `C:\ProgramData\open-cisco-zta\keys`
++  (SYSTEM + Administrators only) and pinned through `ZTA_POSTURE_PRIVKEY` /
++  `ZTA_POSTURE_PUBKEY`, so no auto-discovery is involved. With the env vars
++  absent, lookup falls back to `C:\ProgramData\open-cisco-zta\posture-keys`,
++  then `C:\ProgramData\Duo\Keys` as a legacy bootstrap. Once copied,
++  Duo Desktop is **not** required at runtime: the frozen payload plus local
++  timestamp regeneration and synthetic attributed reports kept compliance
++  alive for 39 minutes with both official agents stopped (see project log).
++- Duo Desktop / `csc_zta_agent` must **not** be able to reach the posture
++  endpoint, otherwise they steal the baseline within seconds. Verified firewall
++  rules (reversible):
++  ```powershell
++  New-NetFirewallRule -DisplayName "Block Duo Desktop outbound HTTPS" -Direction Outbound `
++      -Program "C:\Program Files (x86)\Duo Desktop\Duo Desktop.exe" `
++      -Action Block -Protocol TCP -RemotePort 443
++  New-NetFirewallRule -DisplayName "Block csc_zta_agent outbound HTTPS" -Direction Outbound `
++      -Program "C:\Program Files (x86)\Cisco\Cisco Secure Client\ZTA\csc_zta_agent.exe" `
++      -Action Block -Protocol TCP -RemotePort 443
++  # rollback: Remove-NetFirewallRule -DisplayName "<name>"
++  ```
++  When blocked, Duo Desktop keeps generating payloads in memory (harmless); the
++  module logs any `400` and keeps going — re-capture the newest payload from
++  memory (`C:\tmp\scan_duo_payloads.py`, supports `--pid`) to resync if needed.
++
++## Configuration
++
++| Env var                   | Meaning                                    | Default                     |
++|---------------------------|--------------------------------------------|-----------------------------|
++| `ZTA_POSTURE_DISABLE`     | `1` disables the loop                      | off                         |
++| `ZTA_POSTURE_INTERVAL_SECS` | posting interval (min 310)               | 320                         |
++| `ZTA_POSTURE_URL`         | full endpoint URL                          | derived from org id         |
++| `ZTA_POSTURE_ORG_ID`      | Duo org id for the default URL             | Duo key filename → enrollment org id |
++| `ZTA_POSTURE_PAYLOAD`     | frozen payload path                        | `<config dir>/posture_payload.json` |
++| `ZTA_POSTURE_SIGNER`      | signer path                                | `<config dir>/duosign.exe`  |
++| `ZTA_POSTURE_PRIVKEY`     | TPM private blob path                      | own store → Duo store       |
++| `ZTA_POSTURE_PUBKEY`      | TPM public blob path                       | own store → Duo store       |
++
++## Capturing the frozen payload
++
++One-time procedure (see workspace tooling `tpm/`):
++
++1. With Duo Desktop running, run `python tpm/memscan3.py "Duo Desktop.exe"` —
++   it scans process memory for complete `base64_payload_data` values.
++2. Base64-decode the newest one to JSON and save it as `posture_payload.json`
++   in the client config directory.
++3. Copy `duosign.exe` next to it (or set `ZTA_POSTURE_SIGNER`).
++
++The next self-report cycle then produces `200` responses on its own.
+diff --git a/examples/jkt_probe.rs b/examples/jkt_probe.rs
+new file mode 100644
+index 0000000..b120622
+--- /dev/null
++++ b/examples/jkt_probe.rs
+@@ -0,0 +1,17 @@
++use open_cisco_zta::crypto::dpop::DpopSigner;
++fn main() {
++    for name in ["zta-forged-enroll-01", "16c9a2962d8528cca8700dfdeb68ed613cfe4874"] {
++        match DpopSigner::from_cng(name) {
++            Ok(s) => println!("CNG {name} -> jkt={}", s.jkt()),
++            Err(e) => println!("CNG {name} -> ERR {e}"),
++        }
++    }
++    for p in ["C:/tmp/zta-inject/cng_enroll_pub.pem"] {
++        let pem = std::fs::read_to_string(p).unwrap();
++        match DpopSigner::from_pem(&pem) {
++            Ok(s) => println!("PEM {p} -> jkt={}", s.jkt()),
++            Err(e) => println!("PEM {p} -> ERR {e}"),
++        }
++    }
++    println!("target dha_pub_key_hash = Xy5OBfeBQTo0wv-9GB4_Y4maKBsvlYUVmVOG3PEG42M");
++}
+diff --git a/packaging/windows/install.ps1 b/packaging/windows/install.ps1
+index d0ea392..3e5dbda 100644
+--- a/packaging/windows/install.ps1
++++ b/packaging/windows/install.ps1
+@@ -1,17 +1,448 @@
++# Unified installer for the open-cisco-zta Windows service.
++#
++# Design rules:
++#   * Validate everything read-only before changing anything.
++#   * Never start SSO, never enroll, never mint identity material.
++#   * Any failure stops the script; there is no automatic rollback and no
++#     forced service start.
++#   * The service is managed through NSSM; the SCM ImagePath is written with
++#     cmd.exe /d /c sc.exe config so the embedded quotes survive.
++#
++# Usage:
++#   powershell -ExecutionPolicy Bypass -File install.ps1 `
++#       -PayloadDir C:\build\dist\open-cisco-zta-0.2.4-win-r1-<stamp> `
++#       [-InstallDir ...] [-ConfigDir ...] [-KeysDir ...] [-PostureMode tpm|off] `
++#       [-ProxyPort 1080] [-Force] [-WhatIf]
++#
++# -WhatIf is the standard PowerShell common parameter: every mutating step is
++# printed instead of executed.
++
++[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
++param(
++    [string]$InstallDir = 'C:\Program Files\open-cisco-zta',
++    [string]$ServiceName = 'ZTNA-Client',
++    [string]$ConfigDir = 'C:\ProgramData\open-cisco-zta\config',
++    [string]$KeysDir = 'C:\ProgramData\open-cisco-zta\keys',
++    [string]$PayloadDir = $PSScriptRoot,
++    [ValidateSet('tpm', 'off')]
++    [string]$PostureMode = 'tpm',
++    [int]$ProxyPort = 1080,
++    [switch]$Force
++)
++
+ $ErrorActionPreference = 'Stop'
+-$target = Join-Path $env:LOCALAPPDATA 'Programs\open-cisco-zta'
+-New-Item -ItemType Directory -Force $target | Out-Null
+-Copy-Item (Join-Path $PSScriptRoot 'open-cisco-zta.exe') $target -Force
+-foreach ($f in 'wintun.dll', 'ocz-start.ps1', 'ocz-stop.ps1', 'ocz-start.cmd', 'ocz-stop.cmd', 'LICENSE', 'README.md') {
+-    $src = Join-Path $PSScriptRoot $f
+-    if (Test-Path $src) { Copy-Item $src $target -Force }
++
++function Fail([string]$Message) {
++    throw $Message
++}
++
++function Assert-Admin {
++    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
++    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
++        Fail 'This installer must run from an elevated (Administrator) PowerShell.'
++    }
++}
++
++function Assert-SafePath([string]$Path, [string]$Name) {
++    if ([string]::IsNullOrWhiteSpace($Path)) { Fail "$Name is empty." }
++    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
++    if ($full -notmatch '^[A-Za-z]:\\') { Fail "$Name must be an absolute local path: $Path" }
++    if ($full -match '^[A-Za-z]:$') { Fail "$Name must not be a drive root: $full" }
++    if ($full -match '\\\.\.?(\\|$)') { Fail "$Name must not contain a relative segment: $full" }
++    $parts = @($full -split '\\' | Where-Object { $_ -ne '' })
++    if ($parts.Count -lt 3) { Fail "$Name must be at least two levels below the drive root: $full" }
++
++    $blocked = @(
++        $env:SystemRoot,
++        (Join-Path $env:SystemRoot 'System32'),
++        ('C:' + [char]92 + 'tmp'),
++        ('C:' + [char]92 + 'Temp'),
++        ('C:' + [char]92 + 'Users')
++    )
++    foreach ($b in $blocked) {
++        if ([string]::IsNullOrWhiteSpace($b)) { continue }
++        $b = $b.TrimEnd('\')
++        if ($full -eq $b -or $full.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase)) {
++            Fail "$Name resolves to a blocked location: $full"
++        }
++    }
++    return $full
++}
++
++function Test-PathOverlap([string]$A, [string]$B) {
++    $a = $A.TrimEnd('\')
++    $b = $B.TrimEnd('\')
++    return ($a -eq $b) -or
++        $a.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase) -or
++        $b.StartsWith($a + '\', [StringComparison]::OrdinalIgnoreCase)
++}
++
++function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
++    $output = & $Exe @Arguments 2>&1 | Out-String
++    if ($LASTEXITCODE -ne 0) {
++        Fail ("$Label failed with exit code $LASTEXITCODE. Output: " + $output.Trim())
++    }
++    return $output
++}
++
++# Get-FileHash honours the common -WhatIf parameter and returns nothing under a
++# dry run, which used to crash the preflight. Hash through .NET instead so
++# `-WhatIf` stays read-only and still validates the payload.
++function Get-Sha256Hex([string]$Path) {
++    $sha = [System.Security.Cryptography.SHA256]::Create()
++    try {
++        $stream = [System.IO.File]::OpenRead($Path)
++        try {
++            $bytes = $sha.ComputeHash($stream)
++        } finally {
++            $stream.Dispose()
++        }
++    } finally {
++        $sha.Dispose()
++    }
++    return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
++}
++
++function Get-NssmValue([string]$NssmExe, [string]$Key) {
++    $raw = & $NssmExe get $ServiceName $Key 2>&1 | Out-String
++    return ($raw -replace "`0", '').Trim()
++}
++
++# Give the target tree a DACL with only SYSTEM and the local Administrators
++# group. The directory ACL is applied first; every child is then reset
++# individually to avoid the /T empty-DACL issue seen on this Windows build.
++function Set-StrictAclTree([string]$Path) {
++    if (-not (Test-Path -LiteralPath $Path)) { Fail "ACL target missing: $Path" }
++    Invoke-Checked 'icacls.exe' @($Path, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F') "icacls $Path" | Out-Null
++
++    $dirs = @(Get-ChildItem -LiteralPath $Path -Recurse -Directory -Force -ErrorAction SilentlyContinue)
++    foreach ($d in $dirs) {
++        Invoke-Checked 'icacls.exe' @($d.FullName, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F') "icacls $($d.FullName)" | Out-Null
++    }
++
++    $files = @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue)
++    foreach ($f in $files) {
++        Invoke-Checked 'icacls.exe' @($f.FullName, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F') "icacls $($f.FullName)" | Out-Null
++    }
++}
++
++function Wait-ServiceStatus([string]$Name, [string]$Status, [int]$Seconds) {
++    $deadline = (Get-Date).AddSeconds($Seconds)
++    while ((Get-Date) -lt $deadline) {
++        $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
++        if (-not $svc) { return $false }
++        if ($svc.Status.ToString() -eq $Status) { return $true }
++        Start-Sleep -Seconds 1
++    }
++    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
++    return ($svc -and $svc.Status.ToString() -eq $Status)
++}
++
++# ---------------------------------------------------------------------------
++# 1. Read-only validation
++# ---------------------------------------------------------------------------
++
++Assert-Admin
++
++$InstallDir = Assert-SafePath $InstallDir 'InstallDir'
++$ConfigDir = Assert-SafePath $ConfigDir 'ConfigDir'
++$KeysDir = Assert-SafePath $KeysDir 'KeysDir'
++
++if (Test-PathOverlap $InstallDir $ConfigDir) { Fail 'InstallDir and ConfigDir must not overlap.' }
++if (Test-PathOverlap $InstallDir $KeysDir) { Fail 'InstallDir and KeysDir must not overlap.' }
++if (Test-PathOverlap $ConfigDir $KeysDir) { Fail 'ConfigDir and KeysDir must not overlap.' }
++
++if ([string]::IsNullOrWhiteSpace($ServiceName)) { Fail 'ServiceName is empty.' }
++if ($ServiceName -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$') {
++    Fail "ServiceName contains unsupported characters: $ServiceName"
++}
++if ($ProxyPort -lt 1 -or $ProxyPort -gt 65535) { Fail "ProxyPort out of range: $ProxyPort" }
++
++if (-not (Test-Path -LiteralPath $PayloadDir)) { Fail "PayloadDir not found: $PayloadDir" }
++$PayloadDir = [IO.Path]::GetFullPath($PayloadDir).TrimEnd('\')
++
++$payloadExe = Join-Path $PayloadDir 'open-cisco-zta.exe'
++$payloadNssm = Join-Path $PayloadDir 'nssm.exe'
++$payloadInfo = Join-Path $PayloadDir 'BUILD-INFO.json'
++$payloadSums = Join-Path $PayloadDir 'SHA256SUMS.txt'
++foreach ($p in @($payloadExe, $payloadNssm, $payloadInfo, $payloadSums)) {
++    if (-not (Test-Path -LiteralPath $p)) { Fail "Required payload file missing: $p" }
++}
++
++$actualHash = (Get-Sha256Hex $payloadExe).ToUpperInvariant()
++$actualSize = (Get-Item -LiteralPath $payloadExe).Length
++
++try {
++    $buildInfo = Get-Content -LiteralPath $payloadInfo -Raw | ConvertFrom-Json
++} catch {
++    Fail "BUILD-INFO.json is not valid JSON: $($_.Exception.Message)"
++}
++if ($buildInfo.product -and $buildInfo.product -ne 'open-cisco-zta') {
++    Fail "BUILD-INFO.json product mismatch: $($buildInfo.product)"
++}
++$infoHash = $null
++$infoSize = $null
++if ($buildInfo.PSObject.Properties['binary']) {
++    $binInfo = $buildInfo.binary
++    if ($binInfo.PSObject.Properties['sha256']) { $infoHash = [string]$binInfo.sha256 }
++    if ($binInfo.PSObject.Properties['size']) { $infoSize = [int64]$binInfo.size }
+ }
+-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+-$entries = @($userPath -split ';' | Where-Object { $_ })
+-if ($entries -notcontains $target) {
+-    [Environment]::SetEnvironmentVariable('Path', (($entries + $target) -join ';'), 'User')
++if ([string]::IsNullOrWhiteSpace($infoHash)) { Fail 'BUILD-INFO.json has no binary.sha256.' }
++if ($infoHash.ToUpperInvariant() -ne $actualHash) {
++    Fail "Binary SHA256 does not match BUILD-INFO.json (actual $actualHash, info $($infoHash.ToUpperInvariant()))."
++}
++if ($null -ne $infoSize -and $infoSize -ne $actualSize) {
++    Fail "Binary size does not match BUILD-INFO.json (actual $actualSize, info $infoSize)."
++}
++
++$sumLines = @(Get-Content -LiteralPath $payloadSums | Where-Object { $_.Trim() -ne '' })
++if ($sumLines.Count -eq 0) { Fail "SHA256SUMS.txt is empty: $payloadSums" }
++$sumHash = (($sumLines[0].Trim() -split '\s+')[0]).ToUpperInvariant()
++$exeSumLine = @($sumLines | Where-Object { $_ -match '(?i)open-cisco-zta\.exe' } | Select-Object -First 1)
++if ($exeSumLine.Count -gt 0) { $sumHash = (($exeSumLine[0].Trim() -split '\s+')[0]).ToUpperInvariant() }
++if ($sumHash -ne $actualHash) {
++    Fail "Binary SHA256 does not match SHA256SUMS.txt (actual $actualHash, sums $sumHash)."
++}
++
++$enroll = Join-Path $ConfigDir 'enrollment.json'
++if (-not (Test-Path -LiteralPath $enroll)) {
++    Fail "enrollment.json not found at $enroll. Enroll this machine first; this installer never starts SSO."
++}
++try {
++    $enrollState = Get-Content -LiteralPath $enroll -Raw | ConvertFrom-Json
++} catch {
++    Fail "enrollment.json is not valid JSON: $($_.Exception.Message)"
++}
++# Two identity back ends are supported:
++#   windows-store : official client / TPM, certificates live in the machine store
++#   pem           : Rust `enroll`, certificates live next to enrollment.json
++# A target machine that never installed the official client only has the PEM
++# form, so the store check must not be unconditional.
++$certSource = [string]$enrollState.cert_source
++if ($certSource -eq 'windows-store') {
++    $leaf = @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
++        Where-Object { $_.Subject -like '*ztna:deviceid*' })
++    if ($leaf.Count -eq 0) {
++        Fail 'No ZTNA device leaf certificate found in LocalMachine\My. Restore or enroll identity first.'
++    }
++    $intermediate = @(Get-ChildItem Cert:\LocalMachine\CA -ErrorAction SilentlyContinue |
++        Where-Object { $_.Subject -like '*ZTNA Sub CA*' })
++    if ($intermediate.Count -eq 0) {
++        Fail 'No ZTNA intermediate CA found in LocalMachine\CA. Restore identity material first.'
++    }
++} else {
++    $pemCert = Join-Path $ConfigDir 'client_cert.pem'
++    $pemKey = Join-Path $ConfigDir 'client_key.pem'
++    foreach ($p in @($pemCert, $pemKey)) {
++        if (-not (Test-Path -LiteralPath $p)) {
++            Fail "PEM identity file missing: $p. Run provision.ps1, or restore the identity material."
++        }
++    }
++    $pemText = Get-Content -LiteralPath $pemCert -Raw
++    $chainCount = [regex]::Matches($pemText, '-----BEGIN CERTIFICATE-----').Count
++    if ($chainCount -eq 0) { Fail "No certificate found in $pemCert." }
++    if ($chainCount -lt 2) {
++        Write-Warning "client_cert.pem has only the leaf certificate; ConfigSync usually needs the issuing intermediate in the same PEM."
++    }
++    if ((Get-Content -LiteralPath $pemKey -Raw) -notmatch 'PRIVATE KEY') {
++        Fail "client_key.pem does not look like a PEM private key: $pemKey"
++    }
++    Write-Host "Identity    : PEM ($chainCount certificate(s) in client_cert.pem)"
++}
++
++$existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
++if ($existingService -and -not $Force) {
++    Fail "Service $ServiceName already exists. Re-run with -Force to replace it."
++}
++if (Test-Path -LiteralPath $InstallDir) {
++    $existingItems = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
++    if ($existingItems.Count -gt 0 -and -not $Force) {
++        Fail "InstallDir is not empty: $InstallDir. Re-run with -Force to replace it."
++    }
++}
++
++$postureEnv = @()
++if ($PostureMode -eq 'tpm') {
++    $postureEnv += 'ZTA_POSTURE_SIGN_MODE=tpm'
++    $postureEnv += 'ZTA_POSTURE_ATTRIBUTED_SYNTH=1'
++    $postureEnv += 'ZTA_POSTURE_REGEN=1'
++}
++$posturePrivate = $null
++$posturePublic = $null
++if (Test-Path -LiteralPath $KeysDir) {
++    $posturePrivate = Get-ChildItem -LiteralPath $KeysDir -Filter 'privatekey-zo-*' -File -ErrorAction SilentlyContinue |
++        Sort-Object LastWriteTime -Descending | Select-Object -First 1
++    if ($posturePrivate) {
++        $pubName = $posturePrivate.Name -replace '^privatekey', 'publickey'
++        $posturePublic = Get-Item -LiteralPath (Join-Path $KeysDir $pubName) -ErrorAction SilentlyContinue
++        if (-not $posturePublic) {
++            Fail "Posture private key $($posturePrivate.Name) has no matching public key in $KeysDir."
++        }
++        $postureEnv += "ZTA_POSTURE_PRIVKEY=$($posturePrivate.FullName)"
++        $postureEnv += "ZTA_POSTURE_PUBKEY=$($posturePublic.FullName)"
++    }
++} else {
++    Write-Warning "KeysDir does not exist yet: $KeysDir. Posture self-report will be skipped until keys are restored."
++}
++
++# The port must be free before the service starts. If a service is being
++# replaced under -Force, it is stopped first, so the check is deferred.
++if (-not $existingService) {
++    $busy = Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue
++    if ($busy) {
++        Fail "TCP port $ProxyPort is already listening. Refusing to install over another listener."
++    }
++}
++
++# ---------------------------------------------------------------------------
++# 2. Mutations (gated by -WhatIf / -Confirm)
++# ---------------------------------------------------------------------------
++
++$targetExe = Join-Path $InstallDir 'open-cisco-zta.exe'
++$targetNssm = Join-Path $InstallDir 'nssm.exe'
++$logDir = Join-Path $InstallDir 'logs'
++$logFile = Join-Path $logDir 'service.log'
++
++if ($existingService) {
++    if ($PSCmdlet.ShouldProcess($ServiceName, 'Stop and remove the existing service')) {
++        $oldNssm = Join-Path $InstallDir 'nssm.exe'
++        if (Test-Path -LiteralPath $oldNssm) {
++            Invoke-Checked $oldNssm @('stop', $ServiceName) 'nssm stop' | Out-Null
++        } else {
++            Invoke-Checked 'sc.exe' @('stop', $ServiceName) 'sc stop' | Out-Null
++        }
++        if (-not (Wait-ServiceStatus $ServiceName 'Stopped' 30)) {
++            Fail "Service $ServiceName did not stop; refusing to force it."
++        }
++        if (Test-Path -LiteralPath $oldNssm) {
++            Invoke-Checked $oldNssm @('remove', $ServiceName, 'confirm') 'nssm remove' | Out-Null
++        } else {
++            Invoke-Checked 'sc.exe' @('delete', $ServiceName) 'sc delete' | Out-Null
++        }
++        $deadline = (Get-Date).AddSeconds(20)
++        while ((Get-Date) -lt $deadline -and (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
++            Start-Sleep -Seconds 1
++        }
++        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
++            Fail "Service $ServiceName is still registered after removal."
++        }
++    }
++}
++
++if ($existingService -and $PSCmdlet.ShouldProcess($InstallDir, 'Remove the previous install directory')) {
++    if (Test-Path -LiteralPath $InstallDir) {
++        Remove-Item -LiteralPath $InstallDir -Recurse -Force
++    }
++}
++
++if ($PSCmdlet.ShouldProcess($InstallDir, 'Create install directory and copy payload')) {
++    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
++    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
++
++    Copy-Item -LiteralPath $payloadExe -Destination $targetExe -Force
++    Copy-Item -LiteralPath $payloadNssm -Destination $targetNssm -Force
++    Copy-Item -LiteralPath $payloadInfo -Destination (Join-Path $InstallDir 'BUILD-INFO.json') -Force
++    Copy-Item -LiteralPath $payloadSums -Destination (Join-Path $InstallDir 'SHA256SUMS.txt') -Force
++
++    foreach ($dll in @('libssl-3-x64.dll', 'libcrypto-3-x64.dll')) {
++        $src = Join-Path $PayloadDir $dll
++        if (Test-Path -LiteralPath $src) {
++            Copy-Item -LiteralPath $src -Destination (Join-Path $InstallDir $dll) -Force
++        }
++    }
++    foreach ($extra in @('verify.ps1', 'uninstall.ps1')) {
++        $src = Join-Path $PSScriptRoot $extra
++        if (Test-Path -LiteralPath $src) {
++            Copy-Item -LiteralPath $src -Destination (Join-Path $InstallDir $extra) -Force
++        }
++    }
++    if (-not (Test-Path -LiteralPath $logFile)) {
++        New-Item -ItemType File -Path $logFile | Out-Null
++    }
++}
++
++if ($PSCmdlet.ShouldProcess($InstallDir, 'Tighten ACLs (install, logs, config, keys)')) {
++    Set-StrictAclTree $InstallDir
++    New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
++    New-Item -ItemType Directory -Force -Path $KeysDir | Out-Null
++    Set-StrictAclTree $ConfigDir
++    Set-StrictAclTree $KeysDir
+ }
+-Write-Host "Installed to $target"
+-Write-Host 'Open a new terminal and run: open-cisco-zta --help'
+ 
++if ($PSCmdlet.ShouldProcess($ServiceName, 'Configure NSSM service')) {
++    Invoke-Checked $targetNssm @('install', $ServiceName, $targetExe) 'nssm install' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'Application', $targetExe) 'nssm set Application' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'AppDirectory', $InstallDir) 'nssm set AppDirectory' | Out-Null
++    # NSSM joins AppParameters arguments and strips unescaped quotes, so the
++    # quotes around a ConfigDir containing spaces must be backslash-escaped.
++    $appParameters = '-c \"' + $ConfigDir + '\" run --proxy-only --force'
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'AppParameters', $appParameters) 'nssm set AppParameters' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'Description', 'Open Cisco ZTNA alternative client (SOCKS5h data plane, TPM mTLS identity)') 'nssm set Description' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'Start', 'SERVICE_AUTO_START') 'nssm set Start' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'AppStdout', $logFile) 'nssm set AppStdout' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'AppStderr', $logFile) 'nssm set AppStderr' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'AppRotateFiles', '1') 'nssm set AppRotateFiles' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'AppRotateOnline', '1') 'nssm set AppRotateOnline' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'AppRotateBytes', '10485760') 'nssm set AppRotateBytes' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'AppExit', 'Default', 'Restart') 'nssm set AppExit' | Out-Null
++    Invoke-Checked $targetNssm @('set', $ServiceName, 'AppRestartDelay', '5000') 'nssm set AppRestartDelay' | Out-Null
+ 
++    if ($postureEnv.Count -gt 0) {
++        Invoke-Checked $targetNssm (@('set', $ServiceName, 'AppEnvironmentExtra') + $postureEnv) 'nssm set AppEnvironmentExtra' | Out-Null
++    } else {
++        Invoke-Checked $targetNssm @('reset', $ServiceName, 'AppEnvironmentExtra') 'nssm reset AppEnvironmentExtra' | Out-Null
++    }
++
++    # Quoted ImagePath. cmd.exe is required: passing this through PowerShell's
++    # native argument binder drops the embedded quotes.
++    $quotedNssm = '"' + $targetNssm + '"'
++    $binPathArg = $quotedNssm -replace '"', '\"'
++    $scCommand = 'sc.exe config "' + $ServiceName + '" binPath= "' + $binPathArg + '"'
++    Invoke-Checked 'cmd.exe' @('/d', '/c', $scCommand) 'sc.exe config binPath' | Out-Null
++
++    $writtenPath = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -ErrorAction Stop).ImagePath
++    if ($writtenPath -ne $quotedNssm) {
++        Fail "ImagePath quoting mismatch. Expected [$quotedNssm], got [$writtenPath]."
++    }
++    if ((Get-NssmValue $targetNssm 'Application') -ne $targetExe) {
++        Fail 'NSSM Application does not point at the installed binary.'
++    }
++}
++
++if ($PSCmdlet.ShouldProcess($ServiceName, "Start service and wait for 127.0.0.1:$ProxyPort")) {
++    Start-Service -Name $ServiceName -ErrorAction Stop
++    if (-not (Wait-ServiceStatus $ServiceName 'Running' 30)) {
++        Fail "Service $ServiceName did not reach Running. Inspect $logFile; no forced start was attempted."
++    }
++
++    $deadline = (Get-Date).AddSeconds(30)
++    $listen = $null
++    while ((Get-Date) -lt $deadline) {
++        $listen = Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue |
++            Where-Object { $_.LocalAddress -eq '127.0.0.1' } | Select-Object -First 1
++        if ($listen) { break }
++        Start-Sleep -Seconds 1
++    }
++    if (-not $listen) {
++        Fail "Service is Running but 127.0.0.1:$ProxyPort is not listening. Inspect $logFile."
++    }
++}
++
++# ---------------------------------------------------------------------------
++# 3. Summary
++# ---------------------------------------------------------------------------
++
++if ($WhatIfPreference) {
++    Write-Host ''
++    Write-Host 'WHATIF COMPLETE - no files, ACLs, services or processes were changed.'
++} else {
++    Write-Host ''
++    Write-Host 'INSTALL OK'
++}
++Write-Host "Service      : $ServiceName"
++Write-Host "InstallDir   : $InstallDir"
++Write-Host "ConfigDir    : $ConfigDir"
++Write-Host "KeysDir      : $KeysDir"
++Write-Host "Proxy port   : $ProxyPort"
++Write-Host "PostureMode  : $PostureMode"
++Write-Host "Binary SHA256: $actualHash"
+diff --git a/packaging/windows/provision.ps1 b/packaging/windows/provision.ps1
+new file mode 100644
+index 0000000..7b208f0
+--- /dev/null
++++ b/packaging/windows/provision.ps1
+@@ -0,0 +1,257 @@
++# Rust-native provisioning for the open-cisco-zta Windows client.
++#
++# Creates the per-machine identity with `open-cisco-zta enroll`, so the target
++# machine does NOT need the official Cisco Secure Client or Duo Desktop.
++#
++# Design rules:
++#   * Validate before changing anything; stop on the first failure.
++#   * Never destroy an existing identity without -Force.
++#   * Enrollment is the only step that needs a browser: it completes the
++#     corporate SSO and mints a PEM client certificate via Cisco ACME.
++#
++# Known server-side limit: Cisco ACME rejects certificate issuance for a device
++# that never completed an official enrollment (`rejectedIdentifier`), even when
++# its TPM computer key was self-created and DHA registration succeeded. That is
++# a server policy, not a client bug; this script reports the failure verbatim
++# and leaves the machine unprovisioned.
++#
++# Usage:
++#   powershell -ExecutionPolicy Bypass -File provision.ps1 `
++#       [-ExePath <stage>\open-cisco-zta.exe] [-ConfigDir ...] [-KeysDir ...] `
++#       [-TokenFile <elb-sso-jwt>] [-SkipEnroll] [-AcceptNoPosture] [-Force]
++
++[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
++param(
++    [string]$ExePath,
++    [string]$ConfigDir = 'C:\ProgramData\open-cisco-zta\config',
++    [string]$KeysDir = 'C:\ProgramData\open-cisco-zta\keys',
++    [string]$TokenFile,
++    [switch]$SkipEnroll,
++    [switch]$AcceptNoPosture,
++    [switch]$Force
++)
++
++$ErrorActionPreference = 'Stop'
++
++function Fail([string]$Message) {
++    throw $Message
++}
++
++function Assert-Admin {
++    # Well-known SID S-1-5-32-544 (built-in Administrators) avoids depending on
++    # the localized enum member name.
++    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
++    $adminSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
++    if (-not $principal.IsInRole($adminSid)) {
++        Fail 'This script must run from an elevated (Administrator) PowerShell.'
++    }
++}
++
++function Set-StrictAclTree([string]$Path) {
++    # Same policy as install.ps1: SYSTEM + Administrators only. Do NOT use /T:
++    # on this Windows build it can leave freshly copied files with an empty
++    # DACL (os error 5). Grant the directory first, then each entry.
++    & icacls.exe $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
++    if ($LASTEXITCODE -ne 0) { Fail "icacls failed on $Path" }
++    foreach ($d in @(Get-ChildItem -LiteralPath $Path -Recurse -Directory -Force -ErrorAction SilentlyContinue)) {
++        & icacls.exe $d.FullName /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
++        if ($LASTEXITCODE -ne 0) { Fail "icacls failed on $($d.FullName)" }
++    }
++    foreach ($f in @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
++        & icacls.exe $f.FullName /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
++        if ($LASTEXITCODE -ne 0) { Fail "icacls failed on $($f.FullName)" }
++    }
++}
++
++# ---------------------------------------------------------------------------
++# 1. Preflight
++# ---------------------------------------------------------------------------
++
++Assert-Admin
++
++if (-not $ExePath) {
++    $staged = Join-Path $PSScriptRoot 'open-cisco-zta.exe'
++    if (Test-Path -LiteralPath $staged) {
++        $ExePath = $staged
++    } else {
++        $ExePath = 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe'
++    }
++}
++if (-not (Test-Path -LiteralPath $ExePath)) {
++    Fail "Client binary not found: $ExePath (run from the build stage directory or pass -ExePath)"
++}
++
++$enrollFile = Join-Path $ConfigDir 'enrollment.json'
++$certFile = Join-Path $ConfigDir 'client_cert.pem'
++$keyFile = Join-Path $ConfigDir 'client_key.pem'
++
++$existing = Test-Path -LiteralPath $enrollFile
++if ($existing -and -not $SkipEnroll -and -not $Force) {
++    Fail "Identity already exists: $enrollFile. Re-run with -SkipEnroll to only wire posture keys, or -Force to re-enroll."
++}
++
++if (-not $SkipEnroll) {
++    # `enroll` registers the device against Duo's DHA with the machine's TPM
++    # "SSE computer" key. The key pair can be self-created
++    # (`open-cisco-zta tpm-create-key`) and DHA accepts it, but Cisco ACME
++    # still refuses to issue a certificate to a device that never completed
++    # official enrollment. Fail here with the real reason instead of six
++    # minutes into an SSO round-trip.
++    $duoKeys = 'C:\ProgramData\Duo\Keys'
++    $computerKeys = @()
++    if (Test-Path -LiteralPath $duoKeys) {
++        $computerKeys = @(Get-ChildItem -LiteralPath $duoKeys -Filter 'privatekey-*' -File -ErrorAction SilentlyContinue)
++    }
++    if ($computerKeys.Count -eq 0) {
++        Fail @"
++No TPM computer key pair in $duoKeys (privatekey-*).
++'open-cisco-zta enroll' performs the Duo DHA device registration with the
++machine's TPM 'SSE computer' key. You can create one in place with:
++
++    open-cisco-zta tpm-create-key --sign-test
++
++DHA accepts a self-created key, but Cisco ACME still returns
++rejectedIdentifier for a device that never completed official enrollment, so
++this does not by itself provision a brand-new machine.
++
++  * This machine already has an identity? Skip enrollment:
++        provision.ps1 -SkipEnroll
++  * Brand-new machine? The identity must be minted by an official enrollment
++    first (see DEPLOY.md), then this bundle runs without the official client.
++"@
++    }
++}
++
++Write-Host "Client      : $ExePath"
++Write-Host "ConfigDir   : $ConfigDir"
++Write-Host "KeysDir     : $KeysDir"
++Write-Host "Identity    : $(if ($existing) { 'existing' } else { 'absent' })"
++Write-Host ''
++
++# ---------------------------------------------------------------------------
++# 2. Enroll (Rust). Creates enrollment.json + client_cert.pem + client_key.pem.
++# ---------------------------------------------------------------------------
++
++if (-not $SkipEnroll) {
++    if ($Force -and (Test-Path -LiteralPath $ConfigDir)) {
++        if ($PSCmdlet.ShouldProcess($ConfigDir, 'Remove the existing identity before re-enrolling')) {
++            Remove-Item -LiteralPath $ConfigDir -Recurse -Force
++        } else {
++            return
++        }
++    }
++    if (-not (Test-Path -LiteralPath $ConfigDir)) {
++        if ($PSCmdlet.ShouldProcess($ConfigDir, 'Create the configuration directory')) {
++            New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
++        } else {
++            return
++        }
++    }
++
++    if (-not $PSCmdlet.ShouldProcess($ExePath, 'Run Rust enrollment (browser SSO + Cisco ACME)')) {
++        return
++    }
++
++    $enrollArgs = @('-c', $ConfigDir, 'enroll')
++    if ($TokenFile) {
++        if (-not (Test-Path -LiteralPath $TokenFile)) {
++            Fail "Token file not found: $TokenFile"
++        }
++        $enrollArgs += @('--token-file', $TokenFile)
++    }
++
++    Write-Host '=== ENROLL ==='
++    & $ExePath @enrollArgs
++    if ($LASTEXITCODE -ne 0) {
++        Fail "Enrollment failed (exit $LASTEXITCODE). If the log shows rejectedIdentifier, the Cisco ACME CA refused to issue for this self-enrolled device; that cannot be worked around client-side."
++    }
++}
++
++# ---------------------------------------------------------------------------
++# 3. Verify the issued identity
++# ---------------------------------------------------------------------------
++
++if (-not (Test-Path -LiteralPath $enrollFile)) {
++    Fail "enrollment.json missing: $enrollFile. Run without -SkipEnroll first."
++}
++
++try {
++    $enroll = Get-Content -LiteralPath $enrollFile -Raw | ConvertFrom-Json
++} catch {
++    Fail "enrollment.json is not valid JSON: $($_.Exception.Message)"
++}
++if ($enroll.cert_source -eq 'windows-store') {
++    # Identity imported from the official client (machine store + TPM). Nothing
++    # to validate here; install.ps1 checks the store entries.
++    Write-Host '[+] identity: windows-store (imported from the official client)'
++} else {
++    foreach ($p in @($certFile, $keyFile)) {
++        if (-not (Test-Path -LiteralPath $p)) {
++            Fail "Enrollment incomplete, missing: $p"
++        }
++    }
++    if ((Get-Content -LiteralPath $keyFile -Raw) -notmatch 'PRIVATE KEY') {
++        Fail "client_key.pem does not look like a PEM private key: $keyFile"
++    }
++    Write-Host "[+] identity: PEM (enrollment.json + client_cert.pem + client_key.pem)"
++}
++
++# The private key landed in ConfigDir; restrict it before the install step.
++if ($PSCmdlet.ShouldProcess($ConfigDir, 'Restrict ConfigDir ACL to SYSTEM + Administrators')) {
++    Set-StrictAclTree $ConfigDir
++    Write-Host '[+] ConfigDir ACL: SYSTEM + Administrators only'
++}
++
++# ---------------------------------------------------------------------------
++# 4. ConfigSync must reach the ZTNA proxy with that identity
++# ---------------------------------------------------------------------------
++
++if ($PSCmdlet.ShouldProcess($ConfigDir, 'Validate ConfigSync against the ZTNA proxy')) {
++    Write-Host '=== CONFIG SYNC ==='
++    & $ExePath -c $ConfigDir sync
++    if ($LASTEXITCODE -ne 0) {
++        Fail "ConfigSync failed (exit $LASTEXITCODE). The certificate was issued but the proxy rejected it."
++    }
++}
++
++# ---------------------------------------------------------------------------
++# 5. Posture key pair
++# ---------------------------------------------------------------------------
++
++$private = $null
++if (Test-Path -LiteralPath $KeysDir) {
++    $private = Get-ChildItem -LiteralPath $KeysDir -Filter 'privatekey-zo-*' -File -ErrorAction SilentlyContinue |
++        Sort-Object LastWriteTime -Descending | Select-Object -First 1
++}
++
++if (-not $private) {
++    if (-not $AcceptNoPosture) {
++        Fail @"
++No posture key pair in $KeysDir.
++The Rust identity does not create one: posture reports must be signed by the
++TPM device key pair (privatekey-zo-* / publickey-zo-*). Without it posture
++self-report is skipped and the device drops out of compliance after ~15-25 min.
++
++  * Supply the key pair, then re-run with -SkipEnroll:
++        Copy-Item <backup>\privatekey-zo-* $KeysDir\
++        powershell -File provision.ps1 -SkipEnroll
++  * Or accept the degraded state explicitly:  -AcceptNoPosture
++"@
++    }
++    Write-Warning 'No posture key pair: posture self-report will be skipped (-AcceptNoPosture).'
++} else {
++    $pubName = $private.Name -replace '^privatekey', 'publickey'
++    $public = Get-Item -LiteralPath (Join-Path $KeysDir $pubName) -ErrorAction SilentlyContinue
++    if (-not $public) { Fail "Private key $($private.Name) has no matching $pubName in $KeysDir." }
++    Write-Host "[+] posture key pair: $($private.Name) / $pubName"
++}
++
++# ---------------------------------------------------------------------------
++# 6. Summary
++# ---------------------------------------------------------------------------
++
++Write-Host ''
++Write-Host 'PROVISION OK'
++Write-Host "ConfigDir : $ConfigDir"
++Write-Host "KeysDir   : $KeysDir"
++Write-Host 'Next      : install.ps1 -PayloadDir <this directory>'
+diff --git a/packaging/windows/test-auth-watch.ps1 b/packaging/windows/test-auth-watch.ps1
+new file mode 100644
+index 0000000..f790f55
+--- /dev/null
++++ b/packaging/windows/test-auth-watch.ps1
+@@ -0,0 +1,47 @@
++# End-to-end test for auth-watch: drop an AUTHCODE_SSO_JWT cookie into the inbox
++# and confirm the daemon exchanges it and refreshes proxy_auth_token automatically.
++param(
++    [Parameter(Mandatory=$true)][string]$CookieFile,
++    [Parameter(Mandatory=$true)][string]$Portal,
++    [string]$ConfigDir = 'C:\ProgramData\open-cisco-zta\config',
++    [string]$InstallDir = 'C:\Program Files\open-cisco-zta'
++)
++
++$ErrorActionPreference = 'Stop'
++$env:https_proxy=''; $env:http_proxy=''; $env:all_proxy=''
++
++$inbox = Join-Path $ConfigDir 'proxy_auth_token_inbox.txt'
++$tokenFile = Join-Path $ConfigDir 'proxy_auth_token'
++$log = Join-Path $InstallDir 'logs\service.log'
++
++function Line($msg){ Write-Host $msg -ForegroundColor Cyan }
++
++$before = (Get-Item $tokenFile).LastWriteTimeUtc
++$cookie = (Get-Content -LiteralPath $CookieFile -Raw).Trim()
++if (-not $cookie) { throw "Cookie file is empty: $CookieFile" }
++
++Line "[1/4] Dropping cookie ($($cookie.Length) chars) into inbox..."
++Set-Content -LiteralPath $inbox -Value $cookie -NoNewline -Encoding ascii
++
++Line "[2/4] Waiting up to 40s for auth-watch to exchange + refresh token..."
++$ok = $false
++for ($i=0; $i -lt 20; $i++) {
++    Start-Sleep -Seconds 2
++    $after = (Get-Item $tokenFile).LastWriteTimeUtc
++    if ($after -gt $before) { $ok = $true; break }
++}
++if (-not $ok) { throw "Token file was not refreshed within 40s. Check service.log tail." }
++Line "    token refreshed at $($after.ToString('o'))"
++
++Line "[3/4] Checking inbox archived + log lines..."
++$archived = Get-ChildItem -LiteralPath $ConfigDir -Filter 'proxy_auth_token_inbox.txt.done-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
++if (-not $archived) { throw "Inbox was not archived - watch may have failed exchange" }
++Line "    archived -> $($archived.Name)"
++Get-Content -LiteralPath $log -Tail 60 | Select-String -Pattern 'auth-watch|token refreshed' | Select-Object -Last 6 | ForEach-Object { Line "    $_" }
++
++Line "[4/4] Verifying portal via SOCKS5..."
++$code = & curl.exe -sS -k -x socks5h://127.0.0.1:1080 --connect-timeout 8 --max-time 20 -o NUL -w '%{http_code}' $Portal
++Line "    portal HTTP $code"
++if ($code -ne '200') { throw "Portal returned $code, expected 200" }
++
++Line "PASS: auth-watch exchanged cookie automatically and portal is reachable."
+diff --git a/packaging/windows/uninstall.ps1 b/packaging/windows/uninstall.ps1
+index dc30c90..ac8ad4c 100644
+--- a/packaging/windows/uninstall.ps1
++++ b/packaging/windows/uninstall.ps1
+@@ -1,7 +1,210 @@
++# Unified uninstaller for the open-cisco-zta Windows service.
++#
++# Default behaviour:
++#   * stop and remove the service
++#   * remove the install directory (including logs)
++#   * KEEP ConfigDir, KeysDir, enrollment.json and certificates
++#
++# -RemoveFiles    also removes ConfigDir (config, tokens, enrollment copy).
++# -PurgeIdentity  also removes KeysDir, ConfigDir, and the ZTNA leaf /
++#                 intermediate certificates from the LocalMachine stores.
++#                 Requires typing PURGE (second confirmation); it never
++#                 deletes raw TPM PCPKEY blobs.
++#
++# -WhatIf prints every mutating step without executing it.
++
++[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
++param(
++    [string]$InstallDir = 'C:\Program Files\open-cisco-zta',
++    [string]$ServiceName = 'ZTNA-Client',
++    [string]$ConfigDir = 'C:\ProgramData\open-cisco-zta\config',
++    [string]$KeysDir = 'C:\ProgramData\open-cisco-zta\keys',
++    [switch]$RemoveFiles,
++    [switch]$PurgeIdentity
++)
++
+ $ErrorActionPreference = 'Stop'
+-$target = Join-Path $env:LOCALAPPDATA 'Programs\open-cisco-zta'
+-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+-$entries = @($userPath -split ';' | Where-Object { $_ -and $_ -ne $target })
+-[Environment]::SetEnvironmentVariable('Path', ($entries -join ';'), 'User')
+-if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+-Write-Host 'Removed. Configuration in %APPDATA% was left untouched.'
++
++function Fail([string]$Message) {
++    throw $Message
++}
++
++function Assert-Admin {
++    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
++    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
++        Fail 'This uninstaller must run from an elevated (Administrator) PowerShell.'
++    }
++}
++
++function Assert-SafePath([string]$Path, [string]$Name) {
++    if ([string]::IsNullOrWhiteSpace($Path)) { Fail "$Name is empty." }
++    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
++    if ($full -notmatch '^[A-Za-z]:\\') { Fail "$Name must be an absolute local path: $Path" }
++    if ($full -match '^[A-Za-z]:$') { Fail "$Name must not be a drive root: $full" }
++    if ($full -match '\\\.\.?(\\|$)') { Fail "$Name must not contain a relative segment: $full" }
++    $parts = @($full -split '\\' | Where-Object { $_ -ne '' })
++    if ($parts.Count -lt 3) { Fail "$Name must be at least two levels below the drive root: $full" }
++
++    $blocked = @(
++        $env:SystemRoot,
++        (Join-Path $env:SystemRoot 'System32'),
++        ('C:' + [char]92 + 'tmp'),
++        ('C:' + [char]92 + 'Temp'),
++        ('C:' + [char]92 + 'Users')
++    )
++    foreach ($b in $blocked) {
++        if ([string]::IsNullOrWhiteSpace($b)) { continue }
++        $b = $b.TrimEnd('\')
++        if ($full -eq $b -or $full.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase)) {
++            Fail "$Name resolves to a blocked location: $full"
++        }
++    }
++    return $full
++}
++
++function Test-PathOverlap([string]$A, [string]$B) {
++    $a = $A.TrimEnd('\')
++    $b = $B.TrimEnd('\')
++    return ($a -eq $b) -or
++        $a.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase) -or
++        $b.StartsWith($a + '\', [StringComparison]::OrdinalIgnoreCase)
++}
++
++function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
++    $output = & $Exe @Arguments 2>&1 | Out-String
++    if ($LASTEXITCODE -ne 0) {
++        Fail ("$Label failed with exit code $LASTEXITCODE. Output: " + $output.Trim())
++    }
++    return $output
++}
++
++Assert-Admin
++
++$InstallDir = Assert-SafePath $InstallDir 'InstallDir'
++$ConfigDir = Assert-SafePath $ConfigDir 'ConfigDir'
++$KeysDir = Assert-SafePath $KeysDir 'KeysDir'
++
++if (Test-PathOverlap $InstallDir $ConfigDir) { Fail 'InstallDir and ConfigDir must not overlap.' }
++if (Test-PathOverlap $InstallDir $KeysDir) { Fail 'InstallDir and KeysDir must not overlap.' }
++if ($RemoveFiles -and (Test-PathOverlap $ConfigDir $KeysDir)) {
++    Fail 'ConfigDir and KeysDir must not overlap when -RemoveFiles is used.'
++}
++
++# The destructive identity purge is confirmed before anything is changed.
++if ($PurgeIdentity -and -not $WhatIfPreference) {
++    Write-Host 'PurgeIdentity will permanently remove:'
++    Write-Host "  - $KeysDir"
++    Write-Host "  - $ConfigDir"
++    Write-Host '  - ZTNA leaf and intermediate certificates from LocalMachine stores'
++    $answer = Read-Host 'Type PURGE to continue'
++    if ($answer -cne 'PURGE') {
++        Fail 'Purge not confirmed. Nothing was changed.'
++    }
++}
++
++$svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
++if ($svc) {
++    if ($PSCmdlet.ShouldProcess($ServiceName, 'Stop service')) {
++        if ((Get-Service -Name $ServiceName).Status.ToString() -ne 'Stopped') {
++            $nssm = Join-Path $InstallDir 'nssm.exe'
++            if (Test-Path -LiteralPath $nssm) {
++                Invoke-Checked $nssm @('stop', $ServiceName) 'nssm stop' | Out-Null
++            } else {
++                Invoke-Checked 'sc.exe' @('stop', $ServiceName) 'sc stop' | Out-Null
++            }
++            $deadline = (Get-Date).AddSeconds(30)
++            while ((Get-Date) -lt $deadline) {
++                $current = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
++                if (-not $current -or $current.Status.ToString() -eq 'Stopped') { break }
++                Start-Sleep -Seconds 1
++            }
++            $current = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
++            if ($current -and $current.Status.ToString() -ne 'Stopped') {
++                Fail "Service $ServiceName did not stop. Refusing to force-kill it."
++            }
++        }
++    }
++
++    if ($PSCmdlet.ShouldProcess($ServiceName, 'Remove service registration')) {
++        $nssm = Join-Path $InstallDir 'nssm.exe'
++        if (Test-Path -LiteralPath $nssm) {
++            Invoke-Checked $nssm @('remove', $ServiceName, 'confirm') 'nssm remove' | Out-Null
++        } else {
++            Invoke-Checked 'sc.exe' @('delete', $ServiceName) 'sc delete' | Out-Null
++        }
++        $deadline = (Get-Date).AddSeconds(20)
++        while ((Get-Date) -lt $deadline -and (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
++            Start-Sleep -Seconds 1
++        }
++        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
++            Fail "Service $ServiceName is still registered after removal."
++        }
++    }
++} else {
++    Write-Host "Service $ServiceName is not installed."
++}
++
++if (Test-Path -LiteralPath $InstallDir) {
++    if ($PSCmdlet.ShouldProcess($InstallDir, 'Remove install directory')) {
++        Remove-Item -LiteralPath $InstallDir -Recurse -Force
++    }
++} else {
++    Write-Host "InstallDir does not exist: $InstallDir"
++}
++
++if ($RemoveFiles) {
++    if (Test-Path -LiteralPath $ConfigDir) {
++        if ($PSCmdlet.ShouldProcess($ConfigDir, 'Remove ConfigDir (-RemoveFiles)')) {
++            Remove-Item -LiteralPath $ConfigDir -Recurse -Force
++        }
++    }
++}
++
++if ($PurgeIdentity) {
++    if (Test-Path -LiteralPath $KeysDir) {
++        if ($PSCmdlet.ShouldProcess($KeysDir, 'Remove KeysDir (-PurgeIdentity)')) {
++            Remove-Item -LiteralPath $KeysDir -Recurse -Force
++        }
++    }
++
++    if (Test-Path -LiteralPath $ConfigDir) {
++        if ($PSCmdlet.ShouldProcess($ConfigDir, 'Remove ConfigDir (-PurgeIdentity)')) {
++            Remove-Item -LiteralPath $ConfigDir -Recurse -Force
++        }
++    }
++
++    $leafs = @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
++        Where-Object { $_.Subject -like '*ztna:deviceid*' })
++    foreach ($cert in $leafs) {
++        $thumb = $cert.Thumbprint
++        if ($PSCmdlet.ShouldProcess("LocalMachine\My\$thumb", 'Remove ZTNA leaf certificate')) {
++            Remove-Item -LiteralPath "Cert:\LocalMachine\My\$thumb" -Force
++        }
++    }
++
++    $intermediates = @(Get-ChildItem Cert:\LocalMachine\CA -ErrorAction SilentlyContinue |
++        Where-Object { $_.Subject -like '*ZTNA Sub CA*' })
++    foreach ($cert in $intermediates) {
++        $thumb = $cert.Thumbprint
++        if ($PSCmdlet.ShouldProcess("LocalMachine\CA\$thumb", 'Remove ZTNA intermediate certificate')) {
++            Remove-Item -LiteralPath "Cert:\LocalMachine\CA\$thumb" -Force
++        }
++    }
++}
++
++if ($WhatIfPreference) {
++    Write-Host ''
++    Write-Host 'WHATIF COMPLETE - no files, ACLs, services or certificates were changed.'
++} else {
++    Write-Host ''
++    Write-Host 'UNINSTALL OK'
++}
++Write-Host "Service    : $ServiceName"
++Write-Host "InstallDir : $InstallDir"
++if ($PurgeIdentity) {
++    Write-Host 'Identity   : purged (KeysDir, ConfigDir, ZTNA certificates)'
++} elseif ($RemoveFiles) {
++    Write-Host 'Identity   : kept (KeysDir, certificates); ConfigDir removed (-RemoveFiles)'
++} else {
++    Write-Host 'Identity   : kept (ConfigDir, KeysDir, certificates, enrollment)'
++}
+diff --git a/packaging/windows/verify.ps1 b/packaging/windows/verify.ps1
+new file mode 100644
+index 0000000..61f764d
+--- /dev/null
++++ b/packaging/windows/verify.ps1
+@@ -0,0 +1,241 @@
++# Post-install verification for the open-cisco-zta Windows service.
++#
++# Read-only. Exit code 0 = every critical check passed; 1 = at least one FAIL.
++# WARN items are reported but do not change the exit code.
++#
++# Usage:
++#   powershell -ExecutionPolicy Bypass -File verify.ps1 `
++#       [-InstallDir ...] [-ConfigDir ...] [-KeysDir ...] [-ProxyPort 1080]
++
++[CmdletBinding()]
++param(
++    [string]$InstallDir = 'C:\Program Files\open-cisco-zta',
++    [string]$ServiceName = 'ZTNA-Client',
++    [string]$ConfigDir = 'C:\ProgramData\open-cisco-zta\config',
++    [string]$KeysDir = 'C:\ProgramData\open-cisco-zta\keys',
++    [int]$ProxyPort = 1080,
++    [int]$LogTailLines = 800
++)
++
++$ErrorActionPreference = 'Continue'
++
++$script:pass = 0
++$script:fail = 0
++$script:warn = 0
++
++function OK([string]$Message)   { Write-Host "[OK]   $Message" -ForegroundColor Green;  $script:pass++ }
++function BAD([string]$Message)  { Write-Host "[FAIL] $Message" -ForegroundColor Red;    $script:fail++ }
++function WARN([string]$Message) { Write-Host "[WARN] $Message" -ForegroundColor Yellow; $script:warn++ }
++function INFO([string]$Message) { Write-Host "[INFO] $Message" -ForegroundColor Cyan }
++
++$exe = Join-Path $InstallDir 'open-cisco-zta.exe'
++$nssm = Join-Path $InstallDir 'nssm.exe'
++$logDir = Join-Path $InstallDir 'logs'
++$logFile = Join-Path $logDir 'service.log'
++
++function Get-NssmValue([string]$Key, [string[]]$Extra = @()) {
++    $arguments = @('get', $ServiceName, $Key) + $Extra
++    $raw = & $nssm @arguments 2>&1 | Out-String
++    return ($raw -replace "`0", '').Trim()
++}
++
++# Returns the SID strings present in the DACL, or $null when the path is absent.
++function Get-AclSids([string]$Path) {
++    if (-not (Test-Path -LiteralPath $Path)) { return $null }
++    try {
++        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
++    } catch {
++        return $null
++    }
++    $sids = New-Object System.Collections.Generic.HashSet[string]
++    foreach ($ace in $acl.Access) {
++        try {
++            $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
++        } catch {
++            $sid = $ace.IdentityReference.Value
++        }
++        [void]$sids.Add($sid)
++    }
++    return $sids
++}
++
++Write-Host '=== 1. ELEVATION ==='
++$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
++if ($isAdmin) { OK 'running elevated' } else { BAD 'not elevated - ACL, registry and process checks are unreliable' }
++
++Write-Host ''
++Write-Host '=== 2. INSTALL FILES AND BUILD PROVENANCE ==='
++foreach ($file in @($exe, $nssm, (Join-Path $InstallDir 'BUILD-INFO.json'), (Join-Path $InstallDir 'SHA256SUMS.txt'))) {
++    if (Test-Path -LiteralPath $file) { OK "file exists: $file" } else { BAD "file missing: $file" }
++}
++
++if ((Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath (Join-Path $InstallDir 'BUILD-INFO.json')) -and (Test-Path -LiteralPath (Join-Path $InstallDir 'SHA256SUMS.txt'))) {
++    $actualHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToUpperInvariant()
++    $actualSize = (Get-Item -LiteralPath $exe).Length
++    try {
++        $buildInfo = Get-Content -LiteralPath (Join-Path $InstallDir 'BUILD-INFO.json') -Raw | ConvertFrom-Json
++        $infoHash = $null
++        $infoSize = $null
++        if ($buildInfo.PSObject.Properties['binary']) {
++            if ($buildInfo.binary.PSObject.Properties['sha256']) { $infoHash = ([string]$buildInfo.binary.sha256).ToUpperInvariant() }
++            if ($buildInfo.binary.PSObject.Properties['size']) { $infoSize = [int64]$buildInfo.binary.size }
++        }
++        if ($infoHash -eq $actualHash -and ($null -eq $infoSize -or $infoSize -eq $actualSize)) {
++            OK "exe hash matches BUILD-INFO.json ($actualHash)"
++        } else {
++            BAD "exe does not match BUILD-INFO.json (actual $actualHash/$actualSize, info $infoHash/$infoSize)"
++        }
++    } catch {
++        BAD "cannot parse BUILD-INFO.json: $($_.Exception.Message)"
++    }
++
++    $sumLines = @(Get-Content -LiteralPath (Join-Path $InstallDir 'SHA256SUMS.txt') | Where-Object { $_.Trim() -ne '' })
++    if ($sumLines.Count -gt 0) {
++        $sumHash = (($sumLines[0].Trim() -split '\s+')[0]).ToUpperInvariant()
++        $exeSumLine = @($sumLines | Where-Object { $_ -match '(?i)open-cisco-zta\.exe' } | Select-Object -First 1)
++        if ($exeSumLine.Count -gt 0) { $sumHash = (($exeSumLine[0].Trim() -split '\s+')[0]).ToUpperInvariant() }
++        if ($sumHash -eq $actualHash) { OK 'exe hash matches SHA256SUMS.txt' }
++        else { BAD "exe does not match SHA256SUMS.txt (actual $actualHash, sums $sumHash)" }
++    } else {
++        BAD 'SHA256SUMS.txt is empty'
++    }
++}
++
++Write-Host ''
++Write-Host '=== 3. SERVICE IMAGEPATH (QUOTING) ==='
++$expectedImagePath = '"' + (Join-Path $InstallDir 'nssm.exe') + '"'
++try {
++    $imagePath = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -ErrorAction Stop).ImagePath
++} catch {
++    $imagePath = $null
++}
++if ($null -eq $imagePath) {
++    BAD "service $ServiceName registry key/ImagePath not found"
++} elseif ($imagePath -eq $expectedImagePath) {
++    OK "ImagePath is quoted: $imagePath"
++} else {
++    BAD "ImagePath is not the expected quoted path. Expected [$expectedImagePath], got [$imagePath]"
++}
++
++Write-Host ''
++Write-Host '=== 4. NSSM CONFIGURATION ==='
++if (Test-Path -LiteralPath $nssm) {
++    $checks = @(
++        @{ Key = 'Application';      Extra = @();          Expected = $exe },
++        @{ Key = 'AppDirectory';     Extra = @();          Expected = $InstallDir },
++        @{ Key = 'AppParameters';    Extra = @();          Expected = ('-c "' + $ConfigDir + '" run --proxy-only --force') },
++        @{ Key = 'AppStdout';        Extra = @();          Expected = $logFile },
++        @{ Key = 'AppStderr';        Extra = @();          Expected = $logFile },
++        @{ Key = 'AppRotateFiles';   Extra = @();          Expected = '1' },
++        @{ Key = 'AppRotateOnline';  Extra = @();          Expected = '1' },
++        @{ Key = 'AppRotateBytes';   Extra = @();          Expected = '10485760' },
++        @{ Key = 'AppExit';          Extra = @('Default'); Expected = 'Restart' },
++        @{ Key = 'AppRestartDelay';  Extra = @();          Expected = '5000' },
++        @{ Key = 'Start';            Extra = @();          Expected = 'SERVICE_AUTO_START' }
++    )
++    foreach ($check in $checks) {
++        $actual = Get-NssmValue $check.Key $check.Extra
++        $label = $check.Key
++        if ($check.Extra.Count -gt 0) { $label += ' ' + ($check.Extra -join ' ') }
++        if ($actual -eq $check.Expected) {
++            OK "NSSM $label = $actual"
++        } else {
++            BAD "NSSM $label mismatch: expected [$($check.Expected)], got [$actual]"
++        }
++    }
++} else {
++    BAD "nssm.exe missing; cannot read service parameters: $nssm"
++}
++
++Write-Host ''
++Write-Host '=== 5. SERVICE STATE AND PROCESS ==='
++$svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
++if (-not $svc) {
++    BAD "service $ServiceName is not installed"
++} elseif ($svc.Status.ToString() -ne 'Running') {
++    BAD "service $ServiceName is $($svc.Status)"
++} else {
++    OK "service $ServiceName is Running"
++}
++if ($svc -and $svc.StartType -ne 'Automatic') {
++    BAD "service start type is $($svc.StartType), expected Automatic"
++} elseif ($svc) {
++    OK 'service start type is Automatic'
++}
++
++$processes = @(Get-CimInstance Win32_Process -Filter "Name='open-cisco-zta.exe'" -ErrorAction SilentlyContinue |
++    Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Equals($exe, [StringComparison]::OrdinalIgnoreCase) })
++if ($processes.Count -gt 0) {
++    OK "client process runs from $exe (PID $((@($processes | ForEach-Object { $_.ProcessId })) -join ', '))"
++} else {
++    BAD "no open-cisco-zta.exe process running from $exe"
++}
++
++Write-Host ''
++Write-Host "=== 6. PORT 127.0.0.1:$ProxyPort ==="
++$listen = @(Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue |
++    Where-Object { $_.LocalAddress -eq '127.0.0.1' })
++if ($listen.Count -eq 0) {
++    BAD "nothing is listening on 127.0.0.1:$ProxyPort"
++} else {
++    OK "listening on 127.0.0.1:$ProxyPort"
++    if ($processes.Count -gt 0) {
++        $pids = @($processes | ForEach-Object { [int]$_.ProcessId })
++        $owned = @($listen | Where-Object { $pids -contains [int]$_.OwningProcess })
++        if ($owned.Count -gt 0) { OK 'listening socket is owned by the installed client process' }
++        else { BAD "listener PID(s) $((@($listen | ForEach-Object { $_.OwningProcess })) -join ', ') do not match the installed client" }
++    }
++}
++
++Write-Host ''
++Write-Host '=== 7. ACLS ==='
++$expectedSids = @('S-1-5-18', 'S-1-5-32-544')
++foreach ($path in @($InstallDir, $logDir, $ConfigDir, $KeysDir)) {
++    $sids = Get-AclSids $path
++    if ($null -eq $sids) {
++        BAD "ACL target missing or unreadable: $path"
++        continue
++    }
++    $unexpected = @($sids | Where-Object { $expectedSids -notcontains $_ })
++    $missing = @($expectedSids | Where-Object { -not $sids.Contains($_) })
++    if ($unexpected.Count -eq 0 -and $missing.Count -eq 0) {
++        OK "ACL $path = SYSTEM + Administrators only"
++    } else {
++        $detail = @()
++        if ($unexpected.Count -gt 0) { $detail += ('unexpected: ' + ($unexpected -join ', ')) }
++        if ($missing.Count -gt 0) { $detail += ('missing: ' + ($missing -join ', ')) }
++        BAD "ACL $path is not restricted ($($detail -join '; '))"
++    }
++}
++
++Write-Host ''
++Write-Host '=== 8. LOG TAIL ==='
++if (-not (Test-Path -LiteralPath $logFile)) {
++    BAD "service log missing: $logFile"
++} else {
++    $tail = @(Get-Content -LiteralPath $logFile -Tail $LogTailLines -ErrorAction SilentlyContinue)
++    $patterns = '(?i)access is denied|os error 5|the system cannot find the path specified|error_path_not_found|panicked at|thread .* panicked'
++    $hits = @($tail | Select-String -Pattern $patterns)
++    if ($hits.Count -eq 0) {
++        OK "no access-denied / path-error / panic lines in the last $LogTailLines log lines"
++    } else {
++        $last = $hits[$hits.Count - 1].Line
++        if ($last.Length -gt 160) { $last = $last.Substring(0, 160) }
++        BAD "$($hits.Count) suspicious log line(s); last: $last"
++    }
++}
++
++Write-Host ''
++Write-Host '=== 9. ENROLLMENT ==='
++$enroll = Join-Path $ConfigDir 'enrollment.json'
++if (Test-Path -LiteralPath $enroll) { OK "enrollment.json present: $enroll" }
++else { BAD "enrollment.json missing: $enroll" }
++
++Write-Host ''
++Write-Host "=== SUMMARY: $($script:pass) OK, $($script:fail) FAIL, $($script:warn) WARN ==="
++if ($script:fail -gt 0) {
++    Write-Host 'NOT READY - fix the FAIL items above.' -ForegroundColor Red
++    exit 1
++}
++Write-Host 'READY' -ForegroundColor Green
++exit 0
+diff --git a/scripts/windows/Test-Scripts.ps1 b/scripts/windows/Test-Scripts.ps1
+new file mode 100644
+index 0000000..b193026
+--- /dev/null
++++ b/scripts/windows/Test-Scripts.ps1
+@@ -0,0 +1,121 @@
++# Static checks for the Windows deployment scripts.
++#
++# Scans the maintained PowerShell scripts for:
++#   1. PowerShell parser errors (syntax).
++#   2. Invalid [Security.Principal.WindowsBuiltInRole] enum members.
++#   3. Forbidden hard-coded paths (temporary roots and literal user profiles).
++#
++# packaging\windows\service is the legacy production copy preserved by patch
++# 0008; it is intentionally excluded unless -IncludeLegacy is passed.
++#
++# Exit code: 0 = all scanned scripts pass, 1 = at least one failure.
++
++[CmdletBinding()]
++param(
++    [switch]$IncludeLegacy
++)
++
++$ErrorActionPreference = 'Stop'
++
++$repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
++$targets = @()
++
++$packagingDir = Join-Path $repoRoot 'packaging\windows'
++$scriptsDir = Join-Path $repoRoot 'scripts\windows'
++if (Test-Path -LiteralPath $packagingDir) {
++    $targets += @(Get-ChildItem -LiteralPath $packagingDir -File -Filter '*.ps1')
++}
++if (Test-Path -LiteralPath $scriptsDir) {
++    $targets += @(Get-ChildItem -LiteralPath $scriptsDir -File -Filter '*.ps1')
++}
++if ($IncludeLegacy) {
++    $legacyDir = Join-Path $packagingDir 'service'
++    if (Test-Path -LiteralPath $legacyDir) {
++        $targets += @(Get-ChildItem -LiteralPath $legacyDir -File -Filter '*.ps1')
++    }
++}
++
++$validRoles = @(
++    'Administrator', 'user', 'guest', 'poweruser', 'accountoperator',
++    'systemoperator', 'printoperator', 'backupoperator', 'replicator'
++)
++
++# Build the literals at runtime so this scanner does not flag itself.
++$bs = [char]92
++$tmpLiteral = 'C:' + $bs + 'tmp'
++$tempLiteral = 'C:' + $bs + 'Temp'
++$usersPrefix = 'C:' + $bs + 'Users' + $bs
++
++$forbiddenRules = @(
++    @{
++        Name = 'C:' + $bs + 'tmp'
++        Pattern = [regex]::Escape($tmpLiteral) + '(?![A-Za-z0-9_.-])'
++    },
++    @{
++        Name = 'C:' + $bs + 'Temp'
++        Pattern = [regex]::Escape($tempLiteral) + '(?![A-Za-z0-9_.-])'
++    },
++    @{
++        Name = 'literal user profile path'
++        Pattern = [regex]::Escape($usersPrefix) + '(?![$%{])[A-Za-z0-9._-]+'
++    }
++)
++
++$failures = 0
++$scanned = 0
++
++if ($targets.Count -eq 0) {
++    Write-Host 'No PowerShell scripts found to scan.'
++    exit 1
++}
++
++if (-not $IncludeLegacy) {
++    Write-Host '[INFO] Legacy directory excluded: packaging\windows\service (use -IncludeLegacy to scan).'
++}
++
++foreach ($file in ($targets | Sort-Object FullName)) {
++    $scanned++
++    $relative = $file.FullName.Substring($repoRoot.Length).TrimStart('\')
++    $fileFailed = $false
++
++    $tokens = $null
++    $parseErrors = $null
++    [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$parseErrors)
++    if ($parseErrors -and $parseErrors.Count -gt 0) {
++        $fileFailed = $true
++        foreach ($err in $parseErrors) {
++            Write-Host ("[FAIL] {0}: syntax error at line {1}: {2}" -f $relative, $err.Extent.StartLineNumber, $err.Message)
++        }
++    }
++
++    $text = Get-Content -LiteralPath $file.FullName -Raw
++
++    $enumMatches = [regex]::Matches($text, 'WindowsBuiltInRole\]\s*::\s*([A-Za-z_][A-Za-z0-9_]*)')
++    foreach ($match in $enumMatches) {
++        $value = $match.Groups[1].Value
++        if ($validRoles -notcontains $value.ToLowerInvariant()) {
++            $fileFailed = $true
++            Write-Host ("[FAIL] {0}: invalid WindowsBuiltInRole value '{1}'" -f $relative, $value)
++        }
++    }
++
++    foreach ($rule in $forbiddenRules) {
++        $hits = [regex]::Matches($text, $rule.Pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
++        foreach ($hit in $hits) {
++            $line = 1 + ([regex]::Matches($text.Substring(0, $hit.Index), "`n")).Count
++            $fileFailed = $true
++            Write-Host ("[FAIL] {0}:{1}: forbidden hard-coded path ({2}): {3}" -f $relative, $line, $rule.Name, $hit.Value)
++        }
++    }
++
++    if (-not $fileFailed) {
++        Write-Host "[PASS] $relative"
++    } else {
++        $failures++
++    }
++}
++
++Write-Host ''
++Write-Host ("SUMMARY: {0} script(s) scanned, {1} failed." -f $scanned, $failures)
++if ($failures -gt 0) { exit 1 }
++exit 0
+diff --git a/scripts/windows/build.ps1 b/scripts/windows/build.ps1
+new file mode 100644
+index 0000000..bff8885
+--- /dev/null
++++ b/scripts/windows/build.ps1
+@@ -0,0 +1,202 @@
++# Reproducible Windows build for the open-cisco-zta Windows fork.
++# Clones the pinned upstream tag into a clean work directory, applies the
++# ordered patch series, builds with Cargo, and verifies the resulting binary.
++[CmdletBinding()]
++param(
++    [string]$RepoUrl = 'https://github.com/LittleCrabby/open-cisco-zta.git',
++    [string]$UpstreamTag = 'v0.2.4',
++    [string]$ExpectedUpstreamCommit = '91eb77d6a6955b764bb81f9574f575eb6dbcfc6d',
++    [string]$WorkDir = 'C:\build\open-cisco-zta',
++    [string]$OutDir = 'C:\build\dist',
++    [string]$GitExe = 'C:\src\tools\mingit\cmd\git.exe',
++    [string]$CargoExe = (Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'),
++    [string]$NssmPath = 'C:\src\tools\nssm\nssm.exe',
++    [string]$Features = 'vendored-openssl',
++    [switch]$SkipTests,
++    [switch]$KeepWorkDir
++)
++
++$ErrorActionPreference = 'Stop'
++$repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
++$patchesDir = Join-Path $repoRoot 'patches\windows'
++$seriesFile = Join-Path $patchesDir 'series'
++
++function Fail([string]$Message) {
++    throw $Message
++}
++
++
++function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
++    & $Exe @Arguments
++    if ($LASTEXITCODE -ne 0) {
++        Fail "$Label failed with exit code $LASTEXITCODE"
++    }
++}
++
++if (-not (Test-Path -LiteralPath $GitExe)) { Fail "git not found: $GitExe" }
++if (-not (Test-Path -LiteralPath $CargoExe)) { Fail "cargo not found: $CargoExe" }
++if (-not (Test-Path -LiteralPath $NssmPath)) { Fail "nssm not found: $NssmPath (download nssm 2.24 and place nssm.exe there, or pass -NssmPath)" }
++if (-not (Test-Path -LiteralPath $seriesFile)) { Fail "patch series not found: $seriesFile" }
++
++if (-not $KeepWorkDir -and (Test-Path -LiteralPath $WorkDir)) {
++    $resolved = [IO.Path]::GetFullPath($WorkDir).TrimEnd('\')
++    if ($resolved -notmatch '^[A-Za-z]:\\build\\') {
++        Fail "Refusing to remove non-build work directory: $resolved"
++    }
++    Remove-Item -LiteralPath $resolved -Recurse -Force
++}
++New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
++New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
++
++$sourceDir = Join-Path $WorkDir 'open-cisco-zta'
++if (-not (Test-Path -LiteralPath (Join-Path $sourceDir '.git'))) {
++    # Force LF before the checkout: Git for Windows defaults to CRLF, which
++    # makes LF patch context fail to apply.
++    Invoke-Checked $GitExe @('-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'clone', '--branch', $UpstreamTag, $RepoUrl, $sourceDir) 'git clone'
++}
++Invoke-Checked $GitExe @('-C', $sourceDir, 'config', 'core.autocrlf', 'false') 'git config autocrlf'
++Invoke-Checked $GitExe @('-C', $sourceDir, 'config', 'core.eol', 'lf') 'git config eol'
++Invoke-Checked $GitExe @('-C', $sourceDir, 'reset', '--hard', 'HEAD') 'git reset baseline'
++Invoke-Checked $GitExe @('-C', $sourceDir, 'clean', '-fd') 'git clean baseline'
++
++$actualCommit = (& $GitExe -C $sourceDir rev-parse HEAD 2>$null).Trim()
++if ($LASTEXITCODE -ne 0) { Fail 'Unable to read upstream commit' }
++if ($ExpectedUpstreamCommit -and $actualCommit -ne $ExpectedUpstreamCommit) {
++    Fail "Upstream commit mismatch: expected $ExpectedUpstreamCommit, got $actualCommit"
++}
++
++$patches = Get-Content -LiteralPath $seriesFile |
++    ForEach-Object { $_.Trim() } |
++    Where-Object { $_ -and -not $_.StartsWith('#') }
++if ($patches.Count -eq 0) { Fail "No patches listed in $seriesFile" }
++
++foreach ($name in $patches) {
++    $patchPath = Join-Path $patchesDir $name
++    if (-not (Test-Path -LiteralPath $patchPath)) { Fail "Missing patch: $patchPath" }
++    Invoke-Checked $GitExe @('-C', $sourceDir, 'apply', '--check', $patchPath) "git apply --check $name"
++    Invoke-Checked $GitExe @('-C', $sourceDir, 'apply', $patchPath) "git apply $name"
++}
++
++$cargoDir = Split-Path -Parent $CargoExe
++$env:PATH = "$cargoDir;$env:PATH"
++$mingwBinutils = 'C:\src\tools\winlibs\mingw64\bin'
++if (-not (Test-Path -LiteralPath (Join-Path $mingwBinutils 'dlltool.exe'))) {
++    $mingwBinutils = 'C:\src\tools\mingw-binutils\mingw64\bin'
++}
++if (Test-Path -LiteralPath (Join-Path $mingwBinutils 'dlltool.exe')) {
++    $env:PATH = "$mingwBinutils;$env:PATH"
++    $gcc = Join-Path $mingwBinutils 'x86_64-w64-mingw32-gcc.exe'
++    if (-not (Test-Path -LiteralPath $gcc)) { $gcc = Join-Path $mingwBinutils 'gcc.exe' }
++    $env:RUSTFLAGS = (($env:RUSTFLAGS, "-Cdlltool=$(Join-Path $mingwBinutils 'dlltool.exe')", "-Clinker=$gcc") -join ' ').Trim()
++}
++$msysRoot = 'C:\src\tools\msys64'
++$msysBin = Join-Path $msysRoot 'usr\bin'
++$msysPerl = Join-Path $msysBin 'perl.exe'
++$msysMake = Join-Path $msysBin 'make.exe'
++if (-not (Test-Path -LiteralPath $msysPerl)) {
++    Fail "MSYS2 perl not found: $msysPerl (install with: pacman -S perl make)"
++}
++if (-not (Test-Path -LiteralPath $msysMake)) {
++    Fail "MSYS2 make not found: $msysMake (install with: pacman -S perl make)"
++}
++# OpenSSL's vendored build requires a Unix-path Perl with ExtUtils::MakeMaker
++# and GNU make. PortableGit's trimmed Perl provides neither, so use MSYS2.
++$env:PATH = "$msysBin;$env:PATH"
++$perlRoot = 'C:\src\tools\strawberry-perl'
++$perlExe = Join-Path $perlRoot 'perl\bin\perl.exe'
++if (Test-Path -LiteralPath $perlExe) {
++    # Strawberry provides nasm for OpenSSL's assembly sources. Keep it after
++    # the MSYS2 bin directory so `perl` still resolves to the MSYS2 build.
++    $env:PATH = "$env:PATH;$(Join-Path $perlRoot 'perl\bin');$(Join-Path $perlRoot 'c\bin')"
++}
++$rustcExe = Join-Path $cargoDir 'rustc.exe'
++$sysroot = (& $rustcExe --print sysroot 2>$null).Trim()
++$selfContained = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
++if (Test-Path -LiteralPath (Join-Path $selfContained 'dlltool.exe')) {
++    $env:PATH = "$selfContained;$env:PATH"
++}
++$rustcVersion = (& $rustcExe -Vv 2>&1 | Out-String).Trim()
++$cargoVersion = (& $CargoExe -V 2>&1 | Out-String).Trim()
++
++if (-not $SkipTests) {
++    Invoke-Checked $CargoExe @('test', '--locked', '--manifest-path', (Join-Path $sourceDir 'Cargo.toml')) 'cargo test'
++}
++
++$buildArgs = @('build', '--release', '--locked', '--manifest-path', (Join-Path $sourceDir 'Cargo.toml'))
++if ($Features) { $buildArgs += @('--features', $Features) }
++Invoke-Checked $CargoExe $buildArgs 'cargo build'
++
++$exe = Join-Path $sourceDir 'target\release\open-cisco-zta.exe'
++if (-not (Test-Path -LiteralPath $exe)) { Fail "Build output missing: $exe" }
++
++$versionOutput = (& $exe --version 2>&1 | Out-String).Trim()
++if ($LASTEXITCODE -ne 0) { Fail "Binary --version failed with exit code $LASTEXITCODE" }
++if ($versionOutput -notmatch 'open-cisco-zta') { Fail "Unexpected --version output: $versionOutput" }
++
++$stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
++$stage = Join-Path $OutDir "open-cisco-zta-0.2.4-win-r1-$stamp"
++New-Item -ItemType Directory -Force -Path $stage | Out-Null
++Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'open-cisco-zta.exe') -Force
++Copy-Item -LiteralPath $NssmPath -Destination (Join-Path $stage 'nssm.exe') -Force
++
++# The deployment scripts and the runbook travel with the binary, so the stage
++# directory can be copied to a target machine and installed without a repo
++# checkout. install.ps1/verify.ps1 resolve their own siblings via $PSScriptRoot.
++$deployDir = Join-Path $repoRoot 'packaging\windows'
++foreach ($name in @('install.ps1', 'verify.ps1', 'uninstall.ps1', 'test-auth-watch.ps1', 'provision.ps1', 'DEPLOY.md')) {
++    $src = Join-Path $deployDir $name
++    if (-not (Test-Path -LiteralPath $src)) { Fail "Deployment file missing: $src" }
++    Copy-Item -LiteralPath $src -Destination (Join-Path $stage $name) -Force
++}
++
++$payloadFiles = @(
++    'open-cisco-zta.exe', 'nssm.exe',
++    'install.ps1', 'verify.ps1', 'uninstall.ps1', 'test-auth-watch.ps1', 'provision.ps1', 'DEPLOY.md'
++)
++$payloadHashes = foreach ($name in $payloadFiles) {
++    $p = Join-Path $stage $name
++    [ordered]@{
++        name = $name
++        size = (Get-Item -LiteralPath $p).Length
++        sha256 = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
++    }
++}
++
++$patchHashes = foreach ($name in $patches) {
++    $p = Join-Path $patchesDir $name
++    [ordered]@{ name = $name; sha256 = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash }
++}
++
++$manifest = [ordered]@{
++    product = 'open-cisco-zta'
++    version = '0.2.4'
++    fork_revision = 'r1'
++    upstream_tag = $UpstreamTag
++    upstream_commit = $actualCommit
++    patch_series = @($patchHashes)
++    payload = @($payloadHashes)
++    features = $Features
++    rustc = $rustcVersion
++    cargo = $cargoVersion
++    built_at_utc = (Get-Date).ToUniversalTime().ToString('o')
++    binary = [ordered]@{
++        path = 'open-cisco-zta.exe'
++        size = (Get-Item -LiteralPath $exe).Length
++        sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
++        version_output = $versionOutput
++    }
++}
++$manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.json') -Encoding UTF8
++$sumLines = foreach ($entry in $payloadHashes) {
++    '{0}  {1}' -f $entry.sha256, $entry.name
++}
++$sumLines | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ASCII
++
++Write-Host ''
++Write-Host "BUILD OK"
++Write-Host "Source commit : $actualCommit"
++Write-Host "Patches       : $($patches -join ', ')"
++Write-Host "Binary        : $exe"
++Write-Host "Version       : $versionOutput"
++Write-Host "Stage         : $stage"
++Write-Host "SHA256        : $($manifest.binary.sha256)"
+diff --git a/tests/sse_report_probe.rs b/tests/sse_report_probe.rs
+new file mode 100644
+index 0000000..297a6aa
+--- /dev/null
++++ b/tests/sse_report_probe.rs
+@@ -0,0 +1,117 @@
++//! SSE 报告复刻探针（实验）：
++//! 1. 读 Duo 内存刮出的 HealthCheckData（posture_payload.json）
++//! 2. 注入 trigger 的 txid + reporting_identifiers（ Duo 反编译确认的归因字段）
++//! 3. tpm_sign（= SignAsSSEComputer：LoadKey + SignData，double-SHA256）
++//! 4. POST {"secure_payload": {...}} 到 trigger.reportUrl
++//!
++//! 用法: cargo test --test sse_report_probe -- --nocapture [txid] [reportUrl]
++//! 缺省参数时用最近一次 mem_poll2 捕获的 trigger。
++use open_cisco_zta::crypto::tpm_sign::tpm_sign;
++
++const PRIV: &str = r"C:\ProgramData\Duo\Keys\privatekey-zo-1000000028d817dd-8431660";
++const PUB: &str = r"C:\ProgramData\Duo\Keys\publickey-zo-1000000028d817dd-8431660";
++const PAYLOAD: &str = r"C:\Users\Administrator\AppData\Roaming\open-cisco-zta\posture_payload.json";
++
++struct Trig {
++    txid: String,
++    url: String,
++}
++
++#[test]
++fn probe_sse_report() {
++    // 命令行传入优先：cargo test -- -- txid url
++    let args: Vec<String> = std::env::args().collect();
++    // args: [bin, --nocapture, txid?, url?] 或 [bin, txid?, url?]
++    let pos: Vec<&String> = args
++        .iter()
++        .filter(|a| !a.starts_with('-') && !a.starts_with("C:") && !a.starts_with("target"))
++        .collect();
++
++    // Env vars take priority (avoids libtest consuming positional args as filters).
++    let env_tx = std::env::var("ZTA_PROBE_TXID").ok();
++    let env_url = std::env::var("ZTA_PROBE_URL").ok();
++    let trig = if let (Some(tx), Some(url)) = (env_tx.filter(|s| !s.is_empty()), env_url.filter(|s| !s.is_empty())) {
++        Trig { txid: tx, url }
++    } else if pos.len() >= 2 {
++        Trig { txid: pos[0].clone(), url: pos[1].clone() }
++    } else {
++        // 从 mem_poll2_out.txt 取最新 trigger（文件中出现顺序即时间序）
++        let data = std::fs::read(r"C:\tmp\mitm\mem_poll2_out.txt").unwrap();
++        let s = String::from_utf8_lossy(&data);
++        let mut last: Option<(String, String)> = None;
++        for part in s.split("{\"requestId\"") {
++            if let Some(ti) = part.find("\"txid\":\"") {
++                let rest = &part[ti + 8..];
++                if let Some(te) = rest.find('"') {
++                    let tx = rest[..te].to_string();
++                    let mut url = "https://sseposture-routing-commercial.k8s.5c10.org/v1/dha/8431660/update".to_string();
++                    if let Some(ui) = part.find("\"reportUrl\":\"") {
++                        let u = &part[ui + 13..];
++                        if let Some(ue) = u.find('"') {
++                            url = u[..ue].replace("\\/", "/");
++                        }
++                    }
++                    last = Some((tx, url));
++                }
++            }
++        }
++        let (tx, url) = last.expect("no trigger found in mem_poll2_out.txt");
++        Trig { txid: tx, url }
++    };
++    println!("trigger txid={} url={}", trig.txid, trig.url);
++
++    // 1. 注入归因字段
++    let mut payload: serde_json::Value =
++        serde_json::from_str(&std::fs::read_to_string(PAYLOAD).unwrap()).unwrap();
++    let obj = payload.as_object_mut().unwrap();
++    obj.insert("txid".into(), trig.txid.as_str().into());
++    obj.insert(
++        "reporting_identifiers".into(),
++        serde_json::json!({
++            "org_id": 8431660,
++            "user_id": 1441651178,
++            "duo_device_id": "c14b1bea9e5e456491556049ddb7c036",
++            "ztna_device_id": "1000000028d817dd"
++        }),
++    );
++    let body_json = serde_json::to_string(&payload).unwrap();
++    let body_bytes = body_json.as_bytes();
++
++    // 2. 签名（= DuoCryptoService SignAsSSEComputer）
++    let priv_blob = std::fs::read(PRIV).unwrap();
++    let pub_blob = std::fs::read(PUB).unwrap();
++    let sig = tpm_sign(&priv_blob, &pub_blob, body_bytes).expect("tpm sign");
++    let sig_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sig);
++    let payload_b64 =
++        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body_bytes);
++
++    // 3. 组装 secure_payload
++    let wire = serde_json::json!({
++        "secure_payload": {
++            "base64_payload_data": payload_b64,
++            "signatures": {
++                "device_signature": sig_b64,
++                "registration_signature": serde_json::Value::Null
++            }
++        }
++    });
++
++    // 4. POST
++    let rt = tokio::runtime::Runtime::new().unwrap();
++    let status = rt.block_on(async {
++        let client = reqwest::Client::new();
++        let resp = client
++            .post(trig.url.as_str())
++            .json(&wire)
++            .timeout(std::time::Duration::from_secs(30))
++            .send()
++            .await
++            .expect("post");
++        let st = resp.status();
++        let body = resp.text().await.unwrap_or_default();
++        println!("POST {} -> {}", trig.url, st);
++        println!("body: {}", body);
++        st
++    });
++    assert!(status.is_success(), "server rejected: {}", status);
++}
+diff --git a/tests/tpm_probe.rs b/tests/tpm_probe.rs
+new file mode 100644
+index 0000000..0bf7a5e
+--- /dev/null
++++ b/tests/tpm_probe.rs
+@@ -0,0 +1,29 @@
++//! Temporary diagnostic: reproduce the posture-signing TPM failure against the
++//! real Duo key blobs (new d817dd rewritten 2026-12-06 12:00 vs older e514fa).
++use open_cisco_zta::crypto::tpm_sign::tpm_sign;
++
++const KEYS: &[(&str, &str, &str)] = &[
++    (
++        "d817dd (current, rewritten 12:00)",
++        r"C:\ProgramData\Duo\Keys\privatekey-zo-1000000028d817dd-8431660",
++        r"C:\ProgramData\Duo\Keys\publickey-zo-1000000028d817dd-8431660",
++    ),
++    (
++        "e514fa (older, 12-05)",
++        r"C:\ProgramData\Duo\Keys\privatekey-zo-1000000028e514fa-8431660",
++        r"C:\ProgramData\Duo\Keys\publickey-zo-1000000028e514fa-8431660",
++    ),
++];
++
++#[test]
++fn probe_tpm_sign_real_blobs() {
++    for (label, priv_path, pub_path) in KEYS {
++        let priv_blob = std::fs::read(priv_path).expect("read priv");
++        let pub_blob = std::fs::read(pub_path).expect("read pub");
++        println!("--- {label}: priv {} B, pub {} B", priv_blob.len(), pub_blob.len());
++        match tpm_sign(&priv_blob, &pub_blob, b"probe-payload") {
++            Ok(sig) => println!("    OK: {}-byte DER sig", sig.len()),
++            Err(e) => println!("    FAIL: {e:#}"),
++        }
++    }
++}

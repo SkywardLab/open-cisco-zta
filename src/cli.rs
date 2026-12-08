@@ -1,0 +1,288 @@
+//! Command-line surface (`open-cisco-zta --help`).
+//!
+//! Kept separate from the dispatch in `main.rs` so that adding a flag does not
+//! touch command implementations and vice versa.
+
+use clap::{Parser, Subcommand};
+use open_cisco_zta::plugins::OsProfile;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "open-cisco-zta")]
+#[command(author, version = concat!(env!("CARGO_PKG_VERSION"), " (git: ", env!("ZTA_GIT_HASH"), ")"))]
+#[command(about = "High-performance alternative client for Cisco Secure Access ZTNA")]
+pub(crate) struct Cli {
+    #[arg(short, long, help = "Custom configuration directory path")]
+    pub(crate) config_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub(crate) command: Commands,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Commands {
+    #[command(about = "Replay the Umbrella device registration (devices.api.umbrella.com) using persisted sso_jwt.txt + dpop_key.pem; verifies the 4-key schema {client_generated_id, module_type_id:57, module_independent_device_id, timestamp}")]
+    DevReg {
+        /// Reuse the client_generated_id already recorded in dr_jwt.txt (module_device_id) instead of minting a new UUID
+        #[arg(long, default_value_t = false)]
+        reuse_id: bool,
+    },
+    DhaDone {
+        /// Path to the DHA enroll init JWT whose registration completed
+        #[arg(long, default_value = None)]
+        jwt: Option<PathBuf>,
+
+        /// URL path under the dha_base_url host
+        #[arg(long, default_value = "dhaEnrollDone")]
+        path: String,
+
+        /// Request body kind: empty | jwt | txid
+        #[arg(long, default_value = "empty")]
+        body: String,
+
+        /// Full URL override (bypasses dha_base_url)
+        #[arg(long, default_value = None)]
+        url: Option<String>,
+
+        /// htu claim override (official signs htu from dha_base_url host,
+        /// independent of the POST target URL). Default: same as POST url.
+        #[arg(long, default_value = None)]
+        htu: Option<String>,
+
+        /// Authorization bearer token kind: init (default) | sso | dr
+        #[arg(long, default_value = "init")]
+        auth: String,
+
+        /// dha_enroll_ath claim value kind: hash | raw | done | done-raw |
+        /// dha-hash | enroll-hash | txid | txid-raw
+        #[arg(long, default_value = "hash")]
+        ath: String,
+
+        /// Include elb_ath and dr_ath claims in the proof
+        #[arg(long, default_value = "false")]
+        elbdr: bool,
+
+        /// Override x-zta-enrollment-id header value
+        #[arg(long, default_value = None)]
+        enrollment_id: Option<String>,
+
+        /// Sign the DPoP proof with this CNG KSP key (notification variant:
+        /// proof signed by the DHA enrollment key = dha_pub_key_hash owner)
+        #[arg(long, default_value = None)]
+        reg_sig_key: Option<String>,
+    },
+
+    #[command(about = "Display current enrollment, routing rules, and certificate status")]
+    Status,
+
+    #[command(about = "Check certificate days-to-expiry and whether the ACME renewal window is open (dry-run)")]
+    RenewalStatus,
+
+    #[command(about = "Re-run dhaEnrollInit using persisted SSO/DR/DPoP credentials; optionally override dha_enroll_pubkey with a PEM file")]
+    DhaInit {
+        #[arg(long, help = "PEM file whose public key is sent as dha_enroll_pubkey")]
+        pubkey: Option<PathBuf>,
+    },
+
+    #[command(about = "Duo-side device registration (registration/complete) using the persisted init JWT; TPM computer key signs the payload")]
+    DhaRegister {
+        /// Registration signature mode: ksp (default) | single | none
+        #[arg(long, default_value = "ksp")]
+        reg_sig: String,
+        /// CNG KSP key name used to sign registration_signature (ksp mode)
+        #[arg(long, default_value = "zta-forged-enroll-01")]
+        reg_sig_key: String,
+    },
+
+    #[command(about = "Trigger a ConfigSync request to Cisco ZTNA proxy")]
+    Sync,
+
+    #[command(about = "Run the ACME certificate issuance using the persisted done-jwt (DPoP key auto-matched from dha_pub_key_hash)")]
+    Acme {
+        /// CNG KSP key name used if dha_pub_key_hash is bound to a CNG container
+        #[arg(long, default_value = "zta-forged-enroll-01")]
+        reg_sig_key: String,
+    },
+
+    #[command(about = "RENEWAL: run the ACME ztna-c-renew flow with the official client certificate key (auto-discovers the cert + CNG container in LocalMachine\\MY)")]
+    AcmeRenew {
+        /// Device id filter for certificate lookup (default: newest time-valid ZTNA cert)
+        #[arg(long, default_value = None)]
+        device_id: Option<String>,
+
+        /// x-zta-enrollment-id override (default: device id, accepted by the DPoP layer)
+        #[arg(long, default_value = None)]
+        enrollment_id: Option<String>,
+
+        /// CNG key container override (default: read from the certificate's key prov info)
+        #[arg(long, default_value = None)]
+        key_container: Option<String>,
+
+        /// CNG provider override (default: read from the certificate's key prov info)
+        #[arg(long, default_value = None)]
+        key_provider: Option<String>,
+
+        /// Leaf certificate PEM override (default: from the certificate store)
+        #[arg(long, default_value = None)]
+        leaf_cert: Option<PathBuf>,
+
+        /// Intermediate certificate PEM override (default: searched in local-machine stores)
+        #[arg(long, default_value = None)]
+        intermediate_cert: Option<PathBuf>,
+
+        /// Output directory for the renewed cert/key pair (default: config dir)
+        #[arg(long, default_value = None)]
+        output_dir: Option<PathBuf>,
+    },
+
+    #[command(about = "Send a single DHA posture attestation POST directly (replaces the DHA.SSE.Trigger pipe round-trip; no Duo Desktop needed at runtime)")]
+    PosturePost {
+        /// ztnaDeviceId whose Duo computer key signs the payload (default: auto-discover)
+        #[arg(long)]
+        device_id: Option<String>,
+    },
+
+    #[command(about = "Run the ZTNA daemon (TUN interface and/or local SOCKS5h proxy)")]
+    Run {
+        #[arg(
+            long,
+            help = "Run in non-root user proxy mode (only SOCKS5h, no TUN or system routes)"
+        )]
+        proxy_only: bool,
+
+        #[arg(
+            long,
+            default_value = "127.0.0.1:1080",
+            help = "Listen address for local SOCKS5h server"
+        )]
+        socks_addr: SocketAddr,
+
+        #[arg(
+            long,
+            default_value = "127.0.0.1:1053",
+            help = "Listen address for embedded Fake-IP DNS server"
+        )]
+        dns_addr: SocketAddr,
+
+        #[arg(
+            long,
+            default_value = "1.1.1.1:53",
+            help = "Upstream DNS resolver for non-corporate domains"
+        )]
+        upstream_dns: SocketAddr,
+
+        #[arg(
+            long,
+            default_value = "ztna0",
+            help = "Virtual TUN interface name"
+        )]
+        tun_name: String,
+
+        #[arg(
+            long,
+            default_value = "100.64.0.1",
+            help = "IPv4 address assigned to TUN interface"
+        )]
+        tun_ip: Ipv4Addr,
+
+        #[arg(
+            long = "os-profile",
+            alias = "spoof-os",
+            value_enum,
+            help = "Override OS profile / posture spoofing (auto, linux, windows). Defaults to enrollment profile"
+        )]
+        os_profile: Option<OsProfile>,
+
+        #[arg(
+            short,
+            long,
+            help = "Force start even if official Cisco Secure Client is detected or running"
+        )]
+        force: bool,
+    },
+
+    #[command(about = "Bootstrap new client enrollment")]
+    Enroll {
+        #[arg(long, help = "Pass the SSO JWT token directly (optional)")]
+        token: Option<String>,
+
+        #[arg(
+            long,
+            help = "Wait for an SSO JWT token in this local file (optional)"
+        )]
+        token_file: Option<PathBuf>,
+
+        #[arg(
+            long = "os-profile",
+            alias = "spoof-os",
+            value_enum,
+            default_value = "auto",
+            help = "OS profile / posture spoofing (auto, linux, windows)"
+        )]
+        os_profile: OsProfile,
+
+        #[arg(
+            long,
+            help = "Allow running enrollment with root/sudo privileges (not recommended)"
+        )]
+        allow_root: bool,
+    },
+
+    #[command(about = "Import enrollment & config from an installed official Cisco Secure Client, reusing its Windows certificate-store (TPM) mTLS identity")]
+    ImportOfficial {
+        #[arg(long, help = "Path to an official enrollment JSON (auto-detected when omitted)")]
+        enrollment: Option<PathBuf>,
+
+        #[arg(long, help = "Path to an official cached ztnaConfig JSON (auto-detected when omitted)")]
+        config: Option<PathBuf>,
+    },
+
+    #[command(about = "Store the AUTHCODE_SSO_JWT token used for Cisco ZTNA proxy SSO re-authentication")]
+    Auth {
+        #[arg(long, help = "Read the token from this file instead of prompting")]
+        token_file: Option<PathBuf>,
+    },
+
+    #[command(about = "Create a TPM-resident ECDSA P-256 key under the Duo storage primary and write the private/public blobs (Duo computer-key format)")]
+    TpmCreateKey {
+        #[arg(long, default_value = r"C:\ProgramData\Duo\Keys", help = "Directory to write privatekey-* / publickey-*")]
+        out_dir: PathBuf,
+
+        #[arg(long, help = "File-name suffix (default: current unix timestamp)")]
+        suffix: Option<String>,
+
+        #[arg(long, help = "Overwrite existing files")]
+        force: bool,
+
+        #[arg(long, help = "Sign a test message with the new key and report the result")]
+        sign_test: bool,
+    },
+
+    #[command(about = "Create a persisted CNG/TPM ECDSA P-256 key to use as a stable ACME account key (official-agent parity; pair with ZTA_ACME_ACCOUNT_CNG)")]
+    AcmeCreateKey {
+        #[arg(long, default_value = "ocz-acme-account", help = "CNG key container name")]
+        container: String,
+
+        #[arg(long, default_value = open_cisco_zta::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER, help = "CNG KSP provider name")]
+        provider: String,
+
+        #[arg(long, help = "Create the key in machine scope (visible to the SYSTEM service)")]
+        machine: bool,
+
+        #[arg(long, help = "Overwrite an existing container with the same name")]
+        force: bool,
+    },
+
+    #[command(about = "Re-authenticate the ZTNA proxy via browser SSO: opens a dedicated browser, captures AUTHCODE_SSO_JWT, exchanges it over mTLS, and stores the session token")]
+    Reauth {
+        #[arg(long, default_value_t = 600, help = "Seconds to wait for the browser SSO to finish")]
+        timeout: u64,
+
+        #[arg(long, help = "Skip the browser and paste the cookie manually")]
+        no_browser: bool,
+
+        #[arg(long, help = "Read the SSO cookie from this file instead of the browser")]
+        token_file: Option<PathBuf>,
+    },
+}

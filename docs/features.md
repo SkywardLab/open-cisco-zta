@@ -120,4 +120,4 @@ Traditional DNS queries for internal enterprise domains often fail or leak when 
 - Employs a 24-hour disk cache (`.update_cache.json`) to prevent repeated lookups.
 - Inspects GitHub redirect endpoints to bypass API rate limits.
 - Never blocks or delays execution of CLI commands.
-- Can be disabled at any time with `OPEN_CISCO_ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
+- Can be disabled at any time with `ZTA_NO_UPDATE_CHECK=1` or `CI=1`.

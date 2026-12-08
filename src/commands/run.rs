@@ -1,0 +1,365 @@
+use anyhow::{Context, Result};
+use open_cisco_zta::config::ConfigManager;
+use open_cisco_zta::control::{ConfigSync, SyncResult};
+use open_cisco_zta::dataplane::mux::Http2MuxTransport;
+use open_cisco_zta::dataplane::router::RouteMatcher;
+use open_cisco_zta::dataplane::socks5::Socks5Server;
+use open_cisco_zta::net::{DnsServer, FakeIpPool, SystemRouteManager, TunDevice};
+use open_cisco_zta::plugins::OsProfile;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+fn split_dns_target(tun_ip: Ipv4Addr) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        tun_ip.to_string()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = tun_ip;
+        "127.0.0.1".to_string()
+    }
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate())
+            .context("Failed to register SIGTERM handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.context("Failed waiting for Ctrl+C")?;
+            }
+            _ = sigterm.recv() => {
+                tracing::info!("Received SIGTERM, initiating graceful shutdown...");
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.context("Failed waiting for Ctrl+C")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cmd_run(
+    mgr: &ConfigManager,
+    proxy_only: bool,
+    socks_addr: SocketAddr,
+    dns_addr: SocketAddr,
+    upstream_dns: SocketAddr,
+    tun_name: String,
+    tun_ip: Ipv4Addr,
+    os_profile: Option<OsProfile>,
+    force: bool,
+) -> Result<()> {
+    open_cisco_zta::control::check_run_privileges(proxy_only)?;
+
+    let enrollment = mgr.load_enrollment()
+        .context("Could not load enrollment. Please check ~/.config/open-cisco-zta/enrollment.json")?;
+
+    // When reusing the official client's Windows certificate-store (TPM)
+    // identity, the official Cisco agent must remain running: it owns the
+    // certificate and the Duo posture that keeps it valid. In that mode we
+    // relax the concurrent-agent safety check automatically.
+    let store_identity = enrollment.cert_source.as_deref() == Some("windows-store");
+    open_cisco_zta::control::check_conflicting_cisco_agents(force || store_identity)?;
+    if store_identity {
+        tracing::info!(
+            "Using official client's Windows certificate-store identity; \
+             official Cisco agent is expected to stay active"
+        );
+    }
+
+    let profile = os_profile.unwrap_or_else(|| {
+        enrollment
+            .os_profile
+            .as_deref()
+            .and_then(|p| p.parse::<OsProfile>().ok())
+            .unwrap_or_default()
+    });
+    tracing::info!("Using active OS profile / posture: {:?}", profile);
+
+    let ztna_config = match mgr.load_ztna_config() {
+        Ok(cfg) => cfg,
+        Err(load_err) => {
+            tracing::info!(
+                "Cached ztna_config.json not found ({:?}); performing initial ConfigSync...",
+                load_err
+            );
+            let syncer = ConfigSync::with_os_profile(
+                ConfigManager::with_dir(mgr.base_dir()),
+                Some(profile),
+            );
+            if let Err(sync_err) = syncer.sync_once().await {
+                tracing::warn!("Initial ConfigSync attempt failed: {:?}", sync_err);
+            }
+            mgr.load_ztna_config()
+                .context("Could not load ztna_config. Please check ~/.config/open-cisco-zta/ztna_config.json")?
+        }
+    };
+
+    let router = Arc::new(RouteMatcher::from_resource_configs(&ztna_config.resource_configs));
+    let fake_pool = FakeIpPool::new();
+
+    if let Some(latest) = open_cisco_zta::control::get_cached_update(mgr.base_dir()) {
+        tracing::warn!(
+            "A newer release of open-cisco-zta is available: v{} -> v{}. Visit https://github.com/{}/releases/latest",
+            env!("CARGO_PKG_VERSION"),
+            latest,
+            open_cisco_zta::control::update_check::GITHUB_REPO
+        );
+    }
+
+    // Spawn background SSO token watcher: any AUTHCODE_SSO_JWT cookie pasted
+    // into proxy_auth_token_inbox.txt is exchanged (mTLS) and stored
+    // automatically, so re-authentication after a 407 needs no manual command.
+    super::auth::spawn_auth_watch(mgr);
+
+    // Spawn certificate expiry monitor: warns inside the renewal window and
+    // (opt-in via ZTA_AUTO_RENEW=1) generates a renewal candidate. It never
+    // replaces the live windows-store identity silently.
+    open_cisco_zta::control::renewal::spawn_renewal_watch(mgr.base_dir().to_path_buf());
+
+    // Spawn periodic 24-hour update checker task for long-running daemon
+    let update_base_dir = mgr.base_dir().to_path_buf();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(tokio::time::Duration::from_secs(24 * 3600)).await;
+            if let Some(latest) = open_cisco_zta::control::check_now(&update_base_dir).await {
+                tracing::warn!(
+                    "A new release of open-cisco-zta is available: v{} -> v{}. Visit https://github.com/{}/releases/latest",
+                    env!("CARGO_PKG_VERSION"),
+                    latest,
+                    open_cisco_zta::control::update_check::GITHUB_REPO
+                );
+            }
+        }
+    });
+
+    let tun_supported = cfg!(any(target_os = "linux", target_os = "windows"));
+    let effective_proxy_only = proxy_only || !tun_supported;
+
+    // Spawn periodic ConfigSync background task
+    let mut current_interval_mins = enrollment
+        .config_sync_interval
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(10)
+        .max(1);
+    let sync_base_dir = mgr.base_dir().to_path_buf();
+    let sync_router = Arc::clone(&router);
+    let sync_tun_name = tun_name.clone();
+    let sync_split_dns_ip = split_dns_target(tun_ip);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+            current_interval_mins * 60,
+        ));
+        interval.tick().await; // first tick is immediate
+        loop {
+            interval.tick().await;
+            let syncer = ConfigSync::with_os_profile(
+                ConfigManager::with_dir(&sync_base_dir),
+                Some(profile),
+            );
+            match syncer.sync_once().await {
+                Ok(SyncResult::Updated {
+                    etag,
+                    interval: new_interval,
+                    new_config,
+                }) => {
+                    tracing::info!(
+                        "Periodic ConfigSync updated policy ({} resource configs, ETag: {})",
+                        new_config.resource_configs.len(),
+                        etag
+                    );
+                    sync_router.update_from_resource_configs(&new_config.resource_configs);
+                    if !effective_proxy_only {
+                        let route_mgr = SystemRouteManager::new(&sync_tun_name);
+                        let _ = route_mgr.apply_routes(&sync_router.effective_included_cidrs());
+                        let _ = route_mgr.configure_split_dns(
+                            &sync_split_dns_ip,
+                            &sync_router.pruned_search_domains(),
+                        );
+                    }
+                    if let Some(new_mins) = new_interval {
+                        let clamped_mins = (new_mins as u64).max(1);
+                        if clamped_mins != current_interval_mins {
+                            tracing::info!(
+                                "Updating periodic ConfigSync interval from {} min to {} min",
+                                current_interval_mins,
+                                clamped_mins
+                            );
+                            current_interval_mins = clamped_mins;
+                            interval = tokio::time::interval(std::time::Duration::from_secs(
+                                current_interval_mins * 60,
+                            ));
+                            interval.tick().await;
+                        }
+                    }
+                }
+                Ok(SyncResult::NotModified {
+                    etag,
+                    interval: new_interval,
+                }) => {
+                    tracing::debug!("Periodic ConfigSync: 304 Not Modified (ETag: {})", etag);
+                    if let Some(new_mins) = new_interval {
+                        let clamped_mins = (new_mins as u64).max(1);
+                        if clamped_mins != current_interval_mins {
+                            current_interval_mins = clamped_mins;
+                            interval = tokio::time::interval(std::time::Duration::from_secs(
+                                current_interval_mins * 60,
+                            ));
+                            interval.tick().await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Periodic ConfigSync failed: {:?}", e);
+                }
+            }
+        }
+    });
+
+    let proxy_host = url::Url::parse(&enrollment.config_sync_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| format!("proxy-{}.zpc.sse.cisco.com", enrollment.org_id));
+    let proxy_port = 443;
+
+    let cert_path = Some(mgr.cert_path());
+    let key_path = Some(mgr.key_path());
+
+    let mux = Arc::new(Http2MuxTransport::new(
+        proxy_host,
+        proxy_port,
+        cert_path,
+        key_path,
+        store_identity,
+        Some(Arc::new(open_cisco_zta::plugins::DefaultAcidexProvider::with_profile(profile))),
+    ));
+
+    // Periodic posture-cookie keepalive: refreshes the server-side device-online
+    // session even when no user traffic flows (independent of the official agent).
+    open_cisco_zta::dataplane::keepalive::spawn(Arc::clone(&mux), router.keepalive_authority());
+
+    // Self-reported Duo SSE posture keepalive: re-posts the frozen, once-accepted
+    // health payload with a fresh txid every ~5 min (replay window), signed by the
+    // TPM device key via duosign.exe. Keeps device posture alive even when the
+    // official Duo Desktop agent is stopped. See docs/posture-keepalive.md.
+    open_cisco_zta::dataplane::posture_report::spawn(mgr.base_dir().to_path_buf(), &enrollment.org_id);
+
+    // Start SOCKS5h server
+    let socks_server = Socks5Server::new(socks_addr, Arc::clone(&router), Arc::clone(&mux));
+    tokio::spawn(async move {
+        if let Err(e) = socks_server.run().await {
+            tracing::error!("SOCKS5 server terminated with error: {:?}", e);
+        }
+    });
+
+    if !tun_supported && !proxy_only {
+        println!("Note: Kernel TUN interface and system routes are currently supported on Linux and Windows.");
+        println!("Automatically running in `--proxy-only` mode (SOCKS5h proxy).");
+    }
+
+    if effective_proxy_only {
+        // In proxy-only mode, DNS runs on dns_addr (e.g. 127.0.0.1:1053)
+        let dns_server = DnsServer::new(dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
+        tokio::spawn(async move {
+            if let Err(e) = dns_server.run().await {
+                tracing::error!("DNS server error: {:?}", e);
+            }
+        });
+
+        tracing::info!("Running in PROXY-ONLY mode on {}", socks_addr);
+        println!("ZTNA SOCKS5h proxy running on socks5h://{}", socks_addr);
+        println!("Press Ctrl+C to stop.");
+        wait_for_shutdown_signal().await?;
+        println!("\nShutting down.");
+        return Ok(());
+    }
+
+    // Step 1: Create TUN Device first so the IP (100.64.0.1) is available to bind
+    let netmask = Ipv4Addr::new(255, 255, 255, 0);
+    let tun_dev = TunDevice::new(
+        &tun_name,
+        tun_ip,
+        netmask,
+        1400,
+        Arc::clone(&router),
+        fake_pool.clone(),
+        Arc::clone(&mux),
+        upstream_dns,
+    );
+
+    tun_dev.run().await
+        .with_context(|| format!("Failed to create TUN interface '{}'. Ensure you run with 'sudo' (Linux) or as administrator with wintun.dll next to the executable (Windows).", tun_name))?;
+
+    // Step 2: Start Fake-IP DNS servers
+    // Primary on 127.0.0.1:53 for reliable systemd-resolved Split-DNS over loopback (no firewalld/rp_filter drops)
+    let loopback_dns_addr = "127.0.0.1:53".parse::<SocketAddr>().unwrap();
+    let dns_server_loopback = DnsServer::new(loopback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
+    tokio::spawn(async move {
+        if let Err(e) = dns_server_loopback.run().await {
+            tracing::warn!("Failed to bind loopback DNS server on {}: {:?}", loopback_dns_addr, e);
+        }
+    });
+
+    // Also bind on TUN IP (100.64.0.1:53)
+    let primary_dns_addr = SocketAddr::new(IpAddr::V4(tun_ip), 53);
+    let dns_server_primary = DnsServer::new(primary_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
+    // The TUN address may not be bindable right after the interface is created (Windows assigns it asynchronously).
+    // run() returns once the sockets are bound, so wait here before routes and Split-DNS are configured.
+    let mut last_err = None;
+    for _ in 0..20 {
+        match dns_server_primary.run().await {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        tracing::warn!("Failed to bind DNS server on {}: {:?}", primary_dns_addr, e);
+    }
+
+    // Also run local DNS listener on 127.0.0.1:1053 for manual test queries
+    let fallback_dns_addr = dns_addr;
+    if fallback_dns_addr != primary_dns_addr && fallback_dns_addr != loopback_dns_addr {
+        let dns_server_local = DnsServer::new(fallback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
+        tokio::spawn(async move {
+            let _ = dns_server_local.run().await;
+        });
+    }
+
+    // Step 3: Apply system routing and Split-DNS in systemd-resolved
+    let route_mgr = SystemRouteManager::new(&tun_name);
+    let included_cidrs = router.effective_included_cidrs();
+    let _ = route_mgr.apply_routes(&included_cidrs);
+
+    let search_domains = router.pruned_search_domains();
+
+    // Point systemd-resolved to 127.0.0.1 for instant, reliable resolution over loopback.
+    // Windows NRPT rules need a routable resolver address, so use the TUN IP there.
+    let split_dns_ip = split_dns_target(tun_ip);
+    let _ = route_mgr.configure_split_dns(&split_dns_ip, &search_domains);
+
+    println!("Open Cisco ZTNA All-in-One is active!");
+    println!("  - Interface : {} ({})", tun_name, tun_ip);
+    println!("  - DNS       : {}:53 (UDP/TCP) -> Split-DNS for {:?}", tun_ip, search_domains);
+    println!("  - SOCKS5h   : socks5h://{}", socks_addr);
+    println!("Press Ctrl+C to stop.");
+    wait_for_shutdown_signal().await?;
+
+    println!("\nShutting down. Cleaning up network routes...");
+    let _ = route_mgr.cleanup();
+    println!("Done.");
+
+    Ok(())
+}

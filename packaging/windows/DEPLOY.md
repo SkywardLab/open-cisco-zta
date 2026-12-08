@@ -51,6 +51,10 @@ powershell -ExecutionPolicy Bypass -File .\verify.ps1
 
 升级时先 `install.ps1 -WhatIf`，确认路径与现有部署一致再加 `-Force` 执行；`-Force` 会停止并重建服务。
 
+> **环境变量改名（r1+）**：运行期开关统一为 `ZTA_*`，旧的 `OPEN_CISCO_ZTA_*` 与 `OCZ_*` 已移除，残留设置会被静默忽略。升级前请检查服务环境：
+> `nssm dump ZTNA-Client` 里若出现 `OPEN_CISCO_ZTA_*` / `OCZ_*`，按"去掉旧前缀、保留后缀、加 `ZTA_`"改名（如 `OPEN_CISCO_ZTA_CONFIG_DIR` → `ZTA_CONFIG_DIR`）。
+> `install.ps1` 写入的 `ZTA_POSTURE_*` 本来就是新前缀，无需改动。
+
 ## 自建 TPM computer key（可选）
 
 本机没有 `C:\ProgramData\Duo\Keys\privatekey-*` 时，可以让客户端直接创建：
@@ -76,6 +80,22 @@ powershell -ExecutionPolicy Bypass -File .\verify.ps1
 自动抓取不可用时（没有 Edge/Chrome、企业策略禁用远程调试、或超时），命令会回退到手动方式：打开 `ConfigDir\proxy_reauth_url.txt` 里的地址完成 SSO，把 `AUTHCODE_SSO_JWT` cookie 原样写入 `ConfigDir\proxy_auth_token_inbox.txt`，客户端 3 秒内自动交换。`reauth --no-browser` 可直接进入手动方式。
 
 注意：必须是 407 登录页设置的、payload 带 `authorization_code` 的那个 cookie；enroll 阶段的 SSO JWT 不能代替，代理会一直返回 407（日志里不会有 `Detected authorization_code cookie` / `Exchange succeeded`）。
+
+## 证书到期与续期监控
+
+客户端内置到期监控（守护进程每 6 小时检查一次，启动即检；默认到期前 30 天开窗口）：
+
+```powershell
+# 只读检查：剩余天数 + 是否进入续期窗口
+& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c "C:\ProgramData\open-cisco-zta\config" renewal-status
+# 手动生成候选证书
+& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c "C:\ProgramData\open-cisco-zta\config" acme-renew
+```
+
+**边界**：
+- ACME 续期由 Cisco CA 策略决定，全新设备 `rejectedIdentifier`，已有官方证书才有机会——best-effort，不保证成功。
+- 默认只检测+告警；设 `ZTA_AUTO_RENEW=1` 才自动生成候选（每天最多一次），**不替换在用身份**。窗口天数用 `ZTA_RENEW_WINDOW_DAYS` 覆盖（默认 30）。
+- 把候选 PEM 装回 `LocalMachine\MY` 并重建 CNG 关联是破坏性人工步骤（`certutil -addstore` / `-repairstore` + 重启服务），见 `docs/uninstall-identity-sop.md`。
 
 ## 卸载
 

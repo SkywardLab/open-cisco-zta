@@ -275,6 +275,13 @@ pub async fn exchange_auth_code(
     }
     let json: serde_json::Value =
         serde_json::from_str(parsed.body.trim()).context("Invalid JSON from token endpoint")?;
+    // Field names only (never values): records whether the token endpoint also
+    // returns a refresh token, which would allow silent renewal on 407.
+    if let Some(obj) = json.as_object() {
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        tracing::info!("token response fields: {}", keys.join(","));
+    }
     let access = json
         .get("access_token")
         .and_then(|v| v.as_str())

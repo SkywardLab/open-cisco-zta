@@ -22,7 +22,7 @@ This document explains the configuration directory layout, file formats, and sta
 When resolving the configuration directory path, [`ConfigManager::default_dir()`](../src/config/mod.rs) evaluates candidate paths in the following priority order:
 
 1. **CLI Flag (`-c` / `--config-dir <PATH>`)**: Highest priority; explicitly overrides all environment variables and platform defaults for that invocation.
-2. **Environment Variable (`OPEN_CISCO_ZTA_CONFIG_DIR`)**: Checked if no CLI flag is provided. Useful for persistent terminal sessions, automated scripts, and systemd service units.
+2. **Environment Variable (`ZTA_CONFIG_DIR`)**: Checked if no CLI flag is provided. Useful for persistent terminal sessions, automated scripts, and systemd service units.
 3. **Windows Environment Variables**: Checks `%APPDATA%\open-cisco-zta`, followed by `%USERPROFILE%\.config\open-cisco-zta`.
 4. **Linux `sudo` Invocation (`SUDO_USER`)**: When running under `sudo` on Linux, the daemon inspects the `SUDO_USER` variable and resolves that user's home directory via `libc::getpwnam_r` (`/home/<SUDO_USER>/.config/open-cisco-zta`). This ensures an unprivileged `open-cisco-zta enroll` works seamlessly with `sudo open-cisco-zta run`.
 5. **Standard User Fallback (`HOME`)**: Resolves `$HOME/.config/open-cisco-zta` (defaulting to `/root/.config/open-cisco-zta` when run directly as root without `SUDO_USER`).
@@ -49,17 +49,17 @@ open-cisco-zta status -c /var/lib/open-cisco-zta
 open-cisco-zta sync -c /var/lib/open-cisco-zta
 ```
 
-#### 2. Environment Variable (`OPEN_CISCO_ZTA_CONFIG_DIR`)
+#### 2. Environment Variable (`ZTA_CONFIG_DIR`)
 
-Set the `OPEN_CISCO_ZTA_CONFIG_DIR` environment variable to apply a custom path globally to all commands without supplying `-c` on each call:
+Set the `ZTA_CONFIG_DIR` environment variable to apply a custom path globally to all commands without supplying `-c` on each call:
 
 ```bash
 # Export in current shell session:
-export OPEN_CISCO_ZTA_CONFIG_DIR=/custom/path/open-cisco-zta
+export ZTA_CONFIG_DIR=/custom/path/open-cisco-zta
 open-cisco-zta run
 
 # Or pass inline for a single command:
-OPEN_CISCO_ZTA_CONFIG_DIR=/custom/path/open-cisco-zta open-cisco-zta status
+ZTA_CONFIG_DIR=/custom/path/open-cisco-zta open-cisco-zta status
 ```
 
 #### 3. Systemd Service Unit Drop-in (Linux Background Daemon)
@@ -80,7 +80,7 @@ In the editor that opens, insert the following configuration:
 
 ```ini
 [Service]
-Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
+Environment=ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
 ```
 
 Replace `<your-user>` with your Linux username. Then reload systemd and start the service:

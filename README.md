@@ -140,7 +140,7 @@ open-cisco-zta enroll
 # (otherwise it looks in /root/.config/open-cisco-zta):
 sudo systemctl edit open-cisco-zta
 #   [Service]
-#   Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
+#   Environment=ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
 
 # Start and enable daemon on boot:
 sudo systemctl enable --now open-cisco-zta
@@ -300,7 +300,13 @@ open-cisco-zta sync
 | `enroll` | Bootstrap new client enrollment, SSO authentication, and ACME certificate issuance. | Regular user (`--allow-root` for root) |
 | `run` | Run the ZTNA client daemon (TUN interface and/or local SOCKS5h proxy). | `sudo` / Administrator (TUN) or Regular user (`--proxy-only`) |
 | `status` | Display current enrollment, active routing rules, and certificate expiration. | Any user |
+| `renewal-status` | Dry-run check of certificate days-to-expiry and renewal window. | Any user |
 | `sync` | Fetch updated routing rules and policies from Cisco ZTNA cloud proxy. | Any user |
+| `import-official` | Import enrollment/config from an installed official Cisco Secure Client, reusing its TPM mTLS identity. | Administrator |
+| `reauth` | (Windows) Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange. | Regular user (desktop session) |
+| `tpm-create-key` | (Windows) Create a TPM-resident Duo-format computer key (DHA registration only; does not solve ACME issuance on new devices). | Administrator |
+
+Additional low-level **protocol-analysis / debug subcommands** (`dev-reg`, `dha-init`, `dha-done`, `dha-register`, `acme`, `acme-renew`, `posture-post`) are retained for reverse-engineering and diagnostics; they are not required for normal operation. See the CLI reference for details.
 
 > 📖 **Full CLI Reference:** For comprehensive option tables, default parameters, environment variables, and usage examples for every command, see the [CLI Reference](docs/cli-reference.md).
 

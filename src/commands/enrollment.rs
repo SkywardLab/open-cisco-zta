@@ -1,0 +1,880 @@
+use anyhow::{Context, Result};
+use open_cisco_zta::config::ConfigManager;
+use open_cisco_zta::plugins::OsProfile;
+use std::fs;
+use std::path::PathBuf;
+
+/// Replay the Umbrella device registration using persisted credentials.
+/// Schema (reverse-engineered from csc_zta_agent 0x53a050): exactly 4 keys —
+/// client_generated_id, module_type_id:57, module_independent_device_id, timestamp.
+pub(crate) async fn cmd_devreg(mgr: &ConfigManager, reuse_id: bool) -> Result<()> {
+    use open_cisco_zta::control::enroll::EnrollmentService;
+    use open_cisco_zta::crypto::dpop::DpopSigner;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use base64::Engine as _;
+
+    let dir = mgr.base_dir();
+    let sso_jwt = fs::read_to_string(dir.join("sso_jwt.txt"))
+        .context("Missing sso_jwt.txt: run `enroll` first")?
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    let dpop_pem = fs::read_to_string(dir.join("dpop_key.pem"))
+        .context("Missing dpop_key.pem: run `enroll` first")?;
+    let dpop = DpopSigner::from_pem(&dpop_pem).context("Invalid dpop_key.pem")?;
+
+    // Check SSO token validity up front (umbrella rejects expired tokens with 401).
+    let claims = EnrollmentService::parse_sso_jwt(&sso_jwt)?;
+    let exp: i64 = {
+        let b64 = sso_jwt.split('.').nth(1).unwrap_or("");
+        let v: serde_json::Value =
+            serde_json::from_slice(&B64.decode(b64).unwrap_or_default()).unwrap_or_default();
+        v["exp"].as_i64().unwrap_or(0)
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if exp > 0 && now > exp {
+        println!("  [!] SSO token EXPIRED (exp {exp} < now {now}) — server will likely 401 this replay.");
+        println!("      The schema/HTTP path is still verified; for an accepted replay supply a fresh elb-sso-jwt.");
+    }
+
+    let dev_reg_url = claims
+        .dev_reg_url
+        .clone()
+        .unwrap_or_else(|| "https://devices.api.umbrella.com/deployments/v2/ztna".to_string());
+    println!("  Device Reg URL : {dev_reg_url}");
+
+    // client_generated_id: reuse the identity already assigned by the server
+    // (module_device_id from the previous DR JWT) or mint a fresh UUID.
+    let client_gen_id = if reuse_id {
+        let dr_jwt = fs::read_to_string(dir.join("dr_jwt.txt"))
+            .context("Missing dr_jwt.txt for --reuse-id")?
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        let b64 = dr_jwt.split('.').nth(1).unwrap_or("");
+        let v: serde_json::Value =
+            serde_json::from_slice(&B64.decode(b64).context("invalid dr_jwt payload")?)
+                .context("invalid dr_jwt claims")?;
+        let id = v["module_device_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            anyhow::bail!("dr_jwt.txt has no module_device_id claim");
+        }
+        println!("  client_generated_id : {id} (reused from dr_jwt)");
+        id
+    } else {
+        let id = uuid::Uuid::new_v4().to_string();
+        println!("  client_generated_id : {id} (fresh)");
+        id
+    };
+
+    let svc = EnrollmentService::new();
+    let (dr_jwt, device_id) = svc
+        .register_device(&dev_reg_url, &sso_jwt, &dpop, &client_gen_id)
+        .await
+        .context("Umbrella device registration replay failed")?;
+
+    println!("  Device Registration: OK");
+    println!("  assigned device id : {device_id}");
+
+    // Inspect the DR JWT claims (authz_done is the key signal).
+    let b64 = dr_jwt.split('.').nth(1).unwrap_or("");
+    let v: serde_json::Value =
+        serde_json::from_slice(&B64.decode(b64).unwrap_or_default()).unwrap_or_default();
+    println!(
+        "  DR JWT: iss={} authz_done={} module_device_id={}",
+        v["iss"].as_str().unwrap_or("?"),
+        v["authz_done"],
+        v["module_device_id"].as_str().unwrap_or("?")
+    );
+
+    // Save the fresh DR JWT for follow-up experiments (do not clobber dr_jwt.txt
+    // unless it was empty before).
+    let out = dir.join("dr_jwt_replay.txt");
+    fs::write(&out, &dr_jwt)?;
+    println!("  Saved DR JWT to {}", out.display());
+    Ok(())
+}
+
+pub(crate) async fn cmd_enroll(
+    mgr: &ConfigManager,
+    token_arg: Option<String>,
+    token_file: Option<PathBuf>,
+    os_profile: OsProfile,
+    allow_root: bool,
+) -> Result<()> {
+    open_cisco_zta::control::check_enroll_privileges(allow_root)?;
+
+    use open_cisco_zta::config::EnrollmentState;
+    use open_cisco_zta::control::browser::AutoCookieCapture;
+    use open_cisco_zta::control::enroll::EnrollmentService;
+    use open_cisco_zta::crypto::dpop::DpopSigner;
+    use std::io::{self, Write};
+    use std::process::Command;
+    use uuid::Uuid;
+
+    println!("================================================================================");
+    println!("                     Open Cisco ZTNA Client Enrollment                         ");
+    println!("================================================================================\n");
+
+    let svc = EnrollmentService::new();
+
+    // Reuse the persisted device key so a re-run addresses the SAME server-side
+    // device record (the `jkt` in the SSO URL must match that record). A brand
+    // new key per run creates a new device entry every time and eventually gets
+    // rejected by the deployments API.
+    let key_dir = mgr.base_dir();
+    let _ = fs::create_dir_all(&key_dir);
+    let force_new = std::env::var("ZTA_FORCE_NEW_KEY").is_ok();
+    let dpop = match fs::read_to_string(key_dir.join("dpop_key.pem")) {
+        Ok(pem) if !force_new => {
+            let s = DpopSigner::from_pem(&pem).context("Failed to load dpop_key.pem")?;
+            println!("  [i] Reusing device key jkt={}", s.jkt());
+            s
+        }
+        _ => {
+            let s = DpopSigner::new_random();
+            fs::write(key_dir.join("dpop_key.pem"), s.private_key_pem()?)?;
+            println!("  [i] Generated new device key jkt={}", s.jkt());
+            s
+        }
+    };
+
+    println!("[1/4] Contacting Cisco Secure Access enrollment bootstrap endpoint...");
+    let init = svc
+        .bootstrap(&dpop)
+        .await
+        .context("Failed to initialize enrollment with Cisco Cloud")?;
+
+    let sso_url = init
+        .sso_begin_url
+        .context("No SSO begin URL returned by Cisco")?;
+    println!("\n[2/4] Browser Authentication Required");
+    println!("--------------------------------------------------------------------------------");
+    println!("Please authenticate with your corporate credentials at:");
+    println!("\n  {}\n", sso_url);
+    println!("--------------------------------------------------------------------------------");
+
+    let raw_token = if let Some(tok) = token_arg {
+        println!("Using SSO token provided via CLI flag.");
+        tok
+    } else if let Some(path) = token_file {
+        println!(
+            "[*] Waiting for SSO token file: {}",
+            path.display()
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        loop {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let trimmed = content.trim().trim_matches('"').to_string();
+                if !trimmed.is_empty() {
+                    println!("[+] Loaded SSO token from local file.");
+                    break trimmed;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("Timed out waiting for SSO token file: {}", path.display());
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    } else if AutoCookieCapture::is_available() {
+        println!("[*] Launching browser with automatic SSO token capture...");
+        println!("[*] Complete your SSO login in the browser window that opens.\n");
+        match AutoCookieCapture::capture(&sso_url).await {
+            Ok(Some(tok)) => {
+                println!("[+] Automatically captured 'elb-sso-jwt' from browser!");
+                tok
+            }
+            _ => {
+                println!("\nAutomatic capture could not detect cookie. Please paste token manually:");
+                print!("Paste 'elb-sso-jwt' here: ");
+                io::stdout().flush()?;
+                let mut input = String::new();
+                io::stdin().read_line(&mut input)?;
+                input.trim().to_string()
+            }
+        }
+    } else {
+        #[cfg(target_os = "windows")]
+        let _ = Command::new("cmd").args(["/C", "start", "", &sso_url]).spawn();
+        #[cfg(not(target_os = "windows"))]
+        let _ = Command::new("xdg-open").arg(&sso_url).spawn();
+
+        println!("Instructions:");
+        println!("  1. Complete SSO login in your browser.");
+        println!("  2. Once the page displays \"You've successfully logged in...\", open DevTools (F12).");
+        println!("  3. Go to Application / Storage -> Cookies (for enroll-ui.ztna.sse.cisco.com).");
+        println!("  4. Copy the value of cookie: 'elb-sso-jwt'");
+        print!("\nPaste the 'elb-sso-jwt' token here: ");
+        io::stdout().flush()?;
+
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        input.trim().to_string()
+    };
+
+    // Strip BOM / zero-width / whitespace artifacts (PowerShell UTF8 writes a
+    // BOM, copy-paste adds stray chars). A leading U+FEFF makes the whole
+    // Authorization header invalid and the deployments API answers a generic
+    // `403 Access Forbidden`.
+    let raw_token: String = raw_token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+
+    if raw_token.is_empty() {
+        anyhow::bail!("SSO token cannot be empty!");
+    }
+
+    println!("\n[3/4] Decoding SSO Token and Registering Device...");
+    let claims = EnrollmentService::parse_sso_jwt(&raw_token)?;
+    let raw_sub = claims.sub.clone().unwrap_or_else(|| "default_org".to_string());
+    let org_id = if let Some(stripped) = raw_sub.strip_prefix("org/") {
+        stripped.split('/').next().unwrap_or(&raw_sub).to_string()
+    } else {
+        raw_sub
+    };
+    let username = claims.username.clone().unwrap_or_else(|| "user".to_string());
+    let dev_reg_url = claims.dev_reg_url.clone().unwrap_or_else(|| {
+        "https://devices.api.umbrella.com/deployments/v2/ztna".to_string()
+    });
+    let config_sync_url = claims.config_sync_url.clone().unwrap_or_else(|| {
+        format!(
+            "https://proxy-{}.zpc.sse.cisco.com/.well-known/zta-config/cisco/v2",
+            org_id
+        )
+    });
+
+    println!("  Organization ID : {}", org_id);
+    println!("  User Email      : {}", username);
+    println!("  Device Reg URL  : {}", dev_reg_url);
+    println!("  Config Sync URL : {}", config_sync_url);
+    println!("  OS Profile      : {}", os_profile);
+
+    let client_gen_id = Uuid::new_v4().to_string();
+    let (dr_jwt, dev_reg_device_id) = svc
+        .register_device(&dev_reg_url, &raw_token, &dpop, &client_gen_id)
+        .await
+        .context("Failed to complete device registration with Cisco Umbrella API")?;
+    println!("  Device Registration: OK");
+
+    // Persist credentials so dhaEnrollInit can be re-run offline (txid experiments).
+    let dir = mgr.base_dir();
+    fs::write(dir.join("sso_jwt.txt"), &raw_token)?;
+    fs::write(dir.join("dr_jwt.txt"), &dr_jwt)?;
+    let acme_enrollment_id_pre = super::acme::acme_enrollment_id_from_dr_jwt(&dr_jwt).unwrap_or_default();
+    let acme_auth_dr = dr_jwt.clone();
+    fs::write(dir.join("dpop_key.pem"), dpop.private_key_pem()?)?;
+    println!("  Saved SSO/DR/DPoP credentials to {:?}", dir);
+
+    let (auth_jwt, device_id, user_id, duo_device_id, dha_base_url, san_map, auth_dpop) =
+        if let Some(ref dha_reg_url) = claims.dha_reg_url {
+            println!("  DHA Registration URL : {}", dha_reg_url);
+            let (dha_jwt, dha_claims, dha_dpop) = svc
+                .register_dha(dha_reg_url, &raw_token, &dr_jwt, &dpop, os_profile)
+                .await
+                .context("Failed to complete DHA posture registration with Cisco Cloud")?;
+
+            let ztna_dev_id = dha_claims
+                .ztna_device_id
+                .clone()
+                .unwrap_or_else(|| dev_reg_device_id.clone());
+            let uid = dha_claims
+                .user_id
+                .clone()
+                .or_else(|| claims.user_id.clone())
+                .unwrap_or_else(|| username.clone());
+            println!("  DHA Registration   : OK (ZTNA Device ID: {})", ztna_dev_id);
+
+            // Persist the DHA init JWT for offline experiments (injection txid etc.)
+            let init_jwt_path = mgr.base_dir().join("init_jwt.txt");
+            fs::write(&init_jwt_path, &dha_jwt)?;
+            // The enrollInit-registered key (used for the Duo registration
+            // payload signature and the ACME challenge proof).
+            fs::write(mgr.base_dir().join("dha_dpop_key.pem"), dha_dpop.private_key_pem()?)?;
+
+            // Duo-side device registration — required before dhaEnrollDone,
+            // otherwise the server returns 500 "404 response from DUO".
+            // Our own registration/complete is best-effort: the official
+            // client (triggered via DHA.SSE.Register injection) also
+            // registers the device, so a failure here is not fatal.
+            let dha_base = dha_claims.dha_base_url.clone().unwrap_or_default();
+            let reg_sig_key = std::env::var("ZTA_REG_SIG_KEY")
+                .unwrap_or_else(|_| "zta-forged-enroll-01".to_string());
+            // Signature key for registration_signature: the server stores the
+            // dha_enroll_pubkey PEM we sent in enrollInit and verifies the
+            // registration_signature against THAT key (= the persisted
+            // dha_dpop_key.pem, mode "dha"). Default to "dha"; the legacy
+            // enroll-key mode is "ksp".
+            let reg_sig_mode = std::env::var("ZTA_REG_SIG_MODE").unwrap_or_else(|_| "dha".to_string());
+            match svc
+                .register_duo_device(&org_id, &dha_jwt, &dha_base, mgr.base_dir(), &reg_sig_mode, &reg_sig_key)
+                .await
+            {
+                Ok(_) => println!("  Duo Device Registration: OK (direct)"),
+                Err(e) => {
+                    println!(
+                        "  Duo Device Registration (direct): failed — {:#}. Continuing; the\n  official client registration (DHA.SSE.Register injection) may cover it.",
+                        e
+                    );
+                }
+            }
+
+            // Exchange the init JWT (enroll.done:write scope) for the real
+            // DHA_ENROLL_DONE_JWT (cert.enroll:write scope) via dhaEnrollDone.
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+            use base64::Engine as _;
+            let done_host = dha_reg_url
+                .trim()
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let done_url = format!("https://{}/dhaEnrollDone", done_host);
+            let enrollment_id = {
+                let b64 = dr_jwt.split('.').nth(1).unwrap_or("");
+                let v: serde_json::Value =
+                    serde_json::from_slice(&B64.decode(b64).unwrap_or_default())
+                        .unwrap_or_default();
+                v["module_device_key"]
+                    .as_str()
+                    .and_then(|s| s.split("::").next())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let done_jwt = match svc
+                .complete_dha_done(
+                    &done_url,
+                    &raw_token,
+                    &dr_jwt,
+                    &dha_jwt,
+                    &dpop,
+                    &enrollment_id,
+                )
+                .await
+            {
+                Ok(j) => j,
+                Err(e) => {
+                    let b64 = dha_jwt.split('.').nth(1).unwrap_or("");
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&B64.decode(b64).unwrap_or_default())
+                            .unwrap_or_default();
+                    let scope_ok = v["scope"]
+                        .as_str()
+                        .map(|s| s.contains("cert.enroll"))
+                        .unwrap_or(false);
+                    if v["authz_done"].as_bool().unwrap_or(false) || scope_ok {
+                        println!(
+                            "  DHA Enrollment Done : reusing done JWT issued by enroll ({:#})",
+                            e
+                        );
+                        dha_jwt.clone()
+                    } else {
+                        return Err(e).context("Failed to complete DHA enrollment (dhaEnrollDone)");
+                    }
+                }
+            };
+            fs::write(mgr.base_dir().join("done_jwt.txt"), &done_jwt)?;
+            println!("  DHA Enrollment Done : OK (done-jwt saved, exp 1h)");
+
+            let done_claims: serde_json::Value = {
+                let b64 = done_jwt.split('.').nth(1).unwrap_or("");
+                serde_json::from_slice(&B64.decode(b64).unwrap_or_default()).unwrap_or_default()
+            };
+
+            // The done JWT identifiers map is the authoritative source for the
+            // ACME ZtnaUriList SANs; fall back to locally derived values.
+            let mut map = std::collections::HashMap::new();
+            if let Some(idents) = done_claims["identifiers"].as_object() {
+                for (k, v) in idents {
+                    if let Some(s) = v.as_str() {
+                        map.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            map.entry("urn:cisco:sse:dhaid".to_string())
+                .or_insert_with(|| {
+                    dha_claims
+                        .duo_device_id
+                        .clone()
+                        .or_else(|| claims.duo_device_id.clone())
+                        .unwrap_or_else(|| "nil".to_string())
+                });
+            map.entry("urn:cisco:sse:orgid".to_string())
+                .or_insert_with(|| org_id.clone());
+            map.entry("urn:cisco:sse:userid".to_string())
+                .or_insert_with(|| uid.clone());
+            map.entry("urn:cisco:sse:username".to_string())
+                .or_insert_with(|| username.clone());
+            map.entry("urn:cisco:sse:ztna:deviceid".to_string())
+                .or_insert_with(|| ztna_dev_id.clone());
+            if let Some(orig) = dha_claims.origin_id.as_ref().or(claims.origin_id.as_ref()) {
+                map.entry("urn:cisco:sse:ztna:originid".to_string())
+                    .or_insert_with(|| orig.clone());
+            }
+            if let Ok(v) = std::env::var("ZTA_SAN_DHAID") {
+                map.insert("urn:cisco:sse:dhaid".to_string(), v);
+            }
+
+            (
+                done_jwt,
+                ztna_dev_id,
+                uid,
+                dha_claims.duo_device_id,
+                dha_claims.dha_base_url,
+                map,
+                dha_dpop,
+            )
+        } else {
+            let uid = claims.user_id.clone().unwrap_or_else(|| username.clone());
+            let mut map = std::collections::HashMap::new();
+            map.insert("urn:cisco:sse:dhaid".to_string(), "nil".to_string());
+            map.insert("urn:cisco:sse:orgid".to_string(), org_id.clone());
+            map.insert("urn:cisco:sse:userid".to_string(), uid.clone());
+            map.insert("urn:cisco:sse:username".to_string(), username.clone());
+            map.insert(
+                "urn:cisco:sse:ztna:deviceid".to_string(),
+                dev_reg_device_id.clone(),
+            );
+            if let Some(ref orig) = claims.origin_id {
+                map.insert("urn:cisco:sse:ztna:originid".to_string(), orig.clone());
+            }
+            for (k, v) in &claims.identifiers {
+                map.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            (dr_jwt, dev_reg_device_id, uid, None, None, map, dpop.clone())
+        };
+
+    // The enrollment GUID from the DR JWT module_device_key — this is the
+    // identity the ACME server binds authorizations to (x-zta-enrollment-id).
+    let acme_dir_url = claims
+        .acme_dir_url
+        .as_deref()
+        .unwrap_or("https://prod.acme.sse.cisco.com/acme/acme/directory");
+
+    // Save enrollment.json
+    let enrollment = EnrollmentState {
+        org_id: org_id.clone(),
+        duo_device_id,
+        ztna_device_id: device_id.clone(),
+        dha_base_url,
+        user_id: user_id.clone(),
+        label: Some(format!("SSE enrollment by user {}", username)),
+        enrollment_type: Some("CiscoSecureAccess".to_string()),
+        local_uid: None,
+        enrollment_time: None,
+        config_sync_url: config_sync_url.clone(),
+        config_etag: None,
+        config_hash: None,
+        config_sync_interval: Some("10".to_string()),
+        last_config_sync_success_time: None,
+        choice_id: Some("cisco-secure-access/default".to_string()),
+        certificate_expiration_time: None,
+        certificate_state: Some("Ok".to_string()),
+        client_cert_file: Some(mgr.cert_path().to_string_lossy().to_string()),
+        client_key_file: Some(mgr.key_path().to_string_lossy().to_string()),
+        acme_dir_url: Some(acme_dir_url.to_string()),
+        client_cert_alias: None,
+        os_profile: Some(os_profile.to_string()),
+        cert_source: Some("pem".to_string()),
+    };
+    mgr.save_enrollment(&enrollment)?;
+    println!("  Saved enrollment info to {:?}", mgr.enrollment_path());
+
+    println!("\n[4/4] Setting up Client Credentials & Initial Sync...");
+
+    let acme_enrollment_id = if acme_enrollment_id_pre.is_empty() {
+        device_id.clone()
+    } else {
+        acme_enrollment_id_pre.clone()
+    };
+    println!("  ACME enrollment id: {}", acme_enrollment_id);
+    let mut san_map = san_map;
+    if let Ok(path) = std::env::var("ZTA_SAN_MAP_FILE") {
+        let js = std::fs::read_to_string(&path)?;
+        let v: serde_json::Value = serde_json::from_str(&js)?;
+        if let Some(obj) = v.as_object() {
+            san_map.clear();
+            for (k, val) in obj {
+                if let Some(sv) = val.as_str() {
+                    san_map.insert(k.clone(), sv.to_string());
+                }
+            }
+            println!("  SAN map override from {} ({} entries)", path, san_map.len());
+        }
+    }
+    let acme_auth_jwt = match std::env::var("ZTA_ACME_AUTH").as_deref() {
+        Ok("dr") => acme_auth_dr.clone(),
+        Ok("sso") => raw_token.clone(),
+        _ => auth_jwt.clone(),
+    };
+    svc.issue_certificate(
+        acme_dir_url,
+        &device_id,
+        &acme_enrollment_id,
+        &san_map,
+        &acme_auth_jwt,
+        &auth_dpop,
+        mgr.base_dir(),
+    )
+    .await
+    .context("Failed to issue genuine client mTLS certificate via Cisco ACME")?;
+
+    println!("\n[*] Performing initial configuration sync with Cisco Cloud...");
+    if let Err(e) = super::diag::cmd_sync(mgr).await {
+        tracing::warn!("Initial configuration sync returned note: {:?}", e);
+    }
+
+    println!("\n================================================================================");
+    println!("                      Enrollment Successfully Configured!                       ");
+    println!("================================================================================");
+    println!("Configuration directory: {:?}", mgr.base_dir());
+    println!("You can now run:");
+    #[cfg(target_os = "windows")]
+    println!("  open-cisco-zta.exe run\n");
+    #[cfg(not(target_os = "windows"))]
+    println!("  sudo open-cisco-zta run\n");
+
+    Ok(())
+}
+
+/// Re-run dhaEnrollInit with persisted credentials. If `pubkey` is given, its
+/// PEM public key is sent as the `dha_enroll_pubkey` body field so the server
+/// binds the registration payload to that key (used for CNG-container signing).
+pub(crate) async fn cmd_dha_init(mgr: &ConfigManager, pubkey: Option<&std::path::Path>) -> Result<()> {
+    use open_cisco_zta::control::enroll::EnrollmentService;
+    use open_cisco_zta::crypto::dpop::DpopSigner;
+    use open_cisco_zta::plugins::OsProfile;
+
+    let dir = mgr.base_dir();
+    let sso_jwt = fs::read_to_string(dir.join("sso_jwt.txt"))
+        .context("Missing sso_jwt.txt: run `enroll` first")?
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    let dr_jwt = fs::read_to_string(dir.join("dr_jwt.txt"))
+        .context("Missing dr_jwt.txt: run `enroll` first")?
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    let dpop_pem = fs::read_to_string(dir.join("dpop_key.pem"))
+        .context("Missing dpop_key.pem: run `enroll` first")?;
+    let dpop = DpopSigner::from_pem(&dpop_pem)?;
+
+    let override_pem = match pubkey {
+        Some(p) => Some(fs::read_to_string(p).with_context(|| format!("Failed to read {}", p.display()))?),
+        None => None,
+    };
+
+    let dha_reg_url = "https://enroll.ztna.sse.cisco.com/dhaEnrollInit";
+    let svc = EnrollmentService::new();
+    let (dha_jwt, dha_claims, dha_dpop) = svc
+        .register_dha_with_pubkey(
+            dha_reg_url,
+            &sso_jwt,
+            &dr_jwt,
+            &dpop,
+            OsProfile::Windows,
+            override_pem.as_deref(),
+        )
+        .await
+        .context("dhaEnrollInit failed")?;
+
+    // Without a pubkey override the random dha_dpop key is the one registered
+    // as dha_enroll_pubkey — persist it for dha-register's payload signature.
+    if override_pem.is_none() {
+        fs::write(dir.join("dha_dpop_key.pem"), dha_dpop.private_key_pem()?)?;
+    }
+
+    let init_jwt_path = dir.join("init_jwt.txt");
+    fs::write(&init_jwt_path, &dha_jwt)?;
+    println!("  dhaEnrollInit OK (ZTNA Device ID: {})",
+        dha_claims.ztna_device_id.as_deref().unwrap_or("?"));
+    println!("  Init JWT saved to {:?}", init_jwt_path);
+    Ok(())
+}
+
+/// Duo-side device registration (registration/complete) using the persisted
+/// init JWT. This creates the Duo device identity that dhaEnrollDone requires.
+pub(crate) async fn cmd_dha_register(mgr: &ConfigManager, reg_sig_mode: &str, reg_sig_key: &str) -> Result<()> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use open_cisco_zta::control::enroll::EnrollmentService;
+
+    let dir = mgr.base_dir();
+    let init_jwt = fs::read_to_string(dir.join("init_jwt.txt"))
+        .context("Missing init_jwt.txt: run `enroll` or `dha-init` first")?
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    let org_id = {
+        let enr = fs::read_to_string(dir.join("enrollment.json"))
+            .context("Missing enrollment.json")?;
+        let v: serde_json::Value = serde_json::from_str(&enr)?;
+        v["org_id"].as_str().context("org_id missing").map(String::from)?
+    };
+    let dha_base_url = {
+        let b64 = init_jwt.split('.').nth(1).context("Malformed init JWT")?;
+        let claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(b64).context("Bad init JWT b64")?)?;
+        claims["dha_base_url"]
+            .as_str()
+            .context("Missing dha_base_url claim")
+            .map(String::from)?
+    };
+
+    let svc = EnrollmentService::new();
+    let resp = svc
+        .register_duo_device(&org_id, &init_jwt, &dha_base_url, dir, reg_sig_mode, reg_sig_key)
+        .await
+        .context("Duo device registration failed")?;
+    println!("  registration/complete OK");
+    if !resp.is_empty() {
+        println!("  response body: {}", resp.chars().take(400).collect::<String>());
+    }
+    Ok(())
+}
+
+/// Send the DHA enrollment completion notification (POST dhaEnrollDone) with a
+/// DPoP proof carrying the custom `dha_enroll_ath` claim (SHA-256 of the init JWT).
+pub(crate) async fn cmd_dha_done(
+    mgr: &ConfigManager,
+    jwt_path: Option<&std::path::Path>,
+    url_path: &str,
+    body_kind: &str,
+    url_override: Option<&str>,
+    htu_override: Option<&str>,
+    ath_kind: &str,
+    include_elbdr: bool,
+    enrollment_id_override: Option<&str>,
+    auth_kind: &str,
+    reg_sig_key: Option<&str>,
+) -> Result<()> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use open_cisco_zta::crypto::dpop::DpopSigner;
+
+    let dir = mgr.base_dir();
+    let sso_jwt = fs::read_to_string(dir.join("sso_jwt.txt"))
+        .context("Missing sso_jwt.txt: run `enroll` first")?
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    let dr_jwt = fs::read_to_string(dir.join("dr_jwt.txt"))
+        .context("Missing dr_jwt.txt: run `enroll` first")?
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    // Notification variant: DPoP proof signed by the CNG DHA enrollment key
+    // (its jkt is the done-jwt dha_pub_key_hash). Default stays the bootstrap
+    // DPoP PEM (DHARegistration variant).
+    let dpop = if let Ok(pem_path) = std::env::var("ZTA_DPOP_PEM") {
+        let pem = fs::read_to_string(&pem_path)
+            .with_context(|| format!("read {pem_path}"))?;
+        println!("  DPoP signer: PEM {} (override)", pem_path);
+        DpopSigner::from_pem(&pem)?
+    } else if let Some(key) = reg_sig_key {
+        println!("  DPoP signer: CNG KSP key {key:?} (notification variant)");
+        DpopSigner::from_cng(key)?
+    } else {
+        let dpop_pem = fs::read_to_string(dir.join("dpop_key.pem"))
+            .context("Missing dpop_key.pem: run `enroll` first")?;
+        DpopSigner::from_pem(&dpop_pem)?
+    };
+
+    let default_jwt = dir.join("init_jwt.txt");
+    let jwt_file = jwt_path.unwrap_or(default_jwt.as_path());
+    let init_jwt = fs::read_to_string(jwt_file)
+        .with_context(|| format!("Failed to read {}", jwt_file.display()))?
+        .trim()
+        .trim_matches('"')
+        .to_string();
+
+    // dha_base_url claim from the init JWT
+    let claims_b64 = init_jwt
+        .split('.')
+        .nth(1)
+        .context("Malformed init JWT")?;
+    let claims_json = URL_SAFE_NO_PAD
+        .decode(claims_b64)
+        .context("Malformed init JWT claims")?;
+    let claims: serde_json::Value = serde_json::from_slice(&claims_json)?;
+    let base = claims["dha_base_url"]
+        .as_str()
+        .context("Missing dha_base_url claim")?
+        .to_string();
+    let txid = claims["duo_enrollment_token"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    println!("  dha_base_url : {}", base);
+    println!("  txid         : {}", txid);
+
+    let url = match url_override {
+        Some(u) => u.to_string(),
+        None => {
+            // Prefer the dha_reg_url origin from the SSO JWT (WAF-allowed host);
+            // fall back to the dha_base_url claim host.
+            let reg_origin = fs::read_to_string(dir.join("sso_jwt.txt"))
+                .ok()
+                .and_then(|t| {
+                    let t = t.trim().trim_matches('"');
+                    let p = t.split('.').nth(1)?;
+                    let c: serde_json::Value =
+                        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).ok()?).ok()?;
+                    let u = c["dha_reg_url"].as_str()?;
+                    let rest = u
+                        .strip_prefix("https://")
+                        .or_else(|| u.strip_prefix("http://"))
+                        .unwrap_or(u);
+                    let host = rest.split('/').next()?;
+                    if host.is_empty() {
+                        None
+                    } else {
+                        Some(format!("https://{}", host))
+                    }
+                });
+            match reg_origin {
+                Some(o) => format!("{}/{}", o.trim_end_matches('/'), url_path.trim_start_matches('/')),
+                None => format!(
+                    "https://{}/{}",
+                    base.trim_end_matches('/'),
+                    url_path.trim_start_matches('/')
+                ),
+            }
+        }
+    };
+
+    let body: Vec<u8> = match body_kind {
+        "jwt" => init_jwt.clone().into_bytes(),
+        "txid" => txid.clone().into_bytes(),
+        _ => Vec::new(),
+    };
+
+    // dha_enroll_ath candidate source. Official: this+0x458 is filled from the
+    // DHA-enroll-done response (the done-jwt), NOT the init JWT. Standard DPoP
+    // ath = SHA256(access token) where the access token is the done-jwt.
+    let done_jwt_text = fs::read_to_string(dir.join("dha_done_response.txt"))
+        .ok()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| s.starts_with("eyJ") || s.contains("."));
+    let done_hash_claims: serde_json::Value = done_jwt_text
+        .as_ref()
+        .and_then(|t| t.split('.').nth(1))
+        .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let (ath_input, ath_raw) = match ath_kind {
+        "raw" => (init_jwt.clone(), true),
+        "done" => (done_jwt_text.clone().unwrap_or_else(|| init_jwt.clone()), false),
+        "done-raw" => (done_jwt_text.clone().unwrap_or_else(|| init_jwt.clone()), true),
+        "dha-hash" => (
+            done_hash_claims["dha_pub_key_hash"].as_str().unwrap_or("").to_string(),
+            true,
+        ),
+        "enroll-hash" => (
+            done_hash_claims["enroll_pub_key_hash"].as_str().unwrap_or("").to_string(),
+            true,
+        ),
+        // Official dha_enroll_ath = SHA256(this+0x458), where +0x458 is the
+        // posture client's result from processing the DHA enrollment command.
+        // The command's direct input is duo_enrollment_token (txid) - never
+        // tested in the earlier JWT-only ath matrix.
+        "txid" => (txid.clone(), false),
+        "txid-raw" => (txid.clone(), true),
+        // Experiment escape hatch: hash an arbitrary string (e.g. the posture
+        // response body, "OK", the attestation report) as dha_enroll_ath.
+        _ => {
+            if let Ok(v) = std::env::var("ZTA_ATH_INPUT") {
+                (v, false)
+            } else if let Ok(p) = std::env::var("ZTA_ATH_FILE") {
+                (fs::read_to_string(p).unwrap_or_default(), false)
+            } else {
+                (init_jwt.clone(), false)
+            }
+        }
+    };
+    let proof = dpop.generate_dha_done_proof(
+        "POST",
+        &url,
+        &sso_jwt,
+        &dr_jwt,
+        &ath_input,
+        ath_raw,
+        include_elbdr,
+        htu_override,
+    )?;
+    let bearer = match auth_kind {
+        "init" => init_jwt.clone(),
+        "dr" => dr_jwt.clone(),
+        // Notification variant per official client (0x543589): Authorization
+        // carries "DPOP " + the DPoP proof itself (jwk = DHA enrollment key,
+        // htu + dha_enroll_ath claims), NOT a bearer JWT.
+        "proof" => proof.clone(),
+        // The freshly minted dha-enroll-done-jwt as DPOP bearer.
+        "done" => fs::read_to_string(dir.join("dha_done_response.txt"))
+            .context("Missing dha_done_response.txt (run dha-done first)")?
+            .trim()
+            .trim_matches('"')
+            .to_string(),
+        _ => sso_jwt.clone(),
+    };
+    let auth_header = format!("DPOP {}", bearer);
+
+    // enrollment id candidate: UUID part of module_device_key claim (dr jwt)
+    let enrollment_id = match enrollment_id_override {
+        Some(s) => s.to_string(),
+        None => {
+            let dr_b64 = dr_jwt.split('.').nth(1).unwrap_or("");
+            let v: serde_json::Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD.decode(dr_b64).unwrap_or_default(),
+            )
+            .unwrap_or_default();
+            v["module_device_key"]
+                .as_str()
+                .and_then(|s| s.split("::").next())
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let mut req = client
+        .post(&url)
+        .header(reqwest::header::AUTHORIZATION, &auth_header)
+        .header("Dpop", &proof)
+        .header("x-zta-enrollment-id", &enrollment_id);
+    if !body.is_empty() {
+        req = req.header(reqwest::header::CONTENT_TYPE, "application/jwt");
+    }
+    let resp = req
+        .body(body)
+        .send()
+        .await
+        .context("dhaEnrollDone request failed")?;
+
+    let status = resp.status();
+    println!("  enrollment-id: {}", enrollment_id);
+    println!("  status       : {}", status);
+    for (k, v) in resp.headers().iter() {
+        println!("  {} : {}", k, v.to_str().unwrap_or(""));
+    }
+    let text = resp.text().await?;
+    println!("  body         : {}...", &text.chars().take(600).collect::<String>());
+    let _ = fs::write(dir.join("dha_done_response.txt"), &text);
+    if status.is_success() {
+        println!("  dhaEnrollDone OK");
+    } else {
+        anyhow::bail!("dhaEnrollDone rejected with HTTP {}", status);
+    }
+    Ok(())
+}

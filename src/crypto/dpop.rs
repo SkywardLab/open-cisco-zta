@@ -376,7 +376,7 @@ impl DpopSigner {
         let clean_url = url.split(&['?', '#'][..]).next().unwrap_or(url);
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
 
-        let mut hash = |input: &str| {
+        let hash = |input: &str| {
             let mut hasher = Sha256::new();
             hasher.update(input.as_bytes());
             URL_SAFE_NO_PAD.encode(hasher.finalize())
@@ -443,7 +443,7 @@ impl DpopSigner {
 
         let mode = enc
             .map(|s| s.to_string())
-            .unwrap_or_else(|| std::env::var("OCZ_DPOP_SIG").unwrap_or_default());
+            .unwrap_or_else(|| std::env::var("ZTA_DPOP_SIG").unwrap_or_default());
         let sig_bytes: Vec<u8> = if mode.eq_ignore_ascii_case("der") {
             der_encode(&raw_sig)
         } else {

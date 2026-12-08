@@ -385,11 +385,11 @@ impl EnrollmentService {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        // Raw response dump for protocol analysis, opt-in via OCZ_DUMP_DHA=1.
+        // Raw response dump for protocol analysis, opt-in via ZTA_DUMP_DHA=1.
         // Disabled by default. Writes under <ConfigDir>/debug (the installer
         // restricts ConfigDir to SYSTEM + Administrators) and redacts JWT and
         // Bearer values before touching disk.
-        let dump_enabled = std::env::var("OCZ_DUMP_DHA").ok().as_deref() == Some("1");
+        let dump_enabled = std::env::var("ZTA_DUMP_DHA").ok().as_deref() == Some("1");
         let dump_headers: Vec<(String, String)> = if dump_enabled {
             resp.headers()
                 .iter()
@@ -515,7 +515,6 @@ impl EnrollmentService {
         reg_sig_key: &str,
     ) -> Result<String> {
         use base64::engine::general_purpose::STANDARD;
-        use p256::ecdsa::signature::Signer as _;
         use sha2::{Digest, Sha256};
 
         // 1. Key material — semantics verified instruction-by-instruction from
@@ -583,7 +582,7 @@ impl EnrollmentService {
         // The device signature key is the TPM SSE computer key; advertise its
         // public half in the payload so the server can verify the signature.
         let (priv_blob, pub_blob) = resolve_computer_key()?;
-        let device_pub_pem = match std::env::var("OPEN_CISCO_ZTA_PUBKEY_FMT").as_deref() {
+        let device_pub_pem = match std::env::var("ZTA_PUBKEY_FMT").as_deref() {
             Ok("enroll-pem") => enroll.public_key_pem()?,
             Ok("enroll-der") => {
                 use p256::pkcs8::EncodePublicKey as _;
@@ -627,24 +626,9 @@ impl EnrollmentService {
         //   12 earlier signature variants fail (we sent "enroll_json_web_token"
         //   which does not exist; EnrollJsonWebToken's JSON name is
         //   "dha_enroll_jwt").
-        let inner = serde_json::json!({
-            "device_public_key": device_pub_pem,
-            "dha_enroll_jwt": init_jwt,
-            "reporting_identifiers": {
-                "akey": serde_json::Value::Null,
-                "compkey": serde_json::Value::Null,
-                "dakey": serde_json::Value::Null,
-                "duo_device_id": duo_device_id,
-                "org_id": org_id.parse::<u64>().unwrap_or(0),
-                "ukey": serde_json::Value::Null,
-                "user_id": user_id.parse::<u64>().unwrap_or(0),
-                "ztna_device_id": ztna_id,
-            },
-            "txid": txid,
-        });
-        let inner_json = if let Ok(raw) = std::env::var("OPEN_CISCO_ZTA_PAYLOAD_JSON") {
+        let inner_json = if let Ok(raw) = std::env::var("ZTA_PAYLOAD_JSON") {
             raw
-        } else if std::env::var("OPEN_CISCO_ZTA_EMPTY_PAYLOAD").is_ok() {
+        } else if std::env::var("ZTA_EMPTY_PAYLOAD").is_ok() {
             "{}".to_string()
         } else {
             // Hand-rolled to guarantee byte-exact DataContractJsonSerializer
@@ -677,11 +661,11 @@ impl EnrollmentService {
 
         // What exactly gets signed: the raw JSON bytes (default), the base64
         // text that is transmitted in `base64_payload_data`, or an arbitrary
-        // byte file (OPEN_CISCO_ZTA_SIGN_BYTES) used to test server-side
+        // byte file (ZTA_SIGN_BYTES) used to test server-side
         // canonicalisation without changing the transmitted payload.
-        let signed_bytes: Vec<u8> = if let Ok(path) = std::env::var("OPEN_CISCO_ZTA_SIGN_BYTES") {
+        let signed_bytes: Vec<u8> = if let Ok(path) = std::env::var("ZTA_SIGN_BYTES") {
             fs::read(&path).with_context(|| format!("read {path}"))?
-        } else if std::env::var("OPEN_CISCO_ZTA_SIGN_B64").is_ok() {
+        } else if std::env::var("ZTA_SIGN_B64").is_ok() {
             payload_b64.as_bytes().to_vec()
         } else {
             inner_json.as_bytes().to_vec()
@@ -699,7 +683,7 @@ impl EnrollmentService {
 
         let device_sig = crate::crypto::tpm_sign::tpm_sign(&priv_blob, &pub_blob, payload_bytes)
             .context("TPM device signature failed")?;
-        let sig_raw = std::env::var("OPEN_CISCO_ZTA_SIG_RAW").is_ok();
+        let sig_raw = std::env::var("ZTA_SIG_RAW").is_ok();
         let enc = |sig: &p256::ecdsa::Signature| -> String {
             if sig_raw {
                 STANDARD.encode(sig.to_bytes())
@@ -710,10 +694,10 @@ impl EnrollmentService {
         let device_sig_b64 = if reg_sig_mode == "dup" {
             // Diagnosis: sign device_signature with the enroll keypair instead
             // of the TPM key, to learn which signature the server rejects.
-            // OPEN_CISCO_ZTA_DEVSIG=double|single|dha selects the key/digest.
+            // ZTA_DEVSIG=double|single|dha selects the key/digest.
             use p256::ecdsa::signature::hazmat::PrehashSigner as _;
             use p256::ecdsa::signature::Signer as _;
-            let s: p256::ecdsa::Signature = match std::env::var("OPEN_CISCO_ZTA_DEVSIG").as_deref()
+            let s: p256::ecdsa::Signature = match std::env::var("ZTA_DEVSIG").as_deref()
             {
                 Ok("double") => enroll
                     .signing_key()
@@ -780,7 +764,7 @@ impl EnrollmentService {
         };
         let reg_sig_val: serde_json::Value = serde_json::from_str(&reg_sig_b64)?;
 
-        if std::env::var("OPEN_CISCO_ZTA_DUMP").is_ok() {
+        if std::env::var("ZTA_DUMP").is_ok() {
             let _ = fs::write(base_dir.join("dbg_payload.json"), inner_json.as_bytes());
             let _ = fs::write(base_dir.join("dbg_signed.bin"), payload_bytes);
             let _ = fs::write(base_dir.join("dbg_device_sig.b64"), device_sig_b64.as_bytes());
@@ -839,14 +823,35 @@ impl EnrollmentService {
         let mut san_uris: Vec<String> = san_map.iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
         san_uris.sort();
 
-        tracing::info!("Generating client private key and CSR with SANs: {:?}", san_uris);
-        let (priv_key_pem, der_csr) = AcmeClient::generate_key_and_csr(&san_uris, device_id)?;
+        // Experiment: first-issuance CSR key reuse. The official agent may
+        // bind the certificate public key to the device's persisted key; the
+        // default remains a fresh P-256 key so normal behaviour is unchanged.
+        let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("ZTA_ACME_CSR_KEY") {
+            let pem = std::fs::read_to_string(&path)?;
+            let csr = AcmeClient::generate_csr_from_key_pem(&san_uris, device_id, &pem)?;
+            println!("  CSR built from existing key: {}", path);
+            (pem, csr)
+        } else {
+            tracing::info!("Generating client private key and CSR with SANs: {:?}", san_uris);
+            AcmeClient::generate_key_and_csr(&san_uris, device_id)?
+        };
 
         let mut acme = AcmeClient::new(acme_dir_url, enrollment_id);
-        if let Ok(path) = std::env::var("OCZ_ACME_ACCOUNT_KEY") {
+        if let Ok(path) = std::env::var("ZTA_ACME_ACCOUNT_KEY") {
             let pem = std::fs::read_to_string(&path)?;
             acme.set_account_key_pem(&pem)?;
             println!("  ACME account key: {}", path);
+        }
+        // Experiment: sign ACME JWS with a persisted CNG/TPM key, mirroring
+        // the official `GetAccountPubKey` / `SignDataWithAccountKey` path.
+        // Previously only `acme-renew` exposed this switch; new-machine
+        // enrollment needs the same parity check.
+        #[cfg(target_os = "windows")]
+        if let Ok(container) = std::env::var("ZTA_ACME_ACCOUNT_CNG") {
+            let provider = std::env::var("ZTA_ACME_ACCOUNT_CNG_PROVIDER")
+                .unwrap_or_else(|_| crate::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER.to_string());
+            acme.set_account_key_cng(&container, &provider)?;
+            println!("  ACME account key (CNG): {} / {}", container, provider);
         }
 
         println!("  [ACME 1/5] Fetching directory from Cisco ACME CA...");
@@ -1011,10 +1016,10 @@ impl EnrollmentService {
         san_uris.sort();
 
         // ---- Experiment line 2: CSR key reuse ----
-        // OCZ_ACME_CSR_KEY=<pem path>: build the CSR from an existing key
+        // ZTA_ACME_CSR_KEY=<pem path>: build the CSR from an existing key
         // instead of a fresh random one (tests server check that CSR pubkey
         // matches the device's persisted key).
-        let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("OCZ_ACME_CSR_KEY") {
+        let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("ZTA_ACME_CSR_KEY") {
             let pem = std::fs::read_to_string(&path)?;
             let csr = AcmeClient::generate_csr_from_key_pem(&san_uris, device_id, &pem)?;
             println!("  CSR built from existing key: {}", path);
@@ -1025,19 +1030,19 @@ impl EnrollmentService {
         };
 
         let mut acme = AcmeClient::new(acme_dir_url, enrollment_id);
-        if let Ok(path) = std::env::var("OCZ_ACME_ACCOUNT_KEY") {
+        if let Ok(path) = std::env::var("ZTA_ACME_ACCOUNT_KEY") {
             let pem = std::fs::read_to_string(&path)?;
             acme.set_account_key_pem(&pem)?;
             println!("  ACME account key: {}", path);
         }
         // ---- Experiment line 1: CNG-backed account key ----
-        // OCZ_ACME_ACCOUNT_CNG=<container>: sign ACME JWS with a persisted
+        // ZTA_ACME_ACCOUNT_CNG=<container>: sign ACME JWS with a persisted
         // hardware key (official-agent parity). Provider defaults to the
         // Microsoft Platform Crypto Provider; override with
-        // OCZ_ACME_ACCOUNT_CNG_PROVIDER.
+        // ZTA_ACME_ACCOUNT_CNG_PROVIDER.
         #[cfg(target_os = "windows")]
-        if let Ok(container) = std::env::var("OCZ_ACME_ACCOUNT_CNG") {
-            let provider = std::env::var("OCZ_ACME_ACCOUNT_CNG_PROVIDER")
+        if let Ok(container) = std::env::var("ZTA_ACME_ACCOUNT_CNG") {
+            let provider = std::env::var("ZTA_ACME_ACCOUNT_CNG_PROVIDER")
                 .unwrap_or_else(|_| crate::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER.to_string());
             acme.set_account_key_cng(&container, &provider)?;
             println!("  ACME account key (CNG): {} / {}", container, provider);
@@ -1063,7 +1068,7 @@ impl EnrollmentService {
             .context("Failed to submit ACME order")?;
 
         // ---- Experiment line 3: list all server-offered challenge types ----
-        if std::env::var("OCZ_ACME_LIST_CHALLENGES").is_ok() {
+        if std::env::var("ZTA_ACME_LIST_CHALLENGES").is_ok() {
             for authz_url in &order.authorizations {
                 match acme.list_challenge_types(authz_url, &dir.new_nonce).await {
                     Ok(types) => {
@@ -1075,10 +1080,10 @@ impl EnrollmentService {
         }
 
         // ---- Experiment line 3: prefer ztna-c-renew when offered ----
-        // OCZ_ACME_PREFER_C_RENEW=1: if the server offers ztna-c-renew, answer
+        // ZTA_ACME_PREFER_C_RENEW=1: if the server offers ztna-c-renew, answer
         // that instead of ztna-renew (both use the same renewal JWT path in
         // the official HandleChallenge handler).
-        let prefer_c_renew = std::env::var("OCZ_ACME_PREFER_C_RENEW")
+        let prefer_c_renew = std::env::var("ZTA_ACME_PREFER_C_RENEW")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         println!("  [ACME 4/5] Answering renewal challenge with renewal JWT...");
@@ -1180,8 +1185,8 @@ fn resolve_computer_key() -> Result<(Vec<u8>, Vec<u8>)> {    const DUO_KEYS_DIR:
     }
     privs.sort();
     // Diagnostic: pin a specific key set, e.g.
-    // OPEN_CISCO_ZTA_COMPUTER_KEY=1000000028e50e7a
-    if let Ok(want) = std::env::var("OPEN_CISCO_ZTA_COMPUTER_KEY") {
+    // ZTA_COMPUTER_KEY=1000000028e50e7a
+    if let Ok(want) = std::env::var("ZTA_COMPUTER_KEY") {
         if let Some(found) = privs.iter().find(|(_, p)| {
             p.file_name()
                 .and_then(|n| n.to_str())

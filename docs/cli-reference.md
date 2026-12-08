@@ -149,6 +149,40 @@ Config Directory: "/home/user/.config/open-cisco-zta"
 
 ---
 
+### 3b. `renewal-status`
+
+Check the active client certificate's remaining validity and whether the ACME renewal window is open. Dry-run only — never contacts the ACME CA or modifies identity material.
+
+```bash
+open-cisco-zta renewal-status [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
+
+#### Example Output
+
+```text
+=== Certificate renewal status (dry-run) ===
+  cert expires in 33 day(s) [OK]; window=30d; source=windows-store; device=1000000028d817dd
+  OK — no renewal needed yet.
+  Auto-renew: set ZTA_AUTO_RENEW=1 to have the daemon generate a candidate automatically.
+```
+
+#### Environment
+
+| Variable | Meaning | Default |
+| :--- | :--- | :--- |
+| `ZTA_RENEW_WINDOW_DAYS` | Days before expiry the window opens | `30` |
+| `ZTA_AUTO_RENEW` | `1` = daemon auto-generates a renewal candidate (never replaces the live identity) | off |
+
+The daemon checks expiry every 6 hours (and once at startup). Inside the window it logs a warning; with `ZTA_AUTO_RENEW=1` it spawns `acme-renew` to write `client_cert_renewed.pem` + `client_key_renewed.pem` — installing those back into the store is a manual step (see `docs/uninstall-identity-sop.md`).
+
+---
+
 ### 4. `sync`
 
 Trigger an immediate policy synchronization request to the Cisco ZTNA cloud proxy to download updated routing rules and proxy configurations.
@@ -230,10 +264,30 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
 
 ## 🌐 Environment Variables
 
+> **Naming (r1+)**: every runtime knob is `ZTA_*`. The earlier
+> `OPEN_CISCO_ZTA_*` and `OCZ_*` spellings were **removed** — a machine that
+> still exports one of them silently falls back to the default, with no error.
+> Migration is mechanical: drop the old prefix, keep the suffix, prepend
+> `ZTA_` (`OPEN_CISCO_ZTA_CONFIG_DIR` → `ZTA_CONFIG_DIR`, `OCZ_AUTO_RENEW` →
+> `ZTA_AUTO_RENEW`, `OCZ_ACME_CSR_KEY` → `ZTA_ACME_CSR_KEY`). Service
+> environments written by `install.ps1` already use `ZTA_POSTURE_*` and need no
+> change.
+
 | Variable | Description |
 | :--- | :--- |
-| `OPEN_CISCO_ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
-| `OPEN_CISCO_ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
+| `ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
+| `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
 | `CI` | When set to `1` or `true`, automatically disables release update checks. |
 | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
 | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |
+| `ZTA_ACME_CSR_KEY` | PEM path. Build the first-issuance CSR from this existing key instead of a fresh P-256 key. Diagnostic parity check only. |
+| `ZTA_ACME_ACCOUNT_KEY` | PEM path. Sign ACME JWS with this account key instead of an ephemeral key. |
+| `ZTA_ACME_ACCOUNT_CNG` | Windows only. CNG container name for the ACME account key (official `GetAccountPubKey` parity). Overrides `ZTA_ACME_ACCOUNT_KEY`. |
+| `ZTA_ACME_ACCOUNT_CNG_PROVIDER` | CNG provider paired with `ZTA_ACME_ACCOUNT_CNG`; defaults to `Microsoft Platform Crypto Provider`. |
+| `ZTA_ACME_ACCOUNT_ONLY_EXISTING` | Probe `newAccount` with `onlyReturnExisting` instead of creating a new account. |
+| `ZTA_SAN_DHAID` | Override the `urn:cisco:sse:dhaid` identifier used in the ACME order. |
+| `ZTA_SAN_MAP_FILE` | JSON file that completely replaces the ACME SAN map before order submission. |
+| `ZTA_REG_SIG_MODE` | `dha` (default) or `ksp` for Duo `registration/complete` signature parity. |
+| `ZTA_POSTURE_SIGN_MODE` | Posture report signing mode: `tpm` (in-process TBS), `subprocess` (duosign.exe), `auto` (default, TPM then external), or `software` (plaintext P-256 PEM signing for hosts without a TPM, e.g. cloud VMs). |
+| `ZTA_POSTURE_PRIVKEY_PEM` | Required for `ZTA_POSTURE_SIGN_MODE=software`. Path to a PKCS#8 PEM P-256 private key; must be the private half of the server-registered device public key. Convert a SEC1 key with `openssl pkcs8 -topk8 -nocrypt` first. |
+| `ZTA_POSTURE_PRIVKEY` / `ZTA_POSTURE_PUBKEY` | TPM key-blob paths (default: auto-discovered under `C:\ProgramData\open-cisco-zta\posture-keys`, then `C:\ProgramData\Duo\Keys`). Not used in `software` mode. |
