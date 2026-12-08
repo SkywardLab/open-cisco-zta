@@ -735,6 +735,9 @@ impl EnrollmentService {
             }
             "cng" => {
                 // Legacy experiment: sign with an arbitrary CNG container.
+                if reg_sig_key.is_empty() {
+                    bail!("--reg-sig cng needs --reg-sig-key (no default CNG container is assumed)");
+                }
                 let der = crate::crypto::cng_sign::sign_ecdsa_digest_der(reg_sig_key, &digest)
                     .context("KSP registration signature failed")?;
                 format!("\"{}\"", STANDARD.encode(&der))

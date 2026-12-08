@@ -90,8 +90,9 @@ pub(crate) enum Commands {
         /// Registration signature mode: ksp (default) | single | none
         #[arg(long, default_value = "ksp")]
         reg_sig: String,
-        /// CNG KSP key name used to sign registration_signature (ksp mode)
-        #[arg(long, default_value = "zta-forged-enroll-01")]
+        /// CNG KSP key name, read only when --reg-sig cng is selected; the
+        /// default ksp/single/none modes sign with the enrolled device key
+        #[arg(long, default_value = "")]
         reg_sig_key: String,
     },
 
@@ -101,7 +102,8 @@ pub(crate) enum Commands {
     #[command(about = "Run the ACME certificate issuance using the persisted done-jwt (DPoP key auto-matched from dha_pub_key_hash)")]
     Acme {
         /// CNG KSP key name used if dha_pub_key_hash is bound to a CNG container
-        #[arg(long, default_value = "zta-forged-enroll-01")]
+        /// (empty = skip the CNG probe and use the persisted DPoP key)
+        #[arg(long, default_value = "")]
         reg_sig_key: String,
     },
 

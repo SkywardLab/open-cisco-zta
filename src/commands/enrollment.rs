@@ -304,8 +304,7 @@ pub(crate) async fn cmd_enroll(
             // client (triggered via DHA.SSE.Register injection) also
             // registers the device, so a failure here is not fatal.
             let dha_base = dha_claims.dha_base_url.clone().unwrap_or_default();
-            let reg_sig_key = std::env::var("ZTA_REG_SIG_KEY")
-                .unwrap_or_else(|_| "zta-forged-enroll-01".to_string());
+            let reg_sig_key = std::env::var("ZTA_REG_SIG_KEY").unwrap_or_default();
             // Signature key for registration_signature: the server stores the
             // dha_enroll_pubkey PEM we sent in enrollInit and verifies the
             // registration_signature against THAT key (= the persisted
