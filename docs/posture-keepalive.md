@@ -4,6 +4,16 @@ This document describes the `posture_report` module (`src/dataplane/posture_repo
 and the server behaviour it exploits, determined by black-box testing against the
 production SSE posture endpoint (2026-12-04).
 
+## Standardized paths (2026-12-08)
+
+Defaults come from `packaging/windows/install.ps1`:
+
+| Item | Path |
+|---|---|
+| Install dir | `C:\Program Files\open-cisco-zta` (binary, `nssm.exe`, `logs\service.log`) |
+| Config dir (`-c`) | `C:\ProgramData\open-cisco-zta\config` (`posture_payload.json`, `duosign.exe`) |
+| Posture key store | `C:\ProgramData\open-cisco-zta\keys` |
+
 ## Why
 
 In proxy-only mode the ZTNA session goes "offline" after ~15 minutes without
@@ -46,7 +56,7 @@ payload can be captured from Duo Desktop's process memory (see
 1. **Signature** — ECDSA-P256 over `SHA256(SHA256(payload_bytes))`, DER encoded,
    where `payload_bytes` are the **base64-decoded** payload bytes. The signing
    key is the TPM-resident device key Duo enrolled; the public half sits in
-   `C:\ProgramData\open-cisco-zta\posture-keys\publickey-zo-<ztnaId>-<orgId>`
+   `C:\ProgramData\open-cisco-zta\keys\publickey-zo-<ztnaId>-<orgId>`
    (copied from Duo's store at install; TPMT_PUBLIC,
    88 bytes, P-256 point at offsets 22/56). Both `duosign.exe` (a byte-level
    replica of Duo's TSS.Net call chain: `CreatePrimary(RhOwner)` → `Load` →
@@ -99,10 +109,11 @@ payload can be captured from Duo Desktop's process memory (see
   left untouched and its (stale) content is posted as fallback — verdict
   freshness then decays after ~25 min until Duo runs again. The file is also
   bootstrapped from Duo memory on first start when missing.
-- Duo key blobs — copied at install into `C:\ProgramData\open-cisco-zta\posture-keys`
-  (SYSTEM + Administrators only), which is also the first auto-discovery
-  location; `C:\ProgramData\Duo\Keys` remains a legacy bootstrap fallback.
-  `ZTA_POSTURE_PRIVKEY` / `ZTA_POSTURE_PUBKEY` override both. Once copied,
+- Duo key blobs — copied at install into `C:\ProgramData\open-cisco-zta\keys`
+  (SYSTEM + Administrators only) and pinned through `ZTA_POSTURE_PRIVKEY` /
+  `ZTA_POSTURE_PUBKEY`, so no auto-discovery is involved. With the env vars
+  absent, lookup falls back to `C:\ProgramData\open-cisco-zta\posture-keys`,
+  then `C:\ProgramData\Duo\Keys` as a legacy bootstrap. Once copied,
   Duo Desktop is **not** required at runtime: the frozen payload plus local
   timestamp regeneration and synthetic attributed reports kept compliance
   alive for 39 minutes with both official agents stopped (see project log).

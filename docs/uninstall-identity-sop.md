@@ -2,6 +2,19 @@
 
 > 2026-12-07 实测成功。结论：**官方 ZTA MSI 卸载会删除证书 + TPM key blob + 中间证书，但只要提前备份这三样并在卸载后恢复，身份可完全复活，无需 ACME 自签发。**
 
+## 路径约定（2026-12-08 标准化）
+
+安装/运行路径以 `packaging/windows/install.ps1` 的默认为准：
+
+| 项 | 路径 |
+|---|---|
+| 安装目录 | `C:\Program Files\open-cisco-zta`（exe、`nssm.exe`、`logs\service.log`、`verify.ps1`、`uninstall.ps1`） |
+| 配置目录（`-c`） | `C:\ProgramData\open-cisco-zta\config`（enrollment、token、`proxy_auth_token_inbox.txt`） |
+| 姿态密钥 | `C:\ProgramData\open-cisco-zta\keys`（`ZTA_POSTURE_PRIVKEY` / `ZTA_POSTURE_PUBKEY` 由安装器指定） |
+| 服务名 | `ZTNA-Client`（LocalSystem） |
+
+下文 2026-12-07 的历史记录里，`C:\tmp\ztna-svc` 是旧安装目录、`%APPDATA%\open-cisco-zta` 是旧配置目录、`C:\ProgramData\open-cisco-zta\posture-keys` 是旧姿态密钥目录，分别对应上表的安装目录、配置目录、姿态密钥目录。`C:\tmp` 只作临时备份/草稿用途。
+
 ## 原理
 
 ZTA MSI 卸载时（`{CBC16A25-09E5-4C8D-B84B-96CF8AD0915A}`）删除三样身份材料：
@@ -69,8 +82,8 @@ certutil -repairstore My <证书指纹>
 robocopy "$bk\enrollments" 'C:\ProgramData\Cisco\Cisco Secure Client\ZTA\enrollments' /E
 
 # 5. 重启我们的服务（强制从磁盘重建身份）
-& 'C:\tmp\ztna-svc\nssm.exe' stop ZTNA-Client; Start-Sleep 2
-& 'C:\tmp\ztna-svc\nssm.exe' start ZTNA-Client
+& 'C:\Program Files\open-cisco-zta\nssm.exe' stop ZTNA-Client; Start-Sleep 2
+& 'C:\Program Files\open-cisco-zta\nssm.exe' start ZTNA-Client
 ```
 
 中间证书 AIA 下载（若未备份）：
@@ -82,7 +95,7 @@ http://ssepki-prd.pureca.cryptosvcs.cisco.com/ca-rest/public/v1/cacert?caid=40&c
 
 ```bash
 # fresh-process sync（关键：必须新进程，排除内存句柄假象）
-open-cisco-zta.exe -c 'C:\Users\Administrator\AppData\Roaming\open-cisco-zta' sync
+open-cisco-zta.exe -c 'C:\ProgramData\open-cisco-zta\config' sync
 # 期望 ConfigSync: 304 Not Modified
 
 # 门户
@@ -134,7 +147,7 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过�
 
 ## 分发包加固（2026-12-07 11:35）
 
-`C:\tmp\ztna-svc\open-cisco-zta-deploy.zip`（9.7 MB，7 文件）随本次终态同步修正：
+分发包随本次终态同步修正（旧版为 `C:\tmp\ztna-svc\open-cisco-zta-deploy.zip`，9.7 MB / 7 文件；标准化后由 `scripts/windows/build.ps1` 输出到 `C:\build\dist\open-cisco-zta-0.2.4-win-r1-<stamp>`）：
 
 - `install.ps1`：删除被实测推翻的"卸载官方客户端后证书会存活"误导提示，改为**明确的卸载删证警告 + 指向本 SOP 的备份/恢复流程**；Duo 密钥目录降级标注为 legacy bootstrap（ZTA/Duo 卸载后已不存在）。
 - `verify.ps1`：新增**第 8 节 IDENTITY MATERIAL**，动态检查 4 项恢复态身份材料（leaf 证书 / 中间 CA / TPM PCPKEY blob / enrollment `client_cert_alias`）——这是全流程自给最脆弱的环节，原脚本完全没验它。收尾语从"停 csc_zta_agent 20 分钟"改为"重启服务后 fresh-process sync 必须 304 + csc_zta_agent/Duo 必须不存在"。
@@ -156,16 +169,16 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过�
 新 exe（2026-12-07 编译，`--features vendored-openssl`）在 `run` 模式下 spawn 后台 `auth-watch`，每 3s 轮询配置目录下的 `proxy_auth_token_inbox.txt`：
 
 1. 浏览器打开 `proxy_reauth_url.txt` 里的地址，完成企业 SSO 登录，等跳到 `login.ztna.sse.cisco.com/callback`。
-2. 从浏览器 Cookie 复制 `AUTHCODE_SSO_JWT` 的值，**原样写入** `C:\Users\Administrator\AppData\Roaming\open-cisco-zta\proxy_auth_token_inbox.txt`（ASCII、无换行也行）。
+2. 从浏览器 Cookie 复制 `AUTHCODE_SSO_JWT` 的值，**原样写入** `C:\ProgramData\open-cisco-zta\config\proxy_auth_token_inbox.txt`（ASCII、无换行也行）。
 3. watch 自动检测 → decode `authorization_code` → 用 TPM 设备证书 mTLS 到 `client.ztna.sse.cisco.com/oauth2/v1/token` 交换 → 写入 `proxy_auth_token` → 运行中客户端下次请求自动重载；成功后 inbox 自动归档为 `.done-<unix_ts>`，失败则留文件每 3s 重试。
 
-验证：`powershell -File C:\tmp\ztna-svc\test-auth-watch.ps1 -CookieFile <你的cookie文件>`（检查 token 刷新、inbox 归档、门户 200）。日志 `C:\tmp\ztna-svc\logs\service.log` 里搜 `auth-watch`。
+验证：`powershell -File packaging\windows\service\test-auth-watch.ps1 -CookieFile <你的cookie文件>`（仓库内脚本；检查 token 刷新、inbox 归档、门户 200）。日志 `C:\Program Files\open-cisco-zta\logs\service.log` 里搜 `auth-watch`。
 
 ### 手动刷新（备用）
 
 ```powershell
 <TOKEN> | Set-Content -Path C:\tmp\sso_token.txt -Encoding ascii
-& 'C:\tmp\ztna-svc\open-cisco-zta.exe' -c 'C:\Users\Administrator\AppData\Roaming\open-cisco-zta' auth --token-file C:\tmp\sso_token.txt
+& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' auth --token-file C:\tmp\sso_token.txt
 ```
 
 技术边界（已实测，勿重复踩坑）：token 交换无 `refresh_token`（无法标准静默续期）；服务端锁定 `redirect_uri` 为 `login.ztna.sse.cisco.com/callback`（本地回调 400 拒绝）；Edge 158 cookie 库被进程独占锁死、无 CDP 端口（读不到浏览器 cookie）。因此"全自动无人值守"不可行，但写入 inbox 后无需再发 token 或敲命令。
