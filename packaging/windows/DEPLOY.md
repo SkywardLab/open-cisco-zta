@@ -65,7 +65,17 @@ powershell -ExecutionPolicy Bypass -File .\verify.ps1
 
 ## 407（SSO 重认证）
 
-代理返回 407 时：打开 `ConfigDir\proxy_reauth_url.txt` 里的地址完成 SSO，把 `AUTHCODE_SSO_JWT` cookie 原样写入 `ConfigDir\proxy_auth_token_inbox.txt`。运行中的客户端 3 秒内自动交换并刷新 token，无需重启。
+代理返回 407 时，优先让客户端自己完成抓取和交换（需要在目标机的用户会话里运行，管理员 PowerShell）：
+
+```powershell
+& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c "C:\ProgramData\open-cisco-zta\config" reauth
+```
+
+它会打开一个专用浏览器 profile（`%LOCALAPPDATA%\open-cisco-zta\browser`，跨次保留 IdP 会话）到 407 里记录的登录地址；你完成 SSO 后，客户端自动读取带 `authorization_code` 的 `AUTHCODE_SSO_JWT`、用 TPM 设备身份走 mTLS 交换，并把 token 写回 `ConfigDir`，运行中的服务下一次请求即生效（无需重启）。手动步骤只剩“运行命令 + 浏览器里登录”。
+
+自动抓取不可用时（没有 Edge/Chrome、企业策略禁用远程调试、或超时），命令会回退到手动方式：打开 `ConfigDir\proxy_reauth_url.txt` 里的地址完成 SSO，把 `AUTHCODE_SSO_JWT` cookie 原样写入 `ConfigDir\proxy_auth_token_inbox.txt`，客户端 3 秒内自动交换。`reauth --no-browser` 可直接进入手动方式。
+
+注意：必须是 407 登录页设置的、payload 带 `authorization_code` 的那个 cookie；enroll 阶段的 SSO JWT 不能代替，代理会一直返回 407（日志里不会有 `Detected authorization_code cookie` / `Exchange succeeded`）。
 
 ## 卸载
 

@@ -198,6 +198,36 @@ open-cisco-zta tpm-create-key --sign-test
 
 ---
 
+### 6. `reauth`
+
+Windows only. Re-authenticate the ZTNA proxy after a `407 Proxy Authentication Required`. Opens the URL recorded from the last 407 in a dedicated Chromium browser profile, waits for the `AUTHCODE_SSO_JWT` cookie to carry an `authorization_code` claim, exchanges it over the device mTLS identity, and writes the session token where the running service picks it up within seconds.
+
+The profile directory (`%LOCALAPPDATA%\open-cisco-zta\browser`) is reused across runs so the IdP session usually survives and later logins skip the password form.
+
+```bash
+open-cisco-zta reauth [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--timeout <SECONDS>` | Integer | `600` | How long to wait for the browser SSO to finish. |
+| `--no-browser` | Flag | `false` | Skip the browser and paste the cookie manually (same as `auth`). |
+| `--token-file <PATH>` | Path | *None* | Read the cookie from a file instead of the browser. |
+
+#### Examples
+
+```powershell
+# Preferred: complete SSO in the window that opens
+open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth
+
+# Fallback: print the URL and paste the cookie
+open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
+```
+
+---
+
 ## 🌐 Environment Variables
 
 | Variable | Description |
