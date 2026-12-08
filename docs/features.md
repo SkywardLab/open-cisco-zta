@@ -24,7 +24,9 @@ This document provides an exhaustive breakdown of the features and capabilities 
 - **Wide Client Support:** Easily consumed by web browsers (Firefox, Chrome, Edge), developer tools (`git`, `curl`), SSH clients (`ProxyCommand nc -X 5`), and system-wide proxifiers (Proxifier, Tun2Socks).
 
 #### Windows Packaging Helpers (`packaging/windows/`)
-- **Per-user install:** `install.ps1` / `uninstall.ps1` copy `open-cisco-zta.exe` (plus `wintun.dll` if present next to it) into `%LOCALAPPDATA%\Programs\open-cisco-zta` and add or remove that directory in the user `PATH`; no Administrator rights needed.
+- **Service install:** `install.ps1` validates `open-cisco-zta.exe` and `nssm.exe`, copies them into `C:\Program Files\open-cisco-zta`, restricts the install and config directories to SYSTEM + Administrators, and registers/starts the `ZTNA-Client` service (`run --proxy-only`, log at `InstallDir\logs\service.log`). It never enrolls or starts SSO; the machine must already have an identity. Requires an elevated shell.
+- **Read-only verification:** `verify.ps1` checks the installed files, the quoted service `ImagePath`, the NSSM parameters, the running process, the SOCKS5h listener, the ACLs, and recent log lines for errors.
+- **Uninstall:** `uninstall.ps1` stops and removes the service and install directory; `-RemoveFiles` also removes the config directory, and `-PurgeIdentity` also removes the ZTNA certificates from the machine stores.
 - **Background run:** `ocz-start` / `ocz-stop` (`.ps1`, and double-clickable `.cmd` wrappers) start `open-cisco-zta run` hidden in the background (log: `%LOCALAPPDATA%\open-cisco-zta\run.log`) and stop it again, removing any leftover `ztna0` routes and `open-cisco-zta` NRPT rules. Both request elevation via UAC.
 
 ---

@@ -1,5 +1,8 @@
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+# Well-known SID S-1-5-32-544 (built-in Administrators) avoids depending on
+# the localized enum member name.
+$adminSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+if (-not $principal.IsInRole($adminSid)) {
     Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`""
     if (Get-Process -Name open-cisco-zta -ErrorAction SilentlyContinue) {
         Write-Host 'Still running.'
