@@ -305,10 +305,11 @@ The payload contains three core sections:
 
 ### 5.2 OS Profiles (`OsProfile`)
 
-Three profiles are supported:
+Four profiles are supported:
 - `auto`: Automatically detects the host operating system and queries local hardware info.
 - `linux`: Generates a compliant Linux profile (`Ubuntu 22.04 LTS`, `linux-x86_64`, Linux 6.5 kernel).
 - `windows`: Generates a compliant Windows profile (`Windows 11 Enterprise`, `10.0.22631`).
+- `macos`: Generates a compliant macOS profile (`macOS`, version from `sw_vers`, `arm64`/`x86_64`, Apple hardware identifiers from `ioreg`).
 
 ### 5.3 Multi-Stage Invariant Consistency
 

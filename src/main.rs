@@ -80,7 +80,7 @@ enum Commands {
             long = "os-profile",
             alias = "spoof-os",
             value_enum,
-            help = "Override OS profile / posture spoofing (auto, linux, windows). Defaults to enrollment profile"
+            help = "Override OS profile / posture spoofing (auto, linux, windows, macos). Defaults to enrollment profile"
         )]
         os_profile: Option<OsProfile>,
 
@@ -102,7 +102,7 @@ enum Commands {
             alias = "spoof-os",
             value_enum,
             default_value = "auto",
-            help = "OS profile / posture spoofing (auto, linux, windows)"
+            help = "OS profile / posture spoofing (auto, linux, windows, macos)"
         )]
         os_profile: OsProfile,
 

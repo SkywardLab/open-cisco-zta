@@ -118,7 +118,7 @@ The client registers its hardware identity with Cisco Umbrella:
 
 ### Phase 4: DHA Posture Registration
 
-1. The client constructs the device posture payload (`AcidexPayload`), honoring the `--os-profile` flag (`auto`, `linux`, `windows`).
+1. The client constructs the device posture payload (`AcidexPayload`), honoring the `--os-profile` flag (`auto`, `linux`, `windows`, `macos`).
 2. An ephemeral EC P-256 key (`dha_enroll_pubkey`) is generated.
 3. The client sends a `POST` request to `dha_reg_url`:
    ```json

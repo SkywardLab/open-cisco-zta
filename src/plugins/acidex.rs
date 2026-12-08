@@ -7,6 +7,7 @@ pub enum OsProfile {
     Auto,
     Linux,
     Windows,
+    Macos,
 }
 
 impl std::fmt::Display for OsProfile {
@@ -15,6 +16,7 @@ impl std::fmt::Display for OsProfile {
             OsProfile::Auto => write!(f, "auto"),
             OsProfile::Linux => write!(f, "linux"),
             OsProfile::Windows => write!(f, "windows"),
+            OsProfile::Macos => write!(f, "macos"),
         }
     }
 }
@@ -27,7 +29,11 @@ impl std::str::FromStr for OsProfile {
             "auto" => Ok(OsProfile::Auto),
             "linux" => Ok(OsProfile::Linux),
             "windows" | "win" => Ok(OsProfile::Windows),
-            other => anyhow::bail!("Unknown OS profile: '{}'. Supported: auto, linux, windows", other),
+            "macos" | "mac" => Ok(OsProfile::Macos),
+            other => anyhow::bail!(
+                "Unknown OS profile: '{}'. Supported: auto, linux, windows, macos",
+                other
+            ),
         }
     }
 }
@@ -124,6 +130,13 @@ fn detect_or_create_machine_id() -> String {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(uuid) = detect_macos_info().uuid {
+            return uuid;
+        }
+    }
+
     let new_id = uuid::Uuid::new_v4().to_string();
     let _ = std::fs::create_dir_all(&config_dir);
     let _ = std::fs::write(&machine_file, &new_id);
@@ -148,6 +161,70 @@ fn detect_os_info() -> (String, String) {
     ("Linux".to_string(), "Generic".to_string())
 }
 
+/// Hardware and OS facts reported by the macOS posture profile.
+struct MacosInfo {
+    version: String,
+    model: String,
+    serial: String,
+    uuid: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_info() -> MacosInfo {
+    fn command_output(program: &str, args: &[&str]) -> Option<String> {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn ioreg_value(text: &str, key: &str) -> Option<String> {
+        text.lines()
+            .find(|line| line.contains(key))
+            .and_then(|line| line.split('=').nth(1))
+            .map(|value| value.trim().trim_matches('"').to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    let version =
+        command_output("sw_vers", &["-productVersion"]).unwrap_or_else(|| "14.0".to_string());
+    let model = command_output("sysctl", &["-n", "hw.model"]).unwrap_or_else(|| "Mac".to_string());
+    let ioreg =
+        command_output("ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"]).unwrap_or_default();
+    let serial =
+        ioreg_value(&ioreg, "IOPlatformSerialNumber").unwrap_or_else(|| "0123456789".to_string());
+    let uuid = ioreg_value(&ioreg, "IOPlatformUUID");
+
+    MacosInfo {
+        version,
+        model,
+        serial,
+        uuid,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_macos_info() -> MacosInfo {
+    MacosInfo {
+        version: "14.0".to_string(),
+        model: "Mac".to_string(),
+        serial: "0123456789".to_string(),
+        uuid: None,
+    }
+}
+
+fn macos_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
 impl AcidexPayload {
     pub fn with_profile(profile: OsProfile) -> Self {
         let effective_profile = match profile {
@@ -156,7 +233,11 @@ impl AcidexPayload {
                 {
                     OsProfile::Windows
                 }
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(target_os = "macos")]
+                {
+                    OsProfile::Macos
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 {
                     OsProfile::Linux
                 }
@@ -238,6 +319,35 @@ impl AcidexPayload {
                     },
                 }
             }
+            OsProfile::Macos => {
+                let info = detect_macos_info();
+                Self {
+                    status: OriginStatus {
+                        origin_type_name: "ztna_client".to_string(),
+                    },
+                    acidex: AcidexDetail {
+                        client: ClientDetail {
+                            name: "Zero Trust Access".to_string(),
+                            version: "5.1.17.5300".to_string(),
+                            platform: "mac".to_string(),
+                            global_udid,
+                        },
+                        os: OsDetail {
+                            name: "macOS".to_string(),
+                            version: info.version,
+                            arch: macos_arch().to_string(),
+                            platform: "mac".to_string(),
+                        },
+                        system: SystemDetail {
+                            hostname,
+                            hardware_vendor: "Apple Inc.".to_string(),
+                            hardware_model: info.model,
+                            hardware_serial: info.serial,
+                            udid,
+                        },
+                    },
+                }
+            }
             OsProfile::Auto => unreachable!(),
         }
     }
@@ -259,6 +369,8 @@ mod tests {
         assert_eq!("linux".parse::<OsProfile>().unwrap(), OsProfile::Linux);
         assert_eq!("windows".parse::<OsProfile>().unwrap(), OsProfile::Windows);
         assert_eq!("win".parse::<OsProfile>().unwrap(), OsProfile::Windows);
+        assert_eq!("macos".parse::<OsProfile>().unwrap(), OsProfile::Macos);
+        assert_eq!("mac".parse::<OsProfile>().unwrap(), OsProfile::Macos);
     }
 
     #[test]
@@ -282,6 +394,25 @@ mod tests {
         assert_eq!(payload.acidex.os.name, "Windows 11 Pro");
         assert_eq!(payload.acidex.os.arch, "x86_64");
         assert!(!payload.acidex.system.udid.is_empty());
+    }
+
+    #[test]
+    fn test_spoofed_macos_profile() {
+        let payload = AcidexPayload::with_profile(OsProfile::Macos);
+        assert_eq!(payload.acidex.client.platform, "mac");
+        assert_eq!(payload.acidex.os.platform, "mac");
+        assert_eq!(payload.acidex.os.name, "macOS");
+        assert_eq!(
+            payload.acidex.system.hardware_vendor,
+            "Apple Inc.".to_string()
+        );
+        assert!(!payload.acidex.os.version.is_empty());
+        assert!(!payload.acidex.system.hardware_serial.is_empty());
+        assert!(!payload.acidex.system.udid.is_empty());
+        assert_eq!(
+            payload.acidex.client.global_udid,
+            payload.acidex.system.udid.replace('-', "").to_uppercase()
+        );
     }
 }
 

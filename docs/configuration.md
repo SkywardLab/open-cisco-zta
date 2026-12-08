@@ -157,7 +157,7 @@ Key fields:
 - `ztna_device_id`: Canonical device ID issued by Cisco Umbrella.
 - `config_sync_url`: Cloud URL used for dynamic policy sync via HTTP/1.1 mTLS.
 - `config_etag`: ETag string received during the last successful policy sync.
-- `os_profile`: OS posture profile selected during enrollment (`auto`, `linux`, `windows`).
+- `os_profile`: OS posture profile selected during enrollment (`auto`, `linux`, `windows`, `macos`).
 
 ---
 
