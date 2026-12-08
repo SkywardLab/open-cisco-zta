@@ -1,0 +1,55 @@
+name: Unit Tests
+
+# Runs on every branch push and every pull request. The release workflow only
+# fires on tags, which is too late to catch a broken assertion: the TPM template
+# size check in 0014 had been failing since it was written simply because
+# nothing ever ran `cargo test`.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lib-tests:
+    name: cargo test --lib
+    # windows-latest keeps the test environment identical to the published
+    # artifact: the CNG/TPM paths only compile under cfg(windows), and MSVC is
+    # the toolchain release.yml builds with.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          # Separate key from release.yml so the two workflows do not evict
+          # each other's build artifacts.
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-test-
+
+      # --lib only: the integration probes under tests/ talk to real endpoints
+      # and are not part of the regression gate.
+      # --locked fails the job if Cargo.lock drifted from Cargo.toml.
+      # vendored-openssl is required on Windows, where no system OpenSSL exists.
+      - name: Run library unit tests
+        run: cargo test --lib --locked --features vendored-openssl
