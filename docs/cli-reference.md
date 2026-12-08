@@ -172,6 +172,44 @@ open-cisco-zta sync
 
 ---
 
+### 5. `import-official` (Windows only)
+
+Import the enrollment state and cached policy of an installed official Cisco
+Secure Client, and reuse its Windows certificate-store client certificate for
+mTLS. The official certificate's private key is generated in the TPM / Platform
+Crypto Provider and is not exportable, so it cannot be copied into a PEM file;
+instead, the client marks the enrollment with `cert_source = "windows-store"`
+and signs the TLS handshake in place through CNG.
+
+This command requires an installed and registered official client. After a
+successful import, run `open-cisco-zta run`; the daemon skips the
+conflicting-official-client check because the official client is expected to be
+present.
+
+```bash
+open-cisco-zta import-official [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
+| `--enrollment <PATH>` | Path | auto-detected | Official enrollment JSON. When omitted, the newest `*.json` under the official enrollments directory is used. |
+| `--config <PATH>` | Path | auto-detected | Official cached `ztnaConfig` JSON. When omitted, the cached config matching the enrollment file name is used. |
+
+#### Examples
+
+```bash
+# Import from the default official client installation:
+open-cisco-zta import-official
+
+# Import from explicit files (e.g. a copy pulled from another machine):
+open-cisco-zta import-official --enrollment C:\path\enrollment.json --config C:\path\ztnaConfig.json
+```
+
+---
+
 ## 🌐 Environment Variables
 
 | Variable | Description |

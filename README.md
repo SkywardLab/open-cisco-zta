@@ -301,6 +301,7 @@ open-cisco-zta sync
 | `run` | Run the ZTNA client daemon (TUN interface and/or local SOCKS5h proxy). | `sudo` / Administrator (TUN) or Regular user (`--proxy-only`) |
 | `status` | Display current enrollment, active routing rules, and certificate expiration. | Any user |
 | `sync` | Fetch updated routing rules and policies from Cisco ZTNA cloud proxy. | Any user |
+| `import-official` | Windows only: import an existing official Cisco Secure Client enrollment and reuse its TPM-backed certificate-store identity. | Any user |
 
 > 📖 **Full CLI Reference:** For comprehensive option tables, default parameters, environment variables, and usage examples for every command, see the [CLI Reference](docs/cli-reference.md).
 

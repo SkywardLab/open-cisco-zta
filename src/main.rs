@@ -112,6 +112,23 @@ enum Commands {
         )]
         allow_root: bool,
     },
+
+    #[command(
+        about = "Import an existing official Cisco Secure Client enrollment (Windows)"
+    )]
+    ImportOfficial {
+        #[arg(
+            long,
+            help = "Path to the official enrollment JSON (auto-detected when omitted)"
+        )]
+        enrollment: Option<PathBuf>,
+
+        #[arg(
+            long,
+            help = "Path to the official cached ztnaConfig JSON (auto-detected when omitted)"
+        )]
+        config: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -166,6 +183,9 @@ async fn main() -> Result<()> {
             os_profile,
             allow_root,
         } => cmd_enroll(&config_mgr, token, os_profile, allow_root).await,
+        Commands::ImportOfficial { enrollment, config } => {
+            cmd_import_official(&config_mgr, enrollment, config)
+        }
     };
 
     // Allow a brief window (up to 400ms) for background update task to finish saving cache if pending
@@ -192,6 +212,7 @@ async fn cmd_status(mgr: &ConfigManager) -> Result<()> {
         println!("Latest Version  : Up to date (or check pending)");
     }
 
+    let mut store_identity = false;
     match mgr.load_enrollment() {
         Ok(enrollment) => {
             println!("\n[Enrollment Information]");
@@ -215,6 +236,16 @@ async fn cmd_status(mgr: &ConfigManager) -> Result<()> {
                 "  OS Profile      : {}",
                 enrollment.os_profile.as_deref().unwrap_or("auto")
             );
+            store_identity = enrollment.cert_source.as_deref() == Some("windows-store");
+            let identity_source = if store_identity {
+                "windows certificate store (TPM)".to_string()
+            } else {
+                enrollment
+                    .cert_source
+                    .clone()
+                    .unwrap_or_else(|| "pem files (default)".to_string())
+            };
+            println!("  Identity Source : {}", identity_source);
         }
         Err(e) => {
             println!("\n[!] Enrollment info not found: {:?}", e);
@@ -259,7 +290,27 @@ async fn cmd_status(mgr: &ConfigManager) -> Result<()> {
 
     let cert_path = mgr.cert_path();
     println!("\n[Client Certificate]");
-    if cert_path.exists() {
+    if store_identity {
+        #[cfg(target_os = "windows")]
+        {
+            match open_cisco_zta::crypto::rustls_cng::verify_identity() {
+                Ok((fingerprint, signing)) => {
+                    println!("  Source    : Windows certificate store (TPM-backed)");
+                    println!("  SHA-256   : {}", fingerprint);
+                    println!("  Signing   : {}", signing);
+                    println!("  TLS       : rustls + CNG signer (h2 / http1.1)");
+                }
+                Err(e) => {
+                    println!("  [!] Certificate-store identity unavailable: {:?}", e);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            println!("  [!] cert_source is \"windows-store\", but the Windows certificate");
+            println!("      store is only accessible on Windows.");
+        }
+    } else if cert_path.exists() {
         println!("  Certificate Path: {:?}", cert_path);
         match inspect_certificate(&cert_path) {
             Ok(info) => {
@@ -282,7 +333,15 @@ async fn cmd_status(mgr: &ConfigManager) -> Result<()> {
 
     let key_path = mgr.key_path();
     println!("\n[Client Private Key]");
-    if key_path.exists() {
+    if store_identity {
+        #[cfg(target_os = "windows")]
+        println!(
+            "  Identity  : CNG key handle from the Windows certificate store \
+             (non-exportable TPM key)"
+        );
+        #[cfg(not(target_os = "windows"))]
+        println!("  [!] The store-backed key is only usable on Windows");
+    } else if key_path.exists() {
         println!("  Key Path: {:?}", key_path);
     } else {
         println!("  [NOTE] Software PEM key not found at {:?}", key_path);
@@ -363,10 +422,20 @@ async fn cmd_run(
     force: bool,
 ) -> Result<()> {
     open_cisco_zta::control::check_run_privileges(proxy_only)?;
-    open_cisco_zta::control::check_conflicting_cisco_agents(force)?;
 
     let enrollment = mgr.load_enrollment()
         .context("Could not load enrollment. Please check ~/.config/open-cisco-zta/enrollment.json")?;
+
+    // A store-backed identity is the official client's own certificate, so the
+    // official client being installed is expected rather than a conflict.
+    let store_identity = enrollment.cert_source.as_deref() == Some("windows-store");
+    if store_identity && !force {
+        tracing::info!(
+            "Enrollment uses the Windows certificate-store (TPM) identity; \
+             skipping the conflicting-official-client check"
+        );
+    }
+    open_cisco_zta::control::check_conflicting_cisco_agents(force || store_identity)?;
 
     let profile = os_profile.unwrap_or_else(|| {
         enrollment
@@ -522,6 +591,7 @@ async fn cmd_run(
         proxy_port,
         cert_path,
         key_path,
+        store_identity,
         Some(Arc::new(open_cisco_zta::plugins::DefaultAcidexProvider::with_profile(profile))),
     ));
 
@@ -843,6 +913,7 @@ async fn cmd_enroll(
         acme_dir_url: Some(acme_dir_url.to_string()),
         client_cert_alias: None,
         os_profile: Some(os_profile.to_string()),
+        cert_source: None,
     };
     mgr.save_enrollment(&enrollment)?;
     println!("  Saved enrollment info to {:?}", mgr.enrollment_path());
@@ -875,5 +946,30 @@ async fn cmd_enroll(
     #[cfg(not(target_os = "windows"))]
     println!("  sudo open-cisco-zta run\n");
 
+    Ok(())
+}
+
+fn cmd_import_official(
+    mgr: &ConfigManager,
+    enrollment: Option<PathBuf>,
+    config: Option<PathBuf>,
+) -> Result<()> {
+    println!("=== Import Official Cisco Secure Client Enrollment ===");
+    let outcome = open_cisco_zta::control::import_official::import(mgr, enrollment, config)?;
+
+    println!("  Enrollment JSON : {:?}", outcome.enrollment_source);
+    match &outcome.config_source {
+        Some(p) => println!("  Cached config   : {:?}", p),
+        None => println!("  Cached config   : (not found; run `open-cisco-zta sync`)"),
+    }
+    println!("  Organization ID : {}", outcome.org_id);
+    println!("  User ID         : {}", outcome.user_id);
+    println!("  ZTNA Device ID  : {}", outcome.ztna_device_id);
+    if let Some(fp) = &outcome.cert_fingerprint {
+        println!("  Store cert      : {}", fp);
+    }
+    println!("  Resource configs: {}", outcome.resource_count);
+    println!("  Identity source : windows-store (TPM-backed certificate)");
+    println!("\nImported into {:?}. Start with `open-cisco-zta run`.", mgr.base_dir());
     Ok(())
 }

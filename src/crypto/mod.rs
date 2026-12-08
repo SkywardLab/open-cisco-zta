@@ -1,5 +1,9 @@
 pub mod acme;
 pub mod dpop;
+#[cfg(target_os = "windows")]
+pub mod rustls_cng;
+#[cfg(target_os = "windows")]
+pub mod schannel_identity;
 
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
@@ -56,6 +60,13 @@ extern "C" {
 
 #[cfg(target_os = "linux")]
 const OSSL_STORE_INFO_PKEY: c_int = 4;
+
+/// Type-erased async IO stream used to unify the OpenSSL and rustls TLS
+/// backends. `tokio_openssl::SslStream` and
+/// `tokio_rustls::client::TlsStream` both implement
+/// `AsyncRead + AsyncWrite + Send + Unpin`.
+pub trait AsyncIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> AsyncIo for T {}
 
 pub struct TlsConfig {
     pub cert_path: Option<std::path::PathBuf>,

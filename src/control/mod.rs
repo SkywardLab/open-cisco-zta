@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod enroll;
+pub mod import_official;
 pub mod sync;
 pub mod system_check;
 pub mod update_check;

@@ -187,6 +187,14 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
 - Automatically loads client certificate chains and P-256 private keys from the configuration directory.
 - Inspects client certificates to verify expiration dates, issuer CAs, and Subject Alternative Names (`SAN URIs`).
 
+#### Windows certificate-store identity (`rustls_cng.rs`, `schannel_identity.rs`)
+
+When the enrollment carries `cert_source = "windows-store"` (written by `import-official`), the client reuses the official Cisco Secure Client certificate from `LocalMachine\MY` instead of PEM files. Its private key lives in the TPM / Platform Crypto Provider and is not exportable, so:
+
+- `schannel_identity.rs` locates the certificate (`urn:cisco:sse:ztna:deviceid:<id>` subject CN) and opens its CNG key handle.
+- `rustls_cng.rs` drives TLS with rustls and signs the `CertificateVerify` payload in place via `NCryptSignHash`, because Windows Schannel fails on this proxy's TLS 1.3 post-handshake messages (`SEC_E_DECRYPT_FAILURE`).
+- Both mux (`ALPN h2`) and ConfigSync (`ALPN http/1.1`) select this backend through a shared type-erased `AsyncIo` stream; Linux keeps the OpenSSL + PKCS#11 path.
+
 ---
 
 ## 3. Networking Subsystem (`src/net/`)
