@@ -9,9 +9,11 @@
 #   * Enrollment is the only step that needs a browser: it completes the
 #     corporate SSO and mints a PEM client certificate via Cisco ACME.
 #
-# Known server-side limit: Cisco ACME may answer `rejectedIdentifier` for a
-# self-enrolled device. That is a server policy, not a client bug; this script
-# reports the failure verbatim and leaves the machine unprovisioned.
+# Known server-side limit: Cisco ACME rejects certificate issuance for a device
+# that never completed an official enrollment (`rejectedIdentifier`), even when
+# its TPM computer key was self-created and DHA registration succeeded. That is
+# a server policy, not a client bug; this script reports the failure verbatim
+# and leaves the machine unprovisioned.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File provision.ps1 `
@@ -90,9 +92,11 @@ if ($existing -and -not $SkipEnroll -and -not $Force) {
 
 if (-not $SkipEnroll) {
     # `enroll` registers the device against Duo's DHA with the machine's TPM
-    # "SSE computer" key. Only the official Duo/ZTA first enrollment creates
-    # that key pair, and it is TPM-bound, so it cannot be copied in. Fail here
-    # with the real reason instead of six minutes into an SSO round-trip.
+    # "SSE computer" key. The key pair can be self-created
+    # (`open-cisco-zta tpm-create-key`) and DHA accepts it, but Cisco ACME
+    # still refuses to issue a certificate to a device that never completed
+    # official enrollment. Fail here with the real reason instead of six
+    # minutes into an SSO round-trip.
     $duoKeys = 'C:\ProgramData\Duo\Keys'
     $computerKeys = @()
     if (Test-Path -LiteralPath $duoKeys) {
@@ -102,9 +106,13 @@ if (-not $SkipEnroll) {
         Fail @"
 No TPM computer key pair in $duoKeys (privatekey-*).
 'open-cisco-zta enroll' performs the Duo DHA device registration with the
-machine's TPM 'SSE computer' key. That key pair is created only by the
-official Duo/ZTA first enrollment; it is TPM-bound and cannot be copied from
-another machine.
+machine's TPM 'SSE computer' key. You can create one in place with:
+
+    open-cisco-zta tpm-create-key --sign-test
+
+DHA accepts a self-created key, but Cisco ACME still returns
+rejectedIdentifier for a device that never completed official enrollment, so
+this does not by itself provision a brand-new machine.
 
   * This machine already has an identity? Skip enrollment:
         provision.ps1 -SkipEnroll

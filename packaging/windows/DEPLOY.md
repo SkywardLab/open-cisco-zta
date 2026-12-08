@@ -18,12 +18,12 @@
 
 - Windows 10/11 x64，管理员 PowerShell（UAC 关闭或已提权）。
 - 运行期**不需要**官方 Cisco Secure Client / Duo Desktop 常驻；服务只依赖身份材料和 `open-cisco-zta.exe`。
-- 但**身份签发**受两个服务端/TPM 约束，无法用本分发包在一台全新机器上凭空自举：
-  1. DHA 设备注册要用本机 TPM 的 SSE computer key（`C:\ProgramData\Duo\Keys\privatekey-*`），这对密钥只由官方 Duo/ZTA 首次登记创建。缺失时 `enroll` 在 Duo 注册阶段失败，`dhaEnrollDone` 返回 `500 404 response from DUO`。
-  2. 即使有这对密钥，Cisco ACME 对自注册设备仍可能返回 `rejectedIdentifier`；这是 CA 策略，客户端无法绕过。
+- 但**身份签发**受服务端策略约束，无法用本分发包在一台全新机器上凭空自举：
+  1. DHA 设备注册要用本机 TPM 的 SSE computer key（`C:\ProgramData\Duo\Keys\privatekey-*`）。2026-12-08 实测：这对密钥**可以自建**——`open-cisco-zta tpm-create-key` 会在 Duo 的确定性 storage primary 下创建 ECDSA P-256 密钥并写成同格式的 96 B `privatekey-*` + 88 B `publickey-*`，服务端接受（`Duo Device Registration: OK`、`dhaEnrollDone` 成功）。细节见 `docs/tpm-computer-key.md`。
+  2. 但即使 DHA 注册成功，Cisco ACME 对全新设备仍返回 `rejectedIdentifier`（order/authz 被接受，challenge 应答时被拒）。这是 CA 策略，客户端无法绕过；**证书只能来自官方 enrollment**。
 - 因此目标机分两类：
   - **已有身份**（装过官方客户端后保留，或按 `docs/uninstall-identity-sop.md` 备份恢复）：直接 `provision.ps1 -SkipEnroll` → `install.ps1`，全程不需要官方客户端。
-  - **全新机器**：需要先完成一次官方登记拿到身份，或等后续自建 TPM computer key 的方案验证通过。
+  - **全新机器**：必须先完成一次官方登记拿到身份；自建 TPM computer key 只能解决 DHA 注册，不能解决证书签发。
 - 姿态合规依赖一对 TPM 姿态密钥（`privatekey-zo-*` / `publickey-zo-*`）。自注册不会生成这对密钥；缺失时姿态自报会被跳过，设备约 15–25 分钟后掉合规。用 `-KeysDir` 提供，或显式 `-AcceptNoPosture` 接受降级。
 
 ## 部署（三步）
@@ -34,7 +34,8 @@ cd <分发包目录>
 # 1. 身份
 #    已有身份（推荐，Rust-only）：
 powershell -ExecutionPolicy Bypass -File .\provision.ps1 -SkipEnroll
-#    或自注册（需要本机 Duo TPM computer key；浏览器完成企业 SSO）：
+#    或自注册（本机 TPM computer key 缺失时可先用 `tpm-create-key` 自建，
+#    但全新设备仍会在 ACME 阶段被拒——见上文前提；浏览器完成企业 SSO）：
 powershell -ExecutionPolicy Bypass -File .\provision.ps1
 
 # 2. 安装服务（默认 InstallDir/ConfigDir/KeysDir 见下）
@@ -49,6 +50,18 @@ powershell -ExecutionPolicy Bypass -File .\verify.ps1
 默认布局：`InstallDir=C:\Program Files\open-cisco-zta`、`ConfigDir=C:\ProgramData\open-cisco-zta\config`、`KeysDir=C:\ProgramData\open-cisco-zta\keys`、服务名 `ZTNA-Client`、SOCKS5h `127.0.0.1:1080`。
 
 升级时先 `install.ps1 -WhatIf`，确认路径与现有部署一致再加 `-Force` 执行；`-Force` 会停止并重建服务。
+
+## 自建 TPM computer key（可选）
+
+本机没有 `C:\ProgramData\Duo\Keys\privatekey-*` 时，可以让客户端直接创建：
+
+```powershell
+& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' tpm-create-key --sign-test
+```
+
+默认写入 `C:\ProgramData\Duo\Keys`，文件名为 `privatekey-<unix时间戳>` / `publickey-<时间戳>`；用 `--out-dir`、`--suffix`、`--force` 可覆盖。生成的密钥对与 Duo 产物同格式（96 B 私钥 blob、88 B 公钥），`enroll` 会选目录里最旧的 `privatekey-*` 做 DHA 注册。
+
+该密钥只解决 DHA 注册；全新设备的证书签发仍由 ACME 拒绝（`rejectedIdentifier`），不能靠它替代官方登记。实测记录见 `docs/tpm-computer-key.md`。
 
 ## 407（SSO 重认证）
 

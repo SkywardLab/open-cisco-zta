@@ -5,3 +5,4 @@
 0005-proxy-auth-cookies.patch
 0006-http2-retry-redaction.patch
 0007-p1-hardening.patch
+0008-tpm-create-key.patch

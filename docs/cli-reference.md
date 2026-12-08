@@ -172,6 +172,32 @@ open-cisco-zta sync
 
 ---
 
+### 5. `tpm-create-key`
+
+Windows only. Create a TPM-resident ECDSA P-256 key under Duo's deterministic storage primary and write the pair in Duo computer-key format (`privatekey-*` / `publickey-*`). Used to bootstrap DHA device registration on machines that never installed the official client. See [tpm-computer-key.md](tpm-computer-key.md) — DHA accepts the key, but ACME still refuses certificate issuance for a device without an official enrollment.
+
+```bash
+open-cisco-zta tpm-create-key [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--out-dir <PATH>` | Path | `C:\ProgramData\Duo\Keys` | Directory to write `privatekey-<suffix>` / `publickey-<suffix>`. |
+| `--suffix <NAME>` | String | current Unix timestamp | File-name suffix. |
+| `--force` | Flag | `false` | Overwrite existing files. |
+| `--sign-test` | Flag | `false` | Load the new key back into the TPM and sign a test message. |
+
+#### Examples
+
+```powershell
+# Create a key pair and verify it can sign:
+open-cisco-zta tpm-create-key --sign-test
+```
+
+---
+
 ## 🌐 Environment Variables
 
 | Variable | Description |

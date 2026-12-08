@@ -15,6 +15,7 @@ This documentation provides an in-depth reference for architects, developers, se
 | **[CLI Reference](cli-reference.md)** | Full command-line reference for all subcommands (`enroll`, `run`, `status`, `sync`), flags, arguments, and environment variables. |
 | **[Configuration & State Persistence](configuration.md)** | Layout of configuration directories across Linux and Windows, file formats, and JSON schemas. |
 | **[Enrollment & Authentication Deep-Dive](enrollment.md)** | Step-by-step lifecycle of client enrollment: RFC 9449 DPoP, browser SSO cookie capture, Cisco Umbrella device registration, and custom ACME certificate issuance. |
+| **[Self-created TPM Computer Key](tpm-computer-key.md)** | Phase-3 result: the client can create Duo's SSE computer key in the local TPM; DHA accepts it, ACME still rejects certificate issuance for brand-new devices. |
 
 ---
 
