@@ -1,0 +1,50 @@
+From 6285a4794129fd46c2f935ebc1168b83d8237081 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Wed, 9 Dec 2026 06:10:53 +0800
+Subject: [PATCH] chore: drop the throwaway JKT probe from examples/
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`examples/jkt_probe.rs` was a scratch program from the CNG key hunt that got
+committed alongside the two real probes in 738ccab. It does not belong in the
+tree:
+
+  * It hardcodes experiment key names (`zta-forged-enroll-01`) and a local
+    path (`C:/tmp/zta-inject/cng_enroll_pub.pem`) that exists on exactly one
+    machine, so running it anywhere else panics on the unwrap.
+  * Nothing references it — not Cargo.toml, not the docs, not the scripts.
+  * It is not a test: `tests/sse_report_probe.rs` and `tests/tpm_probe.rs`
+    cover the same protocol ground in a form that can be rerun and reasoned
+    about, and those stay.
+
+Deleting it also removes the last place where an internal experiment name was
+baked into the source tree.
+---
+ examples/jkt_probe.rs | 17 -----------------
+ 1 file changed, 17 deletions(-)
+ delete mode 100644 examples/jkt_probe.rs
+
+diff --git a/examples/jkt_probe.rs b/examples/jkt_probe.rs
+deleted file mode 100644
+index b120622..0000000
+--- a/examples/jkt_probe.rs
++++ /dev/null
+@@ -1,17 +0,0 @@
+-use open_cisco_zta::crypto::dpop::DpopSigner;
+-fn main() {
+-    for name in ["zta-forged-enroll-01", "16c9a2962d8528cca8700dfdeb68ed613cfe4874"] {
+-        match DpopSigner::from_cng(name) {
+-            Ok(s) => println!("CNG {name} -> jkt={}", s.jkt()),
+-            Err(e) => println!("CNG {name} -> ERR {e}"),
+-        }
+-    }
+-    for p in ["C:/tmp/zta-inject/cng_enroll_pub.pem"] {
+-        let pem = std::fs::read_to_string(p).unwrap();
+-        match DpopSigner::from_pem(&pem) {
+-            Ok(s) => println!("PEM {p} -> jkt={}", s.jkt()),
+-            Err(e) => println!("PEM {p} -> ERR {e}"),
+-        }
+-    }
+-    println!("target dha_pub_key_hash = Xy5OBfeBQTo0wv-9GB4_Y4maKBsvlYUVmVOG3PEG42M");
+-}
