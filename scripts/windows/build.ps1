@@ -10,6 +10,7 @@ param(
     [string]$OutDir = 'C:\build\dist',
     [string]$GitExe = 'C:\src\tools\mingit\cmd\git.exe',
     [string]$CargoExe = (Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'),
+    [string]$NssmPath = 'C:\src\tools\nssm\nssm.exe',
     [string]$Features = 'vendored-openssl',
     [switch]$SkipTests,
     [switch]$KeepWorkDir
@@ -34,6 +35,7 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
 
 if (-not (Test-Path -LiteralPath $GitExe)) { Fail "git not found: $GitExe" }
 if (-not (Test-Path -LiteralPath $CargoExe)) { Fail "cargo not found: $CargoExe" }
+if (-not (Test-Path -LiteralPath $NssmPath)) { Fail "nssm not found: $NssmPath (download nssm 2.24 and place nssm.exe there, or pass -NssmPath)" }
 if (-not (Test-Path -LiteralPath $seriesFile)) { Fail "patch series not found: $seriesFile" }
 
 if (-not $KeepWorkDir -and (Test-Path -LiteralPath $WorkDir)) {
@@ -135,6 +137,30 @@ $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $stage = Join-Path $OutDir "open-cisco-zta-0.2.4-win-r1-$stamp"
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'open-cisco-zta.exe') -Force
+Copy-Item -LiteralPath $NssmPath -Destination (Join-Path $stage 'nssm.exe') -Force
+
+# The deployment scripts and the runbook travel with the binary, so the stage
+# directory can be copied to a target machine and installed without a repo
+# checkout. install.ps1/verify.ps1 resolve their own siblings via $PSScriptRoot.
+$deployDir = Join-Path $repoRoot 'packaging\windows'
+foreach ($name in @('install.ps1', 'verify.ps1', 'uninstall.ps1', 'test-auth-watch.ps1', 'provision.ps1', 'DEPLOY.md')) {
+    $src = Join-Path $deployDir $name
+    if (-not (Test-Path -LiteralPath $src)) { Fail "Deployment file missing: $src" }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $stage $name) -Force
+}
+
+$payloadFiles = @(
+    'open-cisco-zta.exe', 'nssm.exe',
+    'install.ps1', 'verify.ps1', 'uninstall.ps1', 'test-auth-watch.ps1', 'provision.ps1', 'DEPLOY.md'
+)
+$payloadHashes = foreach ($name in $payloadFiles) {
+    $p = Join-Path $stage $name
+    [ordered]@{
+        name = $name
+        size = (Get-Item -LiteralPath $p).Length
+        sha256 = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
+    }
+}
 
 $patchHashes = foreach ($name in $patches) {
     $p = Join-Path $patchesDir $name
@@ -148,6 +174,7 @@ $manifest = [ordered]@{
     upstream_tag = $UpstreamTag
     upstream_commit = $actualCommit
     patch_series = @($patchHashes)
+    payload = @($payloadHashes)
     features = $Features
     rustc = $rustcVersion
     cargo = $cargoVersion
@@ -160,8 +187,10 @@ $manifest = [ordered]@{
     }
 }
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.json') -Encoding UTF8
-(Get-FileHash -LiteralPath (Join-Path $stage 'open-cisco-zta.exe') -Algorithm SHA256).Hash |
-    Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ASCII
+$sumLines = foreach ($entry in $payloadHashes) {
+    '{0}  {1}' -f $entry.sha256, $entry.name
+}
+$sumLines | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ASCII
 
 Write-Host ''
 Write-Host "BUILD OK"

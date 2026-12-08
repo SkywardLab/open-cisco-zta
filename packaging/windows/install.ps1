@@ -85,6 +85,24 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
     return $output
 }
 
+# Get-FileHash honours the common -WhatIf parameter and returns nothing under a
+# dry run, which used to crash the preflight. Hash through .NET instead so
+# `-WhatIf` stays read-only and still validates the payload.
+function Get-Sha256Hex([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+    return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
 function Get-NssmValue([string]$NssmExe, [string]$Key) {
     $raw = & $NssmExe get $ServiceName $Key 2>&1 | Out-String
     return ($raw -replace "`0", '').Trim()
@@ -151,7 +169,7 @@ foreach ($p in @($payloadExe, $payloadNssm, $payloadInfo, $payloadSums)) {
     if (-not (Test-Path -LiteralPath $p)) { Fail "Required payload file missing: $p" }
 }
 
-$actualHash = (Get-FileHash -LiteralPath $payloadExe -Algorithm SHA256).Hash.ToUpperInvariant()
+$actualHash = (Get-Sha256Hex $payloadExe).ToUpperInvariant()
 $actualSize = (Get-Item -LiteralPath $payloadExe).Length
 
 try {
@@ -190,15 +208,46 @@ $enroll = Join-Path $ConfigDir 'enrollment.json'
 if (-not (Test-Path -LiteralPath $enroll)) {
     Fail "enrollment.json not found at $enroll. Enroll this machine first; this installer never starts SSO."
 }
-$leaf = @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
-    Where-Object { $_.Subject -like '*ztna:deviceid*' })
-if ($leaf.Count -eq 0) {
-    Fail 'No ZTNA device leaf certificate found in LocalMachine\My. Restore or enroll identity first.'
+try {
+    $enrollState = Get-Content -LiteralPath $enroll -Raw | ConvertFrom-Json
+} catch {
+    Fail "enrollment.json is not valid JSON: $($_.Exception.Message)"
 }
-$intermediate = @(Get-ChildItem Cert:\LocalMachine\CA -ErrorAction SilentlyContinue |
-    Where-Object { $_.Subject -like '*ZTNA Sub CA*' })
-if ($intermediate.Count -eq 0) {
-    Fail 'No ZTNA intermediate CA found in LocalMachine\CA. Restore identity material first.'
+# Two identity back ends are supported:
+#   windows-store : official client / TPM, certificates live in the machine store
+#   pem           : Rust `enroll`, certificates live next to enrollment.json
+# A target machine that never installed the official client only has the PEM
+# form, so the store check must not be unconditional.
+$certSource = [string]$enrollState.cert_source
+if ($certSource -eq 'windows-store') {
+    $leaf = @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
+        Where-Object { $_.Subject -like '*ztna:deviceid*' })
+    if ($leaf.Count -eq 0) {
+        Fail 'No ZTNA device leaf certificate found in LocalMachine\My. Restore or enroll identity first.'
+    }
+    $intermediate = @(Get-ChildItem Cert:\LocalMachine\CA -ErrorAction SilentlyContinue |
+        Where-Object { $_.Subject -like '*ZTNA Sub CA*' })
+    if ($intermediate.Count -eq 0) {
+        Fail 'No ZTNA intermediate CA found in LocalMachine\CA. Restore identity material first.'
+    }
+} else {
+    $pemCert = Join-Path $ConfigDir 'client_cert.pem'
+    $pemKey = Join-Path $ConfigDir 'client_key.pem'
+    foreach ($p in @($pemCert, $pemKey)) {
+        if (-not (Test-Path -LiteralPath $p)) {
+            Fail "PEM identity file missing: $p. Run provision.ps1, or restore the identity material."
+        }
+    }
+    $pemText = Get-Content -LiteralPath $pemCert -Raw
+    $chainCount = [regex]::Matches($pemText, '-----BEGIN CERTIFICATE-----').Count
+    if ($chainCount -eq 0) { Fail "No certificate found in $pemCert." }
+    if ($chainCount -lt 2) {
+        Write-Warning "client_cert.pem has only the leaf certificate; ConfigSync usually needs the issuing intermediate in the same PEM."
+    }
+    if ((Get-Content -LiteralPath $pemKey -Raw) -notmatch 'PRIVATE KEY') {
+        Fail "client_key.pem does not look like a PEM private key: $pemKey"
+    }
+    Write-Host "Identity    : PEM ($chainCount certificate(s) in client_cert.pem)"
 }
 
 $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
