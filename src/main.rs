@@ -4,6 +4,7 @@ use open_cisco_zta::config::ConfigManager;
 use open_cisco_zta::control::{ConfigSync, SyncResult};
 use open_cisco_zta::crypto::inspect_certificate;
 use open_cisco_zta::dataplane::mux::Http2MuxTransport;
+use open_cisco_zta::dataplane::proxy_auth;
 use open_cisco_zta::dataplane::router::RouteMatcher;
 use open_cisco_zta::dataplane::socks5::Socks5Server;
 use open_cisco_zta::net::{DnsServer, FakeIpPool, SystemRouteManager, TunDevice};
@@ -112,6 +113,24 @@ enum Commands {
         )]
         allow_root: bool,
     },
+
+    #[command(about = "Store the AUTHCODE_SSO_JWT token used for Cisco ZTNA proxy SSO re-authentication")]
+    Auth {
+        #[arg(long, help = "Read the token from this file instead of prompting")]
+        token_file: Option<PathBuf>,
+    },
+
+    #[command(about = "Re-authenticate the ZTNA proxy via browser SSO: opens a dedicated browser, captures AUTHCODE_SSO_JWT, exchanges it over mTLS, and stores the session token")]
+    Reauth {
+        #[arg(long, default_value_t = 600, help = "Seconds to wait for the browser SSO to finish")]
+        timeout: u64,
+
+        #[arg(long, help = "Skip the browser and paste the cookie manually")]
+        no_browser: bool,
+
+        #[arg(long, help = "Read the SSO cookie from this file instead of the browser")]
+        token_file: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -128,6 +147,9 @@ async fn main() -> Result<()> {
     } else {
         ConfigManager::new()
     };
+
+    proxy_auth::init(config_mgr.base_dir());
+    open_cisco_zta::dataplane::proxy_cookies::init(config_mgr.base_dir());
 
     // Non-blocking update check:
     // 1. Read existing cached release version (instant disk read).
@@ -166,6 +188,12 @@ async fn main() -> Result<()> {
             os_profile,
             allow_root,
         } => cmd_enroll(&config_mgr, token, os_profile, allow_root).await,
+        Commands::Auth { token_file } => cmd_auth(&config_mgr, token_file).await,
+        Commands::Reauth {
+            timeout,
+            no_browser,
+            token_file,
+        } => cmd_reauth(&config_mgr, timeout, no_browser, token_file).await,
     };
 
     // Allow a brief window (up to 400ms) for background update task to finish saving cache if pending
@@ -407,6 +435,11 @@ async fn cmd_run(
             open_cisco_zta::control::update_check::GITHUB_REPO
         );
     }
+
+    // Spawn background SSO token watcher: any AUTHCODE_SSO_JWT cookie pasted
+    // into proxy_auth_token_inbox.txt is exchanged (mTLS) and stored
+    // automatically, so re-authentication after a 407 needs no manual command.
+    spawn_auth_watch(mgr);
 
     // Spawn periodic 24-hour update checker task for long-running daemon
     let update_base_dir = mgr.base_dir().to_path_buf();
@@ -876,4 +909,217 @@ async fn cmd_enroll(
     println!("  sudo open-cisco-zta run\n");
 
     Ok(())
+}
+
+/// Resolve a pasted SSO callback cookie (or a plain session token) into the
+/// final session token and persist it to `proxy_auth_token`.
+///
+/// The callback cookie is an alg=none JWT whose payload carries
+/// `authorization_code`; that code must be exchanged at the challenge's
+/// tokenurl using the device mTLS certificate. A plain session token
+/// (already a 3-segment JWT without `authorization_code`) is stored as-is.
+async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<String> {
+    let token = raw.trim().trim_matches('"').trim().to_string();
+    let dir = mgr.base_dir().to_path_buf();
+
+    let effective = if let Some(payload) = proxy_auth::decode_jwt_payload(&token) {
+        if let Some(code) = payload.get("authorization_code").and_then(|v| v.as_str()) {
+            let (host, path, callback) = proxy_auth::stored_token_endpoint();
+            tracing::info!(
+                "Detected authorization_code cookie; exchanging at https://{host}{path} (mTLS device identity)..."
+            );
+            let enrollment_id = mgr
+                .load_enrollment()
+                .map(|e| e.ztna_device_id)
+                .unwrap_or_default();
+            let cert_path = mgr.cert_path();
+            let key_path = mgr.key_path();
+            let access = proxy_auth::exchange_auth_code(
+                code,
+                &host,
+                &path,
+                &callback,
+                if enrollment_id.is_empty() {
+                    "00000000-0000-0000-0000-000000000000"
+                } else {
+                    &enrollment_id
+                },
+                Some(cert_path.as_path()),
+                Some(key_path.as_path()),
+            )
+            .await?;
+            tracing::info!(
+                "[+] Exchange succeeded, session token ({} chars)",
+                access.len()
+            );
+            access
+        } else {
+            token
+        }
+    } else {
+        token
+    };
+
+    let segments = effective.split('.').count();
+    if segments < 2 {
+        anyhow::bail!(
+            "Token does not look like a JWT ({} chars, {} segments)",
+            effective.len(),
+            segments
+        );
+    }
+    let path = dir.join(proxy_auth::TOKEN_FILE);
+    std::fs::write(&path, format!("{}\n", effective))?;
+    // Immediately make the running client pick it up.
+    proxy_auth::reload_from_disk();
+    Ok(effective)
+}
+
+/// Background task: poll an "inbox" file for pasted AUTHCODE_SSO_JWT cookies.
+/// When a fresh cookie appears, exchange it (mTLS) and store the session token,
+/// then archive the inbox file so it is not processed twice. This removes the
+/// need to manually run `auth` on every 407.
+fn spawn_auth_watch(mgr: &ConfigManager) {
+    let dir = mgr.base_dir().to_path_buf();
+    let inbox = dir.join("proxy_auth_token_inbox.txt");
+    let last_sig = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+        loop {
+            interval.tick().await;
+            let Ok(raw) = std::fs::read_to_string(&inbox) else {
+                continue;
+            };
+            let content = raw.trim();
+            if content.is_empty() {
+                continue;
+            }
+            let sig = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                content.hash(&mut h);
+                format!("{:016x}:{}", h.finish(), content.len())
+            };
+            if *last_sig.lock().unwrap() == sig {
+                continue;
+            }
+            tracing::info!(
+                "auth-watch: new SSO cookie in inbox ({} chars), exchanging...",
+                content.len()
+            );
+            let mgr = ConfigManager::with_dir(dir.clone());
+            match exchange_cookie_and_store(&mgr, content).await {
+                Ok(token) => {
+                    tracing::info!(
+                        "auth-watch: token refreshed ({} chars), proxy SSO will use it on next request",
+                        token.len()
+                    );
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let archived = dir.join(format!("proxy_auth_token_inbox.txt.done-{stamp}"));
+                    let _ = std::fs::rename(&inbox, &archived);
+                    *last_sig.lock().unwrap() = String::new();
+                }
+                Err(e) => {
+                    tracing::warn!("auth-watch: exchange failed, will retry: {:#}", e);
+                    *last_sig.lock().unwrap() = sig;
+                }
+            }
+        }
+    });
+}
+
+async fn cmd_auth(mgr: &ConfigManager, token_file: Option<PathBuf>) -> Result<()> {
+    use std::io::{self, Write as _};
+
+    let dir = mgr.base_dir().to_path_buf();
+    let reauth_path = dir.join(proxy_auth::REAUTH_URL_FILE);
+    if let Ok(url) = std::fs::read_to_string(&reauth_path) {
+        println!("SSO re-authentication URL:");
+        println!("  {}", url.trim());
+        println!("Open it, finish the corporate login, then copy the AUTHCODE_SSO_JWT cookie.\n");
+    } else {
+        println!("No 407 challenge recorded yet; run `run --proxy-only` once to obtain one.\n");
+    }
+
+    let raw = if let Some(path) = token_file {
+        std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read token file {}", path.display()))?
+    } else {
+        print!("Paste the 'AUTHCODE_SSO_JWT' token here: ");
+        io::stdout().flush()?;
+        let mut buf = String::new();
+        io::stdin().read_line(&mut buf)?;
+        buf
+    };
+
+    let effective = exchange_cookie_and_store(mgr, &raw).await?;
+    println!(
+        "[+] Stored proxy SSO token ({} chars) at {}",
+        effective.len(),
+        dir.join(proxy_auth::TOKEN_FILE).display()
+    );
+    println!("    The running client reloads it on the next request.");
+    Ok(())
+}
+
+async fn cmd_reauth(
+    mgr: &ConfigManager,
+    timeout: u64,
+    no_browser: bool,
+    token_file: Option<PathBuf>,
+) -> Result<()> {
+    if let Some(path) = token_file {
+        return cmd_auth(mgr, Some(path)).await;
+    }
+    if no_browser {
+        return cmd_auth(mgr, None).await;
+    }
+
+    use open_cisco_zta::control::cdp;
+
+    let dir = mgr.base_dir().to_path_buf();
+    let url_path = dir.join(proxy_auth::REAUTH_URL_FILE);
+    let url = match std::fs::read_to_string(&url_path) {
+        Ok(u) if !u.trim().is_empty() => u.trim().to_string(),
+        _ => anyhow::bail!(
+            "No 407 challenge recorded yet at {}. Trigger one through the proxy, or run `reauth --no-browser`.",
+            url_path.display()
+        ),
+    };
+
+    println!("Opening a dedicated browser profile for Cisco SSO...");
+    println!("Complete the login in that window; the cookie is captured automatically.");
+    let mut session = cdp::BrowserSession::launch(&url)?;
+    let captured = session
+        .wait_for_cookie(
+            cdp::DEFAULT_COOKIE,
+            std::time::Duration::from_secs(timeout),
+        )
+        .await;
+    let profile = session.profile.clone();
+    session.shutdown().await;
+    drop(session);
+
+    match captured {
+        Ok(Some(cookie)) => {
+            let token = exchange_cookie_and_store(mgr, &cookie).await?;
+            println!(
+                "[+] Re-authentication complete: stored {} chars at {}",
+                token.len(),
+                dir.join(proxy_auth::TOKEN_FILE).display()
+            );
+            return Ok(());
+        }
+        Ok(None) => eprintln!(
+            "WARN: timed out after {timeout}s waiting for {}; falling back to manual paste.",
+            cdp::DEFAULT_COOKIE
+        ),
+        Err(e) => eprintln!("WARN: browser capture failed ({e:#}); falling back to manual paste."),
+    }
+    tracing::debug!("browser profile kept at {}", profile.display());
+
+    cmd_auth(mgr, None).await
 }

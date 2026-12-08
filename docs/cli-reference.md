@@ -172,6 +172,64 @@ open-cisco-zta sync
 
 ---
 
+### 5. `auth`
+
+Store the `AUTHCODE_SSO_JWT` cookie used for Cisco ZTNA proxy SSO re-authentication. If the cookie payload carries an `authorization_code` claim, the client exchanges it at the token endpoint recorded from the last `407 Proxy Authentication Required` response, using the device mTLS identity, and stores the resulting session token in the configuration directory. A plain session token is stored as-is. The running daemon reloads the token on the next proxy request.
+
+```bash
+open-cisco-zta auth [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--token-file <PATH>` | Path | *None* | Read the cookie from this file instead of prompting on stdin. |
+| `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
+
+#### Examples
+
+```bash
+# Print the recorded SSO URL and paste the AUTHCODE_SSO_JWT cookie:
+open-cisco-zta auth
+
+# Read the cookie from a file (for scripts):
+open-cisco-zta auth --token-file ./cookie.txt
+```
+
+---
+
+### 6. `reauth`
+
+Re-authenticate the ZTNA proxy after a `407 Proxy Authentication Required`. Opens a dedicated Chromium-family browser profile at the URL recorded from the last 407, waits for the `AUTHCODE_SSO_JWT` cookie to carry an `authorization_code` claim, exchanges it over the device mTLS identity, and writes the session token where the running client picks it up within seconds.
+
+The browser profile is persistent (`<config-dir>/browser`), so the IdP session usually survives and later logins skip the password form. If no Chromium-family browser is available or capture times out, the command falls back to manual paste (same as `auth`).
+
+```bash
+open-cisco-zta reauth [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--timeout <SECONDS>` | Integer | `600` | How long to wait for the browser SSO to finish. |
+| `--no-browser` | Flag | `false` | Skip the browser and paste the cookie manually (same as `auth`). |
+| `--token-file <PATH>` | Path | *None* | Read the cookie from a file instead of the browser. |
+| `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
+
+#### Examples
+
+```bash
+# Preferred: complete SSO in the window that opens:
+open-cisco-zta reauth
+
+# Fallback: print the URL and paste the cookie:
+open-cisco-zta reauth --no-browser
+```
+
+---
+
 ## 🌐 Environment Variables
 
 | Variable | Description |

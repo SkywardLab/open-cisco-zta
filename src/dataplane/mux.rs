@@ -445,6 +445,14 @@ impl Http2MuxTransport {
 
         let mut headers = HeaderMap::new();
         self.flow_provider.append_headers(&flow_info, &mut headers);
+        crate::dataplane::proxy_auth::apply(&mut headers);
+        // Echo proxy-issued cookies (e.g. `posture-cookie`) back to the proxy,
+        // mirroring the official client's HttpCookieStore behavior.
+        if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.proxy_host) {
+            if let Ok(v) = http::HeaderValue::from_str(&cookie) {
+                headers.insert(http::header::COOKIE, v);
+            }
+        }
         (host_str, port_num, headers)
     }
 
@@ -545,6 +553,7 @@ impl Http2MuxTransport {
             };
 
             let status = response.status();
+            crate::dataplane::proxy_cookies::capture(&self.proxy_host, response.headers());
             tracing::info!("{} response status for {}: {}", proto_label, authority, status);
 
             if status == http::StatusCode::OK {
@@ -567,6 +576,7 @@ impl Http2MuxTransport {
                     authority
                 );
             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                crate::dataplane::proxy_auth::handle_challenge(response.headers());
                 bail!(
                     "HTTP/2 {} proxy authentication required (407) for {}",
                     proto_label,
