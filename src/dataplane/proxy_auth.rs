@@ -392,6 +392,9 @@ pub fn handle_challenge(headers: &HeaderMap) {
     if current().is_some() {
         tracing::warn!("  current token was rejected or expired");
     }
+    // Hand the browser leg to the logged-on user session; the supervisor
+    // de-duplicates bursts and backs off on failure (ZTA_AUTO_REAUTH=0 opts out).
+    crate::control::auto_reauth::note_407();
 }
 
 pub const CHALLENGE_FILE: &str = "proxy_auth_challenge.txt";

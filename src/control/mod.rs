@@ -1,3 +1,4 @@
+pub mod auto_reauth;
 pub mod browser;
 #[cfg(target_os = "windows")]
 pub mod cdp;

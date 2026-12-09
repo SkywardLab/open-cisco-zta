@@ -277,6 +277,7 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
 | :--- | :--- |
 | `ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
 | `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
+| `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
 | `CI` | When set to `1` or `true`, automatically disables release update checks. |
 | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
 | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |

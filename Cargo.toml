@@ -86,7 +86,17 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls-pki-types = "1"
 webpki-roots = "1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+# RemoteDesktop/Environment/Threading back the zero-touch re-auth hand-off:
+# the LocalSystem service has no desktop, so `reauth` must be launched into the
+# logged-on user's session with `WTSQueryUserToken` + `CreateProcessAsUserW`.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Environment",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 tun = { version = "0.6", features = ["async"] }

@@ -164,9 +164,12 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过�
 
 注意：Windows 自带 curl 8.22 的 `--socks5-hostname` 参数**不生效**（会走直连导致误判"连不上"），测 ZTNA 代理必须用 `-x socks5h://127.0.0.1:1080`。
 
-### 自动刷新（推荐，auth-watch）
+### 自动刷新（推荐，auth-watch + auto-reauth）
 
-新 exe（2026-12-07 编译，`--features vendored-openssl`）在 `run` 模式下 spawn 后台 `auth-watch`，每 3s 轮询配置目录下的 `proxy_auth_token_inbox.txt`：
+r1 起有两层自动机制：
+
+- **auto-reauth**（`src/control/auto_reauth.rs`，默认开，`ZTA_AUTO_REAUTH=0` 关闭）：数据面收到 407 后自己去重、退避（5/10/20/30 分钟），并用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把 `open-cisco-zta.exe reauth --timeout 300` 投递到已登录用户会话执行。服务本身在 session 0 没有桌面，所以浏览器这一步必须在用户会话里跑；持久化 profile 里的 IdP 会话通常能让它静默完成，需要 MFA 时会在用户桌面弹出登录页。
+- **auth-watch**：`run` 模式下 spawn 的后台任务，每 3s 轮询配置目录下的 `proxy_auth_token_inbox.txt`，用于手工兜底：
 
 1. 浏览器打开 `proxy_reauth_url.txt` 里的地址，完成企业 SSO 登录，等跳到 `login.ztna.sse.cisco.com/callback`。
 2. 从浏览器 Cookie 复制 `AUTHCODE_SSO_JWT` 的值，**原样写入** `C:\ProgramData\open-cisco-zta\config\proxy_auth_token_inbox.txt`（ASCII、无换行也行）。

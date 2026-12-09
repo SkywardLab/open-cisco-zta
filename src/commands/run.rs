@@ -118,6 +118,10 @@ pub(crate) async fn cmd_run(
     // automatically, so re-authentication after a 407 needs no manual command.
     super::auth::spawn_auth_watch(mgr);
 
+    // Zero-touch re-auth: on a 407, hand `reauth` to the interactive user
+    // session (the service itself runs in session 0 with no desktop).
+    open_cisco_zta::control::auto_reauth::spawn(mgr.base_dir().to_path_buf());
+
     // Spawn certificate expiry monitor: warns inside the renewal window and
     // (opt-in via ZTA_AUTO_RENEW=1) generates a renewal candidate. It never
     // replaces the live windows-store identity silently.
