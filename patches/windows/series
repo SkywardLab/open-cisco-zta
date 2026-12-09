@@ -20,3 +20,4 @@
 0020-auto-reauth.patch
 0021-session-selection.patch
 0022-proactive-refresh.patch
+0023-drop-dead-code.patch
