@@ -3,6 +3,9 @@ use std::collections::BTreeSet;
 
 /// Checks if `enroll` is mistakenly being run with root/sudo privileges.
 pub fn check_enroll_privileges(allow_root: bool) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = allow_root;
+
     #[cfg(target_os = "linux")]
     {
         let is_root = unsafe { libc::geteuid() == 0 };

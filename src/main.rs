@@ -80,7 +80,7 @@ enum Commands {
             long = "os-profile",
             alias = "spoof-os",
             value_enum,
-            help = "Override OS profile / posture spoofing (auto, linux, windows). Defaults to enrollment profile"
+            help = "Override OS profile / posture (auto, linux, windows, macos). Defaults to enrollment profile"
         )]
         os_profile: Option<OsProfile>,
 
@@ -102,7 +102,7 @@ enum Commands {
             alias = "spoof-os",
             value_enum,
             default_value = "auto",
-            help = "OS profile / posture spoofing (auto, linux, windows)"
+            help = "OS profile / posture (auto, linux, windows, macos)"
         )]
         os_profile: OsProfile,
 
@@ -516,6 +516,9 @@ async fn cmd_run(
 
     let cert_path = Some(mgr.cert_path());
     let key_path = Some(mgr.key_path());
+
+    // Resume proxy cookies (posture-cookie) across restarts.
+    open_cisco_zta::dataplane::proxy_cookies::init(mgr.base_dir());
 
     let mux = Arc::new(Http2MuxTransport::new(
         proxy_host,

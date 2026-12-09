@@ -216,8 +216,8 @@ open-cisco-zta.exe enroll
 > Browser-based SSO authentication opens your desktop browser (Edge, Chrome, Brave) to capture the login cookie. Running under `sudo` will cause browser launch failures (sandbox/display permissions) and leave configuration files owned by root.
 > *(If you need to enroll as root on a headless server, use `sudo open-cisco-zta enroll --allow-root`)*.
 
-#### OS Profile & Posture Spoofing (`--os-profile`)
-If your organization requires a Linux machine or enforces specific OS posture rules, you can spoof your client OS profile:
+#### OS Profile & Posture (`--os-profile`)
+If your organization requires a specific client OS or enforces OS posture rules, select the profile that matches the device you are enrolling:
 
 ```bash
 # Spoof as an authorized Linux client (Ubuntu 22.04 LTS, linux-x86_64):
@@ -225,7 +225,15 @@ open-cisco-zta enroll --os-profile linux
 
 # Or explicitly as Windows:
 open-cisco-zta enroll --os-profile windows
+
+# Native macOS posture (also the `auto` default when enrolled on macOS):
+open-cisco-zta enroll --os-profile macos
 ```
+
+On macOS the issued mTLS identity is additionally sealed into your login Keychain
+(`open-cisco-zta` items) and `run` prefers it over the PEM files. Set
+`ZTA_MACOS_KEYCHAIN=0` to disable this, or `ZTA_MACOS_KEYCHAIN_LABEL` to keep
+multiple enrollments separate.
 
 *(If you already have an SSO JWT token, pass it directly: `open-cisco-zta enroll --token <jwt>`)*.
 

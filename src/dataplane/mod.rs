@@ -1,5 +1,6 @@
 pub mod masque;
 pub mod mux;
+pub mod proxy_cookies;
 pub mod relay;
 pub mod router;
 pub mod socks5;

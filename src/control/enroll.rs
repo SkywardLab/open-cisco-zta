@@ -464,6 +464,16 @@ impl EnrollmentService {
         fs::write(&cert_file, cert_chain_pem.as_bytes())
             .with_context(|| format!("Failed to write certificate chain to {:?}", cert_file))?;
 
+        #[cfg(target_os = "macos")]
+        {
+            if crate::crypto::keychain::enabled() {
+                match crate::crypto::keychain::store(&cert_chain_pem, &priv_key_pem) {
+                    Ok(()) => tracing::info!("Stored client identity in macOS Keychain"),
+                    Err(e) => tracing::warn!("Could not store identity in macOS Keychain: {:?}", e),
+                }
+            }
+        }
+
         println!("  [+] Successfully issued genuine Cisco client mTLS certificate!");
         tracing::info!("Saved genuine client certificate chain to {:?}", cert_file);
         tracing::info!("Saved client private key to {:?}", key_file);

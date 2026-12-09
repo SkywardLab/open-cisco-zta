@@ -445,6 +445,13 @@ impl Http2MuxTransport {
 
         let mut headers = HeaderMap::new();
         self.flow_provider.append_headers(&flow_info, &mut headers);
+        // Echo proxy-issued cookies (notably `posture-cookie`) so the server
+        // keeps associating this device/session with its posture verdict.
+        if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.proxy_host) {
+            if let Ok(value) = http::HeaderValue::from_str(&cookie) {
+                headers.insert(http::header::COOKIE, value);
+            }
+        }
         (host_str, port_num, headers)
     }
 
@@ -545,6 +552,7 @@ impl Http2MuxTransport {
             };
 
             let status = response.status();
+            crate::dataplane::proxy_cookies::capture(&self.proxy_host, response.headers());
             tracing::info!("{} response status for {}: {}", proto_label, authority, status);
 
             if status == http::StatusCode::OK {
