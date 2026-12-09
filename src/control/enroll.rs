@@ -69,7 +69,9 @@ impl EnrollmentService {
             Some(&body_bytes),
         )?;
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?;
         let resp = client
             .post(&self.bootstrap_url)
             .header(CONTENT_TYPE, "application/json")
@@ -218,13 +220,11 @@ impl EnrollmentService {
             .await?;
 
         let status = resp.status();
-        let text = resp.text().await?;
-
         if !status.is_success() {
-            tracing::error!("Device registration failed with status {}: {}", status, text);
-            bail!("Device registration rejected with HTTP {}: {}", status, text);
+            bail!("Device registration rejected (HTTP {})", status.as_u16());
         }
 
+        let text = resp.text().await?;
         let body: serde_json::Value = serde_json::from_str(&text)
             .unwrap_or(serde_json::Value::Null);
 
@@ -287,15 +287,18 @@ impl EnrollmentService {
             .timeout(std::time::Duration::from_secs(20))
             .build()?;
 
+        let request_id = uuid::Uuid::new_v4();
         let resp = client
             .post(dha_reg_url)
             .header(AUTHORIZATION, &auth_header)
             .header("Dpop", &dpop_proof)
             .header(CONTENT_TYPE, "application/json")
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
+            .header("x-request-id", request_id.to_string())
             .body(body_bytes)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("DHA registration request failed (x-request-id: {request_id})"))?;
 
         let status = resp.status();
         let jwt_type = resp
@@ -304,15 +307,36 @@ impl EnrollmentService {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let text = resp.text().await?;
+        let text = resp.text().await.map_err(reqwest::Error::without_url).with_context(|| {
+            format!("Could not read DHA registration response (HTTP {}, x-request-id: {request_id})", status.as_u16())
+        })?;
 
+        let result = Self::process_dha_response(status, request_id, &jwt_type, &text)?;
+        tracing::info!("DHA registration succeeded");
+        Ok(result)
+    }
+
+    fn process_dha_response(
+        status: reqwest::StatusCode,
+        request_id: uuid::Uuid,
+        jwt_type: &str,
+        text: &str,
+    ) -> Result<(String, SsoClaims)> {
+        let http = status.as_u16();
         if !status.is_success() {
-            tracing::error!("DHA registration failed with status {}: {}", status, text);
-            bail!("DHA registration rejected with HTTP {}: {}", status, text);
+            // Report the known rejection category without echoing the reply.
+            let category = if text.contains("unsupported OS") { ": unsupported OS" } else { "" };
+            bail!("DHA registration rejected (HTTP {http}, x-request-id: {request_id}){category}");
         }
+        if jwt_type.trim().eq_ignore_ascii_case("dha-enroll-init-jwt") {
+            bail!("DHA enrollment is not complete (HTTP {http}, x-request-id: {request_id}; initialization response). Use your organization's supported device health enrollment workflow.");
+        }
+        Self::parse_dha_token(text).map_err(|_| {
+            anyhow::anyhow!("Invalid DHA enrollment token response (HTTP {http}, x-request-id: {request_id})")
+        })
+    }
 
-        tracing::info!("DHA registration succeeded (SSE-Enroll-JWT-Type: {})", jwt_type);
-
+    fn parse_dha_token(text: &str) -> Result<(String, SsoClaims)> {
         let trimmed = text.trim().trim_matches('"');
         let dha_jwt = if trimmed.starts_with("eyJ") {
             trimmed.to_string()
@@ -444,6 +468,127 @@ impl EnrollmentService {
         tracing::info!("Saved genuine client certificate chain to {:?}", cert_file);
         tracing::info!("Saved client private key to {:?}", key_file);
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dha_rejections_include_request_id_and_category_without_the_body() {
+        let request_id = uuid::Uuid::new_v4();
+        for (body, category) in [
+            (
+                r#"{"message":"unsupported OS from client","detail":"private-fixture"}"#,
+                ": unsupported OS",
+            ),
+            ("private-fixture", ""),
+        ] {
+            let error = EnrollmentService::process_dha_response(
+                reqwest::StatusCode::BAD_REQUEST, request_id, "", body,
+            ).expect_err("HTTP 400 must not advance to certificate issuance");
+            assert_eq!(error.to_string(), format!(
+                "DHA registration rejected (HTTP 400, x-request-id: {request_id}){category}"
+            ));
+            assert!(!format!("{error:?}").contains("private-fixture"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dha_http_initialization_error_reports_the_sent_request_id() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        const TOKEN: &str = "eyJ0eXAiOiJKV1QifQ.e30.synthetic-test-fixture";
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/dha", listener.local_addr()?);
+        let fixture = async {
+            let (stream, _) = listener.accept().await?;
+            let mut stream = BufReader::new(stream);
+            let mut request_id = None;
+            let mut content_length = None;
+            loop {
+                let mut line = String::new();
+                anyhow::ensure!(stream.read_line(&mut line).await? > 0, "truncated HTTP request");
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("x-request-id") {
+                        request_id = Some(uuid::Uuid::parse_str(value.trim())?);
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        content_length = Some(value.trim().parse::<usize>()?);
+                    }
+                }
+            }
+            let request_id = request_id.context("missing x-request-id")?;
+            let mut body = vec![0; content_length.context("missing Content-Length")?];
+            stream.read_exact(&mut body).await?;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nSSE-Enroll-JWT-Type: dha-enroll-init-jwt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TOKEN}",
+                TOKEN.len()
+            );
+            stream.write_all(response.as_bytes()).await?;
+            Ok::<_, anyhow::Error>(request_id)
+        };
+
+        let service = EnrollmentService::new();
+        let dpop = DpopSigner::new_random();
+        let registration = service.register_dha(
+            &url,
+            "synthetic-sso-token",
+            "synthetic-dr-token",
+            &dpop,
+            crate::plugins::OsProfile::Auto,
+        );
+        let (sent_id, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fixture, registration)
+        })
+        .await?;
+        let sent_id = sent_id?;
+        let error = result.expect_err("initialization must not yield an ACME token");
+        let message = format!("{error:#}");
+        assert!(message.contains("DHA enrollment is not complete"));
+        assert!(message.contains(&format!("HTTP 200, x-request-id: {sent_id}")));
+        assert!(!message.contains(TOKEN));
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_dha_registration_does_not_produce_an_acme_token() {
+        let token = concat!("eyJhbGciOiJub25lIn0", ".e30.", "synthetic-test-fixture");
+        let request_id = uuid::Uuid::new_v4();
+        let err = EnrollmentService::process_dha_response(
+            reqwest::StatusCode::OK, request_id, "dha-enroll-init-jwt", token,
+        ).expect_err("an init response must not advance to certificate issuance");
+        let message = format!("{err:?}");
+        assert!(message.contains("DHA enrollment is not complete"));
+        assert!(message.contains(&format!("HTTP 200, x-request-id: {request_id}")));
+        assert!(!message.contains(token));
+    }
+
+    #[test]
+    fn malformed_dha_response_does_not_echo_token_content() {
+        let request_id = uuid::Uuid::new_v4();
+        let err = EnrollmentService::process_dha_response(
+            reqwest::StatusCode::OK, request_id, "dha-enroll-done-jwt", "private-fixture",
+        ).expect_err("malformed token must not advance to certificate issuance");
+        let message = format!("{err:?}");
+        assert!(message.contains(&format!("Invalid DHA enrollment token response (HTTP 200, x-request-id: {request_id})")));
+        assert!(!message.contains("private-fixture"));
+    }
+
+    #[test]
+    fn completed_and_unlabeled_dha_responses_still_parse() -> Result<()> {
+        let token = concat!("eyJhbGciOiJub25lIn0", ".e30.", "synthetic-test-fixture");
+        for jwt_type in ["dha-enroll-done-jwt", ""] {
+            let (parsed, _) = EnrollmentService::process_dha_response(
+                reqwest::StatusCode::OK, uuid::Uuid::new_v4(), jwt_type, token,
+            )?;
+            assert_eq!(parsed, token);
+        }
         Ok(())
     }
 }

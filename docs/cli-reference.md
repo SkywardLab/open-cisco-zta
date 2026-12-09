@@ -59,7 +59,7 @@ sudo open-cisco-zta enroll --allow-root
 
 ### 2. `run`
 
-Run the ZTNA client daemon. Depending on privileges and flags, this starts a full-system Linux or Windows TUN interface with Split-DNS, or a local userspace SOCKS5h proxy server.
+Run the ZTNA client daemon. Depending on privileges and flags, this starts a full-system Linux or Windows TUN interface with Split-DNS, or a local userspace SOCKS5h proxy server. On macOS only the userspace SOCKS5h proxy server is available; `run` automatically falls back to proxy mode even if `--proxy-only` is omitted.
 
 ```bash
 open-cisco-zta run [OPTIONS]
@@ -93,6 +93,9 @@ open-cisco-zta.exe run
 
 # Windows unprivileged SOCKS5h proxy mode:
 open-cisco-zta.exe run --proxy-only
+
+# macOS (SOCKS5h proxy only; no root needed):
+open-cisco-zta run --proxy-only
 
 # Custom SOCKS5 and DNS listen ports:
 open-cisco-zta run --proxy-only --socks-addr 127.0.0.1:8080 --dns-addr 127.0.0.1:5353

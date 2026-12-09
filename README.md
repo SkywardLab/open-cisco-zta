@@ -2,7 +2,7 @@
 
 **open-cisco-zta** is an open-source, high-performance alternative client for **Cisco Secure Access ZTNA (Zero Trust Network Access)** written in **Rust**. It runs as a standalone userspace binary without requiring proprietary background daemons, kernel extensions, or heavy agents.
 
-It natively supports both **Linux** and **Windows**, complete with **OS Posture Spoofing** capabilities.
+It natively supports **Linux** and **Windows**, complete with **OS Posture Spoofing** capabilities. On **macOS**, only unprivileged **SOCKS5h proxy** mode (`--proxy-only`) is available. Building on macOS does not establish that standalone enrollment works with your Cisco Secure Access tenant.
 
 ---
 
@@ -27,7 +27,7 @@ This project is an independent, clean-room open-source implementation and is **n
      ```powershell
      open-cisco-zta.exe run
      ```
-   - **Unprivileged Windows or Linux (SOCKS5h proxy on `127.0.0.1:1080`):**
+   - **Unprivileged Windows, Linux, or macOS (SOCKS5h proxy on `127.0.0.1:1080`, the only mode on macOS):**
      ```bash
      open-cisco-zta run --proxy-only
      ```
@@ -36,7 +36,7 @@ This project is an independent, clean-room open-source implementation and is **n
 
 ## 🚀 Key Features
 
-- **Userspace Cross-Platform Data Plane:** Full transparent tunneling via a virtual TUN interface on Linux and Windows (`netstack-smoltcp`, Wintun on Windows), or an unprivileged local SOCKS5h proxy server on Windows and Linux without kernel extensions or root privileges.
+- **Userspace Cross-Platform Data Plane:** Full transparent tunneling via a virtual TUN interface on Linux and Windows (`netstack-smoltcp`, Wintun on Windows), or an unprivileged local SOCKS5h proxy server on Linux, Windows, and macOS.
 - **High-Performance HTTP/2 & MASQUE Multiplexing:** Multiplexes TCP connections (`CONNECT`) and UDP datagrams (RFC 9298 MASQUE Extended `CONNECT-UDP`) over mTLS directly to Cisco Secure Access cloud proxies.
 - **End-to-End OS Posture Spoofing:** Emulates authorized Linux or Windows client posture across all protocol stages (device registration, DHA posture, policy sync, and data plane stream headers).
 - **Embedded Fake-IP DNS Engine:** Instant local resolution of corporate domains in `198.18.0.0/15` with zero internal hostname leakage and automatic IPv6 timeout suppression.
@@ -174,6 +174,15 @@ cargo build --release --features vendored-openssl
 ```
 The compiled executable will be at `.\target\release\open-cisco-zta.exe`.
 
+### Building on macOS
+```bash
+brew install openssl pkg-config
+git clone https://github.com/LittleCrabby/open-cisco-zta.git
+cd open-cisco-zta
+cargo build --release
+```
+The compiled binary will be at `./target/release/open-cisco-zta`. macOS builds run in `--proxy-only` mode.
+
 ### Running Unit Tests
 ```bash
 cargo test
@@ -226,16 +235,18 @@ open-cisco-zta enroll --os-profile windows
 
 ### 2. Running the Client (`run`)
 
-#### Option A: Native Windows & Linux Unprivileged Mode (SOCKS5h)
+#### Option A: Native Windows, Linux & macOS Unprivileged Mode (SOCKS5h)
 
-On Windows or Linux without root/Administrator privileges:
+On Windows, Linux, or macOS without root/Administrator privileges:
 ```bash
-# On Linux (non-root):
+# On Linux or macOS (non-root):
 open-cisco-zta run --proxy-only
 
 # On Windows (non-elevated):
 open-cisco-zta.exe run --proxy-only
 ```
+
+> On macOS, `--proxy-only` is the only supported mode; `run` automatically falls back to it.
 
 This starts the high-performance local SOCKS5h proxy server on `socks5h://127.0.0.1:1080` (and Fake-IP DNS resolver on `127.0.0.1:1053`).
 

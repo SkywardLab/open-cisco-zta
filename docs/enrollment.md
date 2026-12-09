@@ -133,7 +133,7 @@ The client registers its hardware identity with Cisco Umbrella:
    ```
 5. **Dual-Token DPoP Proof:**
    The `Dpop` proof embeds `elb_ath` (hash of `sso_jwt`), `dr_ath` (hash of `dr_jwt`), and `body_hash`.
-6. The server responds with `DHA_ENROLL_DONE_JWT`. This JWT contains the authoritative ACME identity URIs and serves as the bearer token to satisfy the ACME challenge.
+6. A completed enrollment returns `DHA_ENROLL_DONE_JWT`, which contains the authoritative ACME identity URIs and serves as the bearer token for the ACME challenge. If the response explicitly identifies itself as `dha-enroll-init-jwt`, device health enrollment is incomplete. The client stops before ACME; use your organization's supported Cisco Secure Client and Duo workflow.
 
 ---
 

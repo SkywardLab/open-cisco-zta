@@ -86,7 +86,7 @@ pub fn check_conflicting_cisco_agents(force: bool) -> Result<()> {
         return Ok(());
     }
 
-    let mut detected = BTreeSet::new();
+    let mut detected: BTreeSet<String> = BTreeSet::new();
 
     // 1. Linux service & process checks
     #[cfg(target_os = "linux")]

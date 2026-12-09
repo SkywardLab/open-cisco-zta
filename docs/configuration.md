@@ -14,6 +14,7 @@ This document explains the configuration directory layout, file formats, and sta
 | **Linux (via `sudo`)** | `/home/<SUDO_USER>/.config/open-cisco-zta/` |
 | **Linux (Root / System Service)** | `/root/.config/open-cisco-zta/` *(unless overridden)* |
 | **Windows** | `%APPDATA%\open-cisco-zta\` (e.g., `C:\Users\<User>\AppData\Roaming\open-cisco-zta\`) |
+| **macOS (Normal user)** | `~/.config/open-cisco-zta/` (`$HOME/.config/open-cisco-zta/`) |
 
 ---
 
@@ -25,7 +26,7 @@ When resolving the configuration directory path, [`ConfigManager::default_dir()`
 2. **Environment Variable (`OPEN_CISCO_ZTA_CONFIG_DIR`)**: Checked if no CLI flag is provided. Useful for persistent terminal sessions, automated scripts, and systemd service units.
 3. **Windows Environment Variables**: Checks `%APPDATA%\open-cisco-zta`, followed by `%USERPROFILE%\.config\open-cisco-zta`.
 4. **Linux `sudo` Invocation (`SUDO_USER`)**: When running under `sudo` on Linux, the daemon inspects the `SUDO_USER` variable and resolves that user's home directory via `libc::getpwnam_r` (`/home/<SUDO_USER>/.config/open-cisco-zta`). This ensures an unprivileged `open-cisco-zta enroll` works seamlessly with `sudo open-cisco-zta run`.
-5. **Standard User Fallback (`HOME`)**: Resolves `$HOME/.config/open-cisco-zta` (defaulting to `/root/.config/open-cisco-zta` when run directly as root without `SUDO_USER`).
+5. **Standard User Fallback (`HOME`)**: Resolves `$HOME/.config/open-cisco-zta` (defaulting to `/root/.config/open-cisco-zta` when run directly as root without `SUDO_USER`). This is also the path used on macOS.
 
 ---
 
@@ -35,18 +36,18 @@ You can customize or relocate the configuration directory using one of three app
 
 #### 1. Command-Line Option (`-c` / `--config-dir`)
 
-Pass the `-c` or `--config-dir` argument directly to any subcommand (`enroll`, `run`, `status`, `sync`). This option takes the highest precedence:
+Pass `-c` or `--config-dir` before the subcommand (`enroll`, `run`, `status`, `sync`). This option takes the highest precedence:
 
 ```bash
 # Enroll using a custom path:
-open-cisco-zta enroll --config-dir /var/lib/open-cisco-zta
+open-cisco-zta --config-dir /var/lib/open-cisco-zta enroll
 
 # Run the tunnel daemon pointing to that directory:
-sudo open-cisco-zta run -c /var/lib/open-cisco-zta
+sudo open-cisco-zta -c /var/lib/open-cisco-zta run
 
 # Inspect status or trigger a manual policy sync:
-open-cisco-zta status -c /var/lib/open-cisco-zta
-open-cisco-zta sync -c /var/lib/open-cisco-zta
+open-cisco-zta -c /var/lib/open-cisco-zta status
+open-cisco-zta -c /var/lib/open-cisco-zta sync
 ```
 
 #### 2. Environment Variable (`OPEN_CISCO_ZTA_CONFIG_DIR`)
