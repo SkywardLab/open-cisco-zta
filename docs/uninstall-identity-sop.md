@@ -169,6 +169,7 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过�
 r1 起有两层自动机制：
 
 - **auto-reauth**（`src/control/auto_reauth.rs`，默认开，`ZTA_AUTO_REAUTH=0` 关闭）：数据面收到 407 后自己去重、退避（5/10/20/30 分钟），并用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把 `open-cisco-zta.exe reauth --timeout 300` 投递到已登录用户会话执行。服务本身在 session 0 没有桌面，所以浏览器这一步必须在用户会话里跑；持久化 profile 里的 IdP 会话通常能让它静默完成，需要 MFA 时会在用户桌面弹出登录页。
+- **proactive refresh**（默认每 15 分钟，`ZTA_PROACTIVE_REAUTH_MINS` 改分钟数，`0` 关闭）：token 的 JWT `exp` 是一年后、实际撤销由 `policy-based` 触发，无法按 exp 预判。因此成功认证后按固定周期主动静默跑一次 reauth，把 token 在 407 之前换掉，避免用户撞到那一次失败请求。407 仍会立即触发、优先级高于该定时器；刷新失败沿用同一退避链。日志里主动刷新记为 `proactive token refresh`，与 407 触发区分。
 - **auth-watch**：`run` 模式下 spawn 的后台任务，每 3s 轮询配置目录下的 `proxy_auth_token_inbox.txt`，用于手工兜底：
 
 1. 浏览器打开 `proxy_reauth_url.txt` 里的地址，完成企业 SSO 登录，等跳到 `login.ztna.sse.cisco.com/callback`。

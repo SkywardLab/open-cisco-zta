@@ -14,7 +14,10 @@
 //! * one attempt per 407 burst (`BASE_INTERVAL`), never parallel;
 //! * failures back off 5m → 10m → 20m → 30m and keep retrying on their own,
 //!   because the pending demand survives a failed attempt;
-//! * `ZTA_AUTO_REAUTH=0` restores the old manual-only behaviour.
+//! * after every success a proactive refresh is scheduled, so the token is
+//!   renewed before the next 407 instead of only reacting to it;
+//! * `ZTA_AUTO_REAUTH=0` restores the old manual-only behaviour, and
+//!   `ZTA_PROACTIVE_REAUTH_MINS=0` disables just the proactive timer.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,6 +34,8 @@ const CHILD_TIMEOUT_SECS: u64 = 300;
 const CHILD_WAIT: Duration = Duration::from_secs(CHILD_TIMEOUT_SECS + 120);
 /// How long an idle supervisor sleeps when there is no pending demand.
 const IDLE_POLL: Duration = Duration::from_secs(3600);
+/// Default gap between proactive refreshes when the token is healthy.
+const PROACTIVE_DEFAULT: Duration = Duration::from_secs(15 * 60);
 
 fn notify() -> &'static tokio::sync::Notify {
     static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
@@ -53,6 +58,7 @@ pub(crate) struct ReauthGate {
     demand: bool,
     failures: u32,
     next_allowed: Option<Instant>,
+    next_proactive: Option<Instant>,
 }
 
 impl ReauthGate {
@@ -61,27 +67,69 @@ impl ReauthGate {
         self.demand = true;
     }
 
-    /// How long the supervisor should sleep before looking again.
-    pub(crate) fn wait(&self, now: Instant) -> Duration {
+    fn proactive_due(&self, now: Instant) -> bool {
+        self.next_proactive.is_some_and(|at| at <= now)
+    }
+
+    fn demand_wait(&self, now: Instant) -> Duration {
         if !self.demand {
             return IDLE_POLL;
         }
-        match self.next_allowed {
-            Some(at) if at > now => at - now,
-            _ => Duration::ZERO,
+        self.next_allowed
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    /// How long the supervisor should sleep before looking again: whichever
+    /// comes first, the backoffeded demand or the proactive refresh timer.
+    pub(crate) fn wait(&self, now: Instant) -> Duration {
+        let proactive = self
+            .next_proactive
+            .map_or(IDLE_POLL, |at| at.saturating_duration_since(now));
+        self.demand_wait(now).min(proactive)
+    }
+
+    /// True when an attempt is due right now, either from a 407 or from the
+    /// proactive timer.
+    pub(crate) fn ready(&self, now: Instant) -> bool {
+        if self.demand {
+            self.demand_wait(now).is_zero()
+        } else {
+            self.proactive_due(now)
         }
     }
 
-    /// True when an attempt is due right now.
-    pub(crate) fn ready(&self, now: Instant) -> bool {
-        self.demand && self.wait(now).is_zero()
+    /// Consume the due trigger before an attempt. Returns true when this is a
+    /// proactive refresh (no 407 involved) so the caller can log it honestly.
+    /// Demand is set so a failed proactive attempt still gets retried.
+    pub(crate) fn begin_attempt(&mut self, now: Instant) -> bool {
+        let proactive = self.proactive_due(now);
+        if proactive {
+            self.next_proactive = None;
+        }
+        self.demand = true;
+        proactive
     }
 
-    /// The proxy accepted the refreshed token: clear demand and stay quiet.
+    /// The proxy accepted the refreshed token: clear demand and schedule the
+    /// next proactive refresh.
     pub(crate) fn on_success(&mut self, now: Instant) {
+        self.on_success_with(now, PROACTIVE_DEFAULT);
+    }
+
+    pub(crate) fn on_success_with(&mut self, now: Instant, interval: Duration) {
         self.demand = false;
         self.failures = 0;
         self.next_allowed = Some(now + BASE_INTERVAL);
+        self.schedule_proactive(now, interval);
+    }
+
+    /// Arm only the proactive timer, leaving demand/backoff untouched.
+    pub(crate) fn schedule_proactive(&mut self, now: Instant, interval: Duration) {
+        self.next_proactive = if interval.is_zero() {
+            None
+        } else {
+            Some(now + interval)
+        };
     }
 
     /// The attempt failed: keep demand and schedule the next try.
@@ -96,6 +144,18 @@ impl ReauthGate {
 
     pub(crate) fn failures(&self) -> u32 {
         self.failures
+    }
+}
+
+/// Proactive refresh interval from `ZTA_PROACTIVE_REAUTH_MINS`. Zero disables
+/// it; unparseable values fall back to the 15-minute default.
+fn proactive_interval() -> Duration {
+    match std::env::var("ZTA_PROACTIVE_REAUTH_MINS") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(mins) => Duration::from_secs(mins.saturating_mul(60)),
+            Err(_) => PROACTIVE_DEFAULT,
+        },
+        Err(_) => PROACTIVE_DEFAULT,
     }
 }
 
@@ -140,7 +200,9 @@ pub fn spawn(base_dir: PathBuf) {
         return;
     }
     tokio::spawn(async move {
+        let interval = proactive_interval();
         let mut gate = ReauthGate::default();
+        gate.schedule_proactive(Instant::now(), interval);
         loop {
             let wait = gate.wait(Instant::now());
             tokio::select! {
@@ -151,15 +213,27 @@ pub fn spawn(base_dir: PathBuf) {
                 continue;
             }
 
-            tracing::warn!(
-                "407 detected: handing SSO re-auth to the interactive user session \
-                 (attempt {})",
-                gate.failures() + 1
-            );
+            let proactive = gate.begin_attempt(Instant::now());
+            if proactive {
+                tracing::info!(
+                    "proactive token refresh: handing SSO re-auth to the interactive \
+                     user session (attempt {})",
+                    gate.failures() + 1
+                );
+            } else {
+                tracing::warn!(
+                    "407 detected: handing SSO re-auth to the interactive user session \
+                     (attempt {})",
+                    gate.failures() + 1
+                );
+            }
             match run_once(&base_dir).await {
                 Ok(()) => {
-                    gate.on_success(Instant::now());
-                    tracing::info!("auto re-auth finished; the proxy token was reloaded");
+                    gate.on_success_with(Instant::now(), interval);
+                    tracing::info!(
+                        "auto re-auth finished; the proxy token was reloaded{}",
+                        if proactive { " (proactive)" } else { "" }
+                    );
                 }
                 Err(e) => {
                     gate.on_failure(Instant::now());
@@ -537,5 +611,51 @@ mod tests {
             vec![3, 7]
         );
         assert!(order_candidates(&[], &[], u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn proactive_fires_at_interval_and_reschedules() {
+        let now = Instant::now();
+        let mut gate = ReauthGate::default();
+        gate.schedule_proactive(now, PROACTIVE_DEFAULT);
+        assert!(!gate.ready(now));
+        assert_eq!(gate.wait(now), PROACTIVE_DEFAULT);
+        let due = now + PROACTIVE_DEFAULT;
+        assert!(gate.ready(due));
+        assert!(gate.begin_attempt(due)); // reported as proactive, not a 407
+        gate.on_success_with(due, PROACTIVE_DEFAULT);
+        assert!(!gate.ready(due));
+        assert!(gate.ready(due + PROACTIVE_DEFAULT));
+    }
+
+    #[test]
+    fn demand_takes_priority_over_proactive_timer() {
+        let now = Instant::now();
+        let mut gate = ReauthGate::default();
+        gate.schedule_proactive(now, PROACTIVE_DEFAULT);
+        gate.note_demand();
+        assert!(gate.ready(now)); // 407 wins; no waiting for the timer
+        assert!(!gate.begin_attempt(now)); // not reported as proactive
+    }
+
+    #[test]
+    fn zero_interval_disables_proactive_refresh() {
+        let now = Instant::now();
+        let mut gate = ReauthGate::default();
+        gate.schedule_proactive(now, Duration::ZERO);
+        assert_eq!(gate.wait(now), IDLE_POLL);
+        assert!(!gate.ready(now + PROACTIVE_DEFAULT * 4));
+    }
+
+    #[test]
+    fn failed_proactive_refresh_retries_with_backoff() {
+        let now = Instant::now();
+        let mut gate = ReauthGate::default();
+        gate.schedule_proactive(now, PROACTIVE_DEFAULT);
+        let due = now + PROACTIVE_DEFAULT;
+        assert!(gate.begin_attempt(due));
+        gate.on_failure(due);
+        assert!(!gate.ready(due));
+        assert!(gate.ready(due + BACKOFF_START));
     }
 }
