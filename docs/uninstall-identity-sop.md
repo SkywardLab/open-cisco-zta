@@ -169,6 +169,7 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过�
 r1 起有两层自动机制：
 
 - **auto-reauth**（`src/control/auto_reauth.rs`，默认开，`ZTA_AUTO_REAUTH=0` 关闭）：数据面收到 407 后自己去重、退避（5/10/20/30 分钟），并用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把 `open-cisco-zta.exe reauth --timeout 300` 投递到已登录用户会话执行。服务本身在 session 0 没有桌面，所以浏览器这一步必须在用户会话里跑；持久化 profile 里的 IdP 会话通常能让它静默完成，需要 MFA 时会在用户桌面弹出登录页。
+- **hold + replay**（`src/dataplane/mux.rs`，`ZTA_REPLAY_HOLD_SECS` 控制挂起时长，默认 90s）：收到 407 时不再立即把用户的 CONNECT 打断，而是把这次请求挂住，等 auto-reauth 换到新 token 后**用新 token 自动重放同一请求**——成功后用户根本感知不到发生过 407。仅当 `ZTA_AUTO_REAUTH` 开启、且还有重试预算时生效；挂起超时或无交互会话才如实报错。`ZTA_REPLAY_HOLD_SECS=0` 回到旧的"立即失败"行为。每次重试的请求头都从当前 token 重建，所以重放一定带的是刷新后的 `Proxy-Authorization`。
 - **exp-based refresh**（提前量默认 5 分钟，`ZTA_REAUTH_MARGIN_MINS` 改分钟数）：成功认证后读取新 token 的 JWT `exp`，在 `exp - 提前量` 的时刻排一次静默 reauth，按 token 自身寿命走，不用固定周期。注意 Cisco 当前下发的 token `exp` 约一年后（如 2027-12-09），但实际撤销由 `data.reauth-trigger=policy-based` 提前触发、与 exp 无关，因此近期基本还是靠 407 驱动刷新；exp 定时器主要覆盖长寿命 token。没有可读 `exp` 的 token 保持纯被动（仅 407）。407 始终立即触发、优先级高于 exp 定时器；失败沿用同一退避链。日志里到期刷新记为 `token reached exp`，与 `407 detected` 区分。
 - **auth-watch**：`run` 模式下 spawn 的后台任务，每 3s 轮询配置目录下的 `proxy_auth_token_inbox.txt`，用于手工兜底：
 

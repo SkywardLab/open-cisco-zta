@@ -262,6 +262,42 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
 
 ---
 
+### 7. `token-grant`
+
+Diagnostic experiment (Windows only). Sends a token request to the ZTNA token endpoint over the device mTLS identity with a **grant type you choose**, and prints the HTTP status plus the endpoint's answer. It never stores or uses the returned token.
+
+Why it exists: the normal exchange is `authorization_code`, which needs a browser leg to produce the code. If the endpoint also honoured `client_credentials` for the device certificate, renewal would no longer depend on a `407` at all. This command answers that question in one run instead of by speculation.
+
+```bash
+open-cisco-zta token-grant [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--grant <TYPE>` | String | `client_credentials` | OAuth2 `grant_type` to attempt. |
+| `--code <VALUE>` | String | *None* | Required when `--grant authorization_code`. |
+| `--host <HOST>` | String | from the stored 407 challenge | Token endpoint host override. |
+| `--path <PATH>` | String | from the stored 407 challenge | Token endpoint path override. |
+
+#### Reading the result
+
+| Answer | Meaning |
+| :--- | :--- |
+| `200` with `access_token` | Browser-free renewal is possible; a `407` need not be the trigger. |
+| `400 unsupported_grant_type` | That grant is closed; keep `407`/`authorization_code`. |
+| `400 invalid_grant` / `invalid_client` | The grant exists but rejects a device-only request. |
+| TLS handshake failure | The identity/certificate path is broken (check `status`). |
+
+#### Example
+
+```powershell
+open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" token-grant --grant client_credentials
+```
+
+---
+
 ## 🌐 Environment Variables
 
 > **Naming (r1+)**: every runtime knob is `ZTA_*`. The earlier
@@ -279,6 +315,7 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
 | `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
 | `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
 | `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the token's JWT `exp` at which a refresh fires (default `5`). After each successful auth the next refresh is scheduled from that token's own `exp` minus this margin — no fixed interval. Cisco tokens carry `exp` ~1 year out but are revoked early via `reauth-trigger: policy-based`, so in practice most renewals are still driven by a `407`; the exp timer mainly covers long-lived tokens. A token without a readable `exp` stays strictly reactive. |
+| `ZTA_REPLAY_HOLD_SECS` | How long a request that hit a proxy `407` is held while the auto-reauth supervisor fetches a fresh token, after which the same request is replayed transparently (default `90`, covering the observed full browser re-auth). `0` disables holding — the request fails immediately as in older builds. Only effective when `ZTA_AUTO_REAUTH` is on. |
 | `CI` | When set to `1` or `true`, automatically disables release update checks. |
 | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
 | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |

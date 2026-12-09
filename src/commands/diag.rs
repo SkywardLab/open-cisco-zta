@@ -288,3 +288,77 @@ pub(crate) async fn cmd_import_official(
     println!("       open-cisco-zta status | sync | run\n");
     Ok(())
 }
+
+/// Probe the ZTNA token endpoint with an arbitrary OAuth2 grant over the device
+/// mTLS identity.
+///
+/// Purpose: decide whether silent token renewal can bypass the `407` round-trip.
+/// The production exchange uses `authorization_code`, which needs a browser to
+/// produce the code. `client_credentials` would not. This command just prints
+/// what the endpoint answers — it never stores or uses the returned token.
+pub(crate) async fn cmd_token_grant(
+    mgr: &ConfigManager,
+    grant: &str,
+    code: Option<&str>,
+    host: Option<&str>,
+    path: Option<&str>,
+) -> Result<()> {
+    use open_cisco_zta::dataplane::proxy_auth;
+
+    let (default_host, default_path, callback) = proxy_auth::stored_token_endpoint();
+    let host = host.unwrap_or(&default_host);
+    let path = path.unwrap_or(&default_path);
+    let enrollment = mgr
+        .load_enrollment()
+        .map(|e| e.ztna_device_id)
+        .unwrap_or_default();
+    let enrollment = if enrollment.is_empty() {
+        "00000000-0000-0000-0000-000000000000".to_string()
+    } else {
+        enrollment
+    };
+
+    println!("=== Token grant probe (read-only) ===");
+    println!("  Endpoint   : https://{}{}", host, path);
+    println!("  Grant      : {}", grant);
+    println!("  Enrollment : {}", enrollment);
+    println!("  Transport  : mTLS via the Windows CNG (TPM) device identity");
+    println!();
+
+    if grant == "authorization_code" && code.is_none() {
+        anyhow::bail!("--grant authorization_code needs --code <value>");
+    }
+
+    let (status, body) = proxy_auth::probe_grant(
+        host,
+        path,
+        &enrollment,
+        grant,
+        code,
+        code.map(|_| callback.as_str()),
+    )
+    .await?;
+
+    println!("  HTTP status: {}", status);
+    if status == 200 && body.contains("access_token") {
+        // Never echo a live token: report field names only.
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+            if let Some(obj) = json.as_object() {
+                let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                println!("  Body fields: {}", keys.join(","));
+            }
+        }
+        println!();
+        println!("[+] The endpoint minted a token for this grant.");
+        println!("    => browser-free renewal is possible; 407 need not be the trigger.");
+    } else {
+        // Error documents are short and the exact `error` code is the whole point
+        // (unsupported_grant_type / invalid_grant / invalid_client / ...).
+        println!("  Body       : {}", body.trim());
+        println!();
+        println!("[!] No access_token returned for this grant.");
+        println!("    => this grant is not a usable browser-free renewal path.");
+    }
+    Ok(())
+}

@@ -59,6 +59,55 @@ pub fn apply(headers: &mut HeaderMap) {
     }
 }
 
+/// True when `current` is a usable token that differs from the one the proxy
+/// just rejected — i.e. a refresh has landed and a replay is worth trying.
+pub(crate) fn refreshed(current: Option<&str>, rejected: Option<&str>) -> bool {
+    matches!(current, Some(t) if !t.is_empty() && Some(t) != rejected)
+}
+
+/// Poll `read` every `interval` until it yields a token different from
+/// `rejected`, or `timeout` elapses. Returns true when a fresh token appeared.
+///
+/// Kept generic over `read` so the loop is unit-tested without touching the
+/// real token file or the global state.
+pub(crate) async fn wait_for_refresh<F>(
+    mut read: F,
+    rejected: Option<String>,
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+) -> bool
+where
+    F: FnMut() -> Option<String>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if refreshed(read().as_deref(), rejected.as_deref()) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// Hold the caller until the on-disk token changes from `rejected`, re-reading
+/// the token file on every poll. Used by the data plane to replay a `407`ed
+/// request once the supervisor has refreshed the token, so the user sees no
+/// failure. Returns true on a fresh token, false on timeout.
+pub async fn hold_until_refreshed(rejected: Option<String>, timeout: std::time::Duration) -> bool {
+    wait_for_refresh(
+        || {
+            reload_from_disk();
+            current()
+        },
+        rejected,
+        timeout,
+        std::time::Duration::from_millis(500),
+    )
+    .await
+}
+
 fn challenge_field<'a>(challenge: &'a str, key: &str) -> Option<&'a str> {
     challenge.split(',').find_map(|part| {
         let p = part.trim();
@@ -290,6 +339,94 @@ pub async fn exchange_auth_code(
     Ok(access)
 }
 
+/// Build the form body for a token request. Pure so the shape can be asserted
+/// without a network round-trip.
+pub(crate) fn grant_body(
+    grant_type: &str,
+    code: Option<&str>,
+    redirect_uri: Option<&str>,
+) -> String {
+    let mut body = format!("grant_type={}&client_id=ztna", urlencode(grant_type));
+    if let Some(c) = code {
+        body.push_str(&format!("&code={}", urlencode(c)));
+    }
+    if let Some(r) = redirect_uri {
+        body.push_str(&format!("&redirect_uri={}", urlencode(r)));
+    }
+    body
+}
+
+/// Diagnostic: POST an arbitrary `grant_type` to the token endpoint over the
+/// device mTLS identity and return `(status, body)`.
+///
+/// **Read-only experiment, not a production path.** The production flow always
+/// uses `authorization_code`, which needs a browser leg. This exists to answer
+/// one question: can the endpoint mint a token from the device certificate
+/// alone (`client_credentials`)? If it can, silent renewal stops depending on
+/// a `407` at all. If it answers `unsupported_grant_type` / `400`, that door is
+/// closed and `407` stays the only reliable trigger.
+pub async fn probe_grant(
+    host: &str,
+    path: &str,
+    enrollment_id: &str,
+    grant_type: &str,
+    code: Option<&str>,
+    redirect_uri: Option<&str>,
+) -> Result<(u16, String)> {
+    use std::time::Duration;
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+    let body_str = grant_body(grant_type, code, redirect_uri);
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let host_owned = host.to_string();
+    let path_owned = path.to_string();
+    let enrollment = enrollment_id.to_string();
+
+    let response_bytes = tokio::time::timeout(PROBE_TIMEOUT, async move {
+        let tcp = tokio::net::TcpStream::connect((host_owned.as_str(), 443))
+            .await
+            .with_context(|| format!("Failed to connect to {host_owned}:443"))?;
+        let _ = tcp.set_nodelay(true);
+        #[cfg(target_os = "windows")]
+        {
+            let header_block = format!(
+                "POST {} HTTP/1.1\r\n\
+                 Host: {}\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\n\
+                 Content-Length: {}\r\n\
+                 Accept: application/json\r\n\
+                 x-request-id: {}\r\n\
+                 x-zta-enrollment-id: {}\r\n\
+                 Connection: close\r\n\r\n",
+                path_owned,
+                host_owned,
+                body_str.len(),
+                request_id,
+                enrollment
+            );
+            let mut tls =
+                crate::crypto::rustls_cng::connect(&host_owned, tcp, b"http/1.1").await?;
+            tls.write_all(header_block.as_bytes()).await?;
+            tls.write_all(body_str.as_bytes()).await?;
+            tls.flush().await?;
+            let mut buf = Vec::new();
+            tls.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, anyhow::Error>(buf)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (&path_owned, &host_owned, &body_str, &request_id, &enrollment);
+            anyhow::bail!("token grant probe requires the Windows CNG identity path")
+        }
+    })
+    .await
+    .context("Timed out during token grant probe")??;
+
+    let parsed = parse_http1(&response_bytes)?;
+    Ok((parsed.status, parsed.body))
+}
+
 struct RawHttp1 {
     status: u16,
     content_type: Option<String>,
@@ -434,11 +571,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grant_body_shapes_both_grants() {
+        // client_credentials carries neither a code nor a redirect target.
+        assert_eq!(
+            grant_body("client_credentials", None, None),
+            "grant_type=client_credentials&client_id=ztna"
+        );
+        // authorization_code adds the code and the original callback.
+        assert_eq!(
+            grant_body("authorization_code", Some("a b+c"), Some("https://x/cb")),
+            "grant_type=authorization_code&client_id=ztna&code=a%20b%2Bc&redirect_uri=https%3A%2F%2Fx%2Fcb"
+        );
+    }
+
+    #[test]
     fn parse_http1_extracts_status_and_content_type() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
         let parsed = parse_http1(raw).expect("parse");
         assert_eq!(parsed.status, 200);
         assert_eq!(parsed.content_type.as_deref(), Some("application/json"));
         assert_eq!(parsed.body, "{}");
+    }
+
+    #[test]
+    fn refreshed_only_on_a_new_nonempty_token() {
+        assert!(refreshed(Some("new"), Some("old")));
+        assert!(!refreshed(Some("old"), Some("old")));
+        assert!(!refreshed(Some(""), Some("old")));
+        assert!(!refreshed(None, Some("old")));
+        assert!(refreshed(Some("t"), None));
+    }
+
+    #[tokio::test]
+    async fn wait_for_refresh_returns_when_token_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let read = move || {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            if n >= 2 {
+                Some("new".to_string())
+            } else {
+                Some("old".to_string())
+            }
+        };
+        let ok = wait_for_refresh(
+            read,
+            Some("old".to_string()),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(5),
+        )
+        .await;
+        assert!(ok);
+    }
+
+    #[tokio::test]
+    async fn wait_for_refresh_times_out_without_change() {
+        let read = || Some("old".to_string());
+        let ok = wait_for_refresh(
+            read,
+            Some("old".to_string()),
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        assert!(!ok);
     }
 }

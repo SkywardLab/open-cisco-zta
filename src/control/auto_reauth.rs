@@ -17,6 +17,9 @@
 //! * after every success a refresh is scheduled from the token's own `exp`
 //!   claim (minus a small margin), so renewal tracks the real lifetime rather
 //!   than a fixed wall-clock timer;
+//! * the data plane holds the `407`ed request for a bounded time and replays it
+//!   with the refreshed token (`ZTA_REPLAY_HOLD_SECS`), so a renewal is
+//!   invisible to the user instead of surfacing as a failed connection;
 //! * `ZTA_AUTO_REAUTH=0` restores the old manual-only behaviour.
 //!   `ZTA_REAUTH_MARGIN_MINS` tunes how long before `exp` to refresh; a token
 //!   with no readable `exp` leaves refresh purely reactive.
@@ -186,6 +189,13 @@ fn disabled_by_env() -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Whether the supervisor is active. The data plane consults this before it
+/// holds a `407`ed request to wait for a replay: holding is pointless when
+/// nothing will refresh the token.
+pub fn enabled() -> bool {
+    !disabled_by_env()
 }
 
 /// Order candidate sessions for the user-token hand-off.

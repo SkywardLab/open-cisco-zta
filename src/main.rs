@@ -75,6 +75,21 @@ async fn main() -> Result<()> {
         Commands::PosturePost { device_id } => {
             commands::diag::cmd_posture_post(&config_mgr, device_id.as_deref()).await
         }
+        Commands::TokenGrant {
+            grant,
+            code,
+            host,
+            path,
+        } => {
+            commands::diag::cmd_token_grant(
+                &config_mgr,
+                &grant,
+                code.as_deref(),
+                host.as_deref(),
+                path.as_deref(),
+            )
+            .await
+        }
         Commands::Run {
             proxy_only,
             socks_addr,

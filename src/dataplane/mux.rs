@@ -69,6 +69,21 @@ fn retry_backoff(attempt: usize) -> Duration {
     Duration::from_millis(250u64 << shift)
 }
 
+/// How long a `407`ed request is held while waiting for the supervisor to
+/// land a fresh token, from `ZTA_REPLAY_HOLD_SECS`. Defaults to 90s, which
+/// covers the observed full browser re-auth (~77s); unparseable values fall
+/// back to the default. `0` disables holding (fail fast as before).
+fn replay_hold_timeout() -> Duration {
+    const DEFAULT_SECS: u64 = 90;
+    match std::env::var("ZTA_REPLAY_HOLD_SECS") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => Duration::from_secs(DEFAULT_SECS),
+        },
+        Err(_) => Duration::from_secs(DEFAULT_SECS),
+    }
+}
+
 /// Headers whose values must never reach a log or debug dump.
 const SENSITIVE_HEADERS: &[&str] = &[
     "authorization",
@@ -748,7 +763,39 @@ impl Http2MuxTransport {
                     authority
                 );
             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                // Capture the token the proxy just rejected before the
+                // supervisor overwrites it, then trigger re-auth.
+                let rejected = crate::dataplane::proxy_auth::current();
                 crate::dataplane::proxy_auth::handle_challenge(response.headers());
+                // Hold the user's request instead of failing it: wait for the
+                // supervisor to land a fresh token, then replay on the next
+                // attempt (the request closure rebuilds headers from the new
+                // token). Only worth it when a refresh will actually happen.
+                if crate::control::auto_reauth::enabled() && has_more_attempts {
+                    let hold = replay_hold_timeout();
+                    if !hold.is_zero() {
+                        tracing::warn!(
+                            "HTTP/2 {} for {} got 407; holding the request up to {:?} for a refreshed token, then replaying",
+                            proto_label,
+                            authority,
+                            hold
+                        );
+                        if crate::dataplane::proxy_auth::hold_until_refreshed(rejected, hold).await {
+                            tracing::info!(
+                                "token refreshed after 407; replaying {} for {}",
+                                proto_label,
+                                authority
+                            );
+                            continue;
+                        }
+                        bail!(
+                            "HTTP/2 {} proxy authentication required (407) for {}; no refreshed token within {:?}",
+                            proto_label,
+                            authority,
+                            hold
+                        );
+                    }
+                }
                 bail!(
                     "HTTP/2 {} proxy authentication required (407) for {}",
                     proto_label,
@@ -772,10 +819,12 @@ impl Http2MuxTransport {
         authority: &str,
         src_addr: Option<SocketAddr>,
     ) -> Result<H2TunnelStream> {
-        let (_, _, headers) = self.build_flow_headers(authority, 443, src_addr);
         tracing::info!("Sending HTTP/2 CONNECT to authority {}", authority);
 
         self.open_h2_stream(authority, "CONNECT", || {
+            // Rebuild headers per attempt so a replay after `407` carries the
+            // freshly refreshed `Proxy-Authorization` token.
+            let (_, _, headers) = self.build_flow_headers(authority, 443, src_addr);
             let mut req = Request::builder().method(Method::CONNECT).uri(authority);
             for (k, v) in headers.iter() {
                 req = req.header(k, v);
@@ -810,19 +859,22 @@ impl Http2MuxTransport {
         authority: &str,
         src_addr: Option<SocketAddr>,
     ) -> Result<H2UdpStream> {
-        let (host_str, port_num, headers) = self.build_flow_headers(authority, 53, src_addr);
-        let masque_uri = format!(
-            "https://{}/.well-known/masque/udp/{}/{}/",
-            self.proxy_host, host_str, port_num
-        );
         tracing::info!(
-            "Sending HTTP/2 Extended CONNECT (CONNECT-UDP) for {} via {}",
+            "Sending HTTP/2 Extended CONNECT (CONNECT-UDP) for {} via proxy {}",
             authority,
-            masque_uri
+            self.proxy_host
         );
 
         let stream = self
             .open_h2_stream(authority, "CONNECT-UDP", || {
+                // Rebuild the MASQUE URI and headers per attempt so a replay
+                // after `407` carries the freshly refreshed token.
+                let (host_str, port_num, headers) =
+                    self.build_flow_headers(authority, 53, src_addr);
+                let masque_uri = format!(
+                    "https://{}/.well-known/masque/udp/{}/{}/",
+                    self.proxy_host, host_str, port_num
+                );
                 let mut req = Request::builder()
                     .method(Method::CONNECT)
                     .uri(&masque_uri)

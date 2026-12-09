@@ -145,6 +145,25 @@ pub(crate) enum Commands {
         device_id: Option<String>,
     },
 
+    #[command(about = "Probe the ZTNA token endpoint with an arbitrary OAuth2 grant over the device mTLS identity (read-only experiment: can a token be minted without a browser?)")]
+    TokenGrant {
+        /// OAuth2 grant_type to attempt (e.g. client_credentials)
+        #[arg(long, default_value = "client_credentials")]
+        grant: String,
+
+        /// authorization_code value, required when --grant authorization_code
+        #[arg(long, default_value = None)]
+        code: Option<String>,
+
+        /// Token endpoint host override (default: parsed from the stored 407 challenge)
+        #[arg(long, default_value = None)]
+        host: Option<String>,
+
+        /// Token endpoint path override (default: parsed from the stored 407 challenge)
+        #[arg(long, default_value = None)]
+        path: Option<String>,
+    },
+
     #[command(about = "Run the ZTNA daemon (TUN interface and/or local SOCKS5h proxy)")]
     Run {
         #[arg(
