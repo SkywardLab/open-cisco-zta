@@ -50,3 +50,4 @@
 0050-acme-rejectedidentifier-exclusions.patch
 0051-proxy-auth-form-encode-upn-redaction.patch
 0052-docs-proxy-troubleshooting.patch
+0053-packaging-native-stderr-fatal.patch
