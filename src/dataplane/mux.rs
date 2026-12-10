@@ -1004,7 +1004,12 @@ mod tests {
 
         // Perform a real H2 handshake first, then stop reading from server_io to simulate a post-sleep blackhole
         let handshake_bridge = tokio::spawn(async move {
-            let server = h2::server::handshake(server_io).await.unwrap();
+            // The bridge is aborted once the test is done, which tears the
+            // duplex down; a handshake that loses that race is expected, so
+            // don't unwrap into a spurious panic message.
+            let Ok(server) = h2::server::handshake(server_io).await else {
+                return;
+            };
             // Keep server alive without answering any CONNECT requests (simulating blackhole)
             std::future::pending::<()>().await;
             drop(server);
