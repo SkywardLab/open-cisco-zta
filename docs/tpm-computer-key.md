@@ -61,6 +61,8 @@ open-cisco-zta tpm-create-key --out-dir C:\ProgramData\Duo\Keys --sign-test
 
 任何一项若仍返回 `rejectedIdentifier`，都按服务端签发策略处理，不要替换在用身份或反复创建新设备记录。
 
+> ⚠️ `dev-reg` 不是幂等的：每调用一次都会新建一条 `module_device_id`（实测递增 `…e96ec3` → `…e96ec9` → `…e96ecc` → `…e96ece`）和对应的 `originId`，留下没有证书的服务端设备记录。而 `ConfigSync` 仍用原始证书正常同步，所以问题不易察觉。分阶段排查的完整清单见 [`dha-staged-enrollment.md`](dha-staged-enrollment.md)。
+
 ## 相关文档
 
 - `packaging/windows/DEPLOY.md`——部署前提与 `tpm-create-key` 用法；明确区分"已有身份"与"全新机器"两类目标机。
