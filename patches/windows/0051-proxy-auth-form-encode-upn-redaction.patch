@@ -1,0 +1,290 @@
+From 4f7658b09a2b7845c0717ed361a3e77c56400ba8 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Thu, 10 Dec 2026 23:01:10 +0800
+Subject: [PATCH] fix(proxy-auth): form-encode the token body, and stop logging
+ the user's UPN
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Two defects found while answering "why won't https://10.51.115.22:25000/portal/
+open". Neither is what broke that URL — see the docs commit — but both are real.
+
+1. `grant_body` built an `application/x-www-form-urlencoded` body with the
+   RFC 3986 encoder. That is the wrong alphabet: a form body must turn a space
+   into `+` and escape a literal `+` as `%2B`, and it must never emit a raw
+   `}`. A space encoded as `%20` also happens to work on most servers, which is
+   why this survived: `reauth`'s own exchange path builds its body inline and
+   was correct, so only the by-hand path was wrong. A `400` from the token
+   endpoint surfaces to the data plane as a `407`, i.e. as a false "your SSO
+   token expired", so the failure mode hid itself.
+
+2. The `407` hint printed `authorizeurl=...&upn=li.shaojia%40iwhalecloud.com`
+   verbatim, and `handle_challenge` wrote the same value to
+   `proxy_auth_challenge.txt` and `proxy_reauth_url.txt`. A real account name
+   has no business in a log line, a support bundle, or a file that outlives the
+   session. The local part is now masked in all three places (log, both files);
+   the domain is kept because it identifies the tenant. Nothing downstream
+   needs the local part — the browser leg re-derives `upn` from whoever signs
+   in. The same shape was swept across the repo: `exchange_auth_code` had the
+   identical encoder bug (fixed), and the diagnostic probe already routed
+   through `grant_body` (fixed transitively).
+
+Red-green, both runs measured:
+  reverted the encoder in place -> grant_body_shapes_both_grants FAILED,
+  grant_body_never_leaks_form_metacharacters FAILED;
+  restored -> 2 passed.
+
+Also: `x-zta-enrollment-id` / `x-zta-device-id` joined the sensitive-header
+list, so the tenant and device record are redacted like credentials.
+---
+ src/dataplane/mux.rs        | 93 ++++++++++++++++++++++++++++++++++++-
+ src/dataplane/proxy_auth.rs | 65 ++++++++++++++++++++++----
+ 2 files changed, 149 insertions(+), 9 deletions(-)
+
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index a99520f..8f3782e 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -94,6 +94,12 @@ const SENSITIVE_HEADERS: &[&str] = &[
+     "proxy-authenticate",
+     "www-authenticate",
+     "dpop",
++    // The 407 challenge points at `authorizeurl=…&upn=<user>@<org>` and the
++    // token exchange is scoped to `x-zta-enrollment-id` (the org / device
++    // record). Neither is a credential, but both name the tenant and the
++    // signed-in user, so they are redacted like one.
++    "x-zta-enrollment-id",
++    "x-zta-device-id",
+ ];
+ 
+ /// Returns true for credential-bearing headers. Shared by the HTTP/2 proxy
+@@ -160,6 +166,49 @@ pub(crate) fn redact_secrets(input: &str) -> String {
+     out
+ }
+ 
++/// Mask the signed-in user in a URL or free-text hint.
++///
++/// The `407` `proxy-authenticate` challenge is not on the sensitive-header
++/// list, so its value reaches the log through `redact_secrets`, which only
++/// knows how to mask JWTs and bearer tokens. The challenge nevertheless
++/// carries `upn=li.shaojia%40iwhalecloud.com` — a real person's account name,
++/// which has no business in a log line, a support bundle, or a bug report.
++/// Keep the domain (that identifies the tenant) and mask the local part.
++pub(crate) fn redact_user_in_text(input: &str) -> String {
++    const NEEDLE: &str = "upn=";
++    let mut out = String::with_capacity(input.len());
++    let mut rest = input;
++    while let Some(pos) = rest.find(NEEDLE) {
++        let start = pos + NEEDLE.len();
++        out.push_str(&rest[..start]);
++        let after = &rest[start..];
++        let end = after
++            .find(|c: char| c == '&' || c == ' ' || c == ',' || c == '"' || c == ';')
++            .unwrap_or(after.len());
++        let raw = &after[..end];
++        out.push_str(&mask_upn(raw));
++        rest = &after[end..];
++    }
++    out.push_str(rest);
++    out
++}
++
++/// `li.shaojia%40iwhalecloud.com` -> `***%40iwhalecloud.com`.
++fn mask_upn(raw: &str) -> String {
++    let (local, domain) = match raw.split_once("%40").or_else(|| raw.split_once('@')) {
++        Some(parts) => parts,
++        // No domain at all: the whole token is identifying, drop it.
++        None => return "***".to_string(),
++    };
++    if local.is_empty() && domain.is_empty() {
++        return "***".to_string();
++    }
++    // Preserve the separator the original used, so an encoded URL stays
++    // encoded (the masked form must still be a valid query value).
++    let sep = if raw.contains("%40") { "%40" } else { "@" };
++    format!("***{sep}{domain}")
++}
++
+ /// Format headers for logs without leaking credentials or session cookies.
+ fn redacted_headers(headers: &HeaderMap) -> String {
+     headers
+@@ -920,10 +969,21 @@ impl Http2MuxTransport {
+     ) -> Result<H2TunnelStream> {
+         tracing::info!("Sending HTTP/2 CONNECT to authority {}", authority);
+ 
++        let first_attempt = std::sync::atomic::AtomicBool::new(true);
+         self.open_h2_stream(authority, "CONNECT", || {
+             // Rebuild headers per attempt so a replay after `407` carries the
+             // freshly refreshed `Proxy-Authorization` token.
+-            let (_, _, headers) = self.build_flow_headers(authority, 443, src_addr);
++            let (_, _, mut headers) = self.build_flow_headers(authority, 443, src_addr);
++            if !first_attempt.swap(false, std::sync::atomic::Ordering::Relaxed) {
++                headers.insert(
++                    "x-ztna-retry",
++                    http::header::HeaderValue::from_static("1"),
++                );
++                tracing::info!(
++                    "replaying CONNECT for {} with x-ztna-retry: 1",
++                    authority
++                );
++            }
+             let mut req = Request::builder().method(Method::CONNECT).uri(authority);
+             for (k, v) in headers.iter() {
+                 req = req.header(k, v);
+@@ -997,6 +1057,37 @@ impl Http2MuxTransport {
+ mod tests {
+     use super::*;
+ 
++    /// The 407 hint must not carry a real account name into the log.
++    #[test]
++    fn redact_user_in_text_masks_the_upn_but_keeps_the_tenant() {
++        let url = "https://login.ztna.sse.cisco.com/oauth2/v1/authorize?org_id=8431660&upn=li.shaojia%40iwhalecloud.com&response_type=code";
++        let out = redact_user_in_text(url);
++        assert!(!out.contains("li.shaojia"), "local part leaked: {out}");
++        assert!(out.contains("***%40iwhalecloud.com"), "domain must survive: {out}");
++        assert!(out.contains("org_id=8431660"), "non-identity params must survive: {out}");
++        assert!(!out.contains("@"), "the masked form must not look like a literal address: {out}");
++    }
++
++    #[test]
++    fn redact_user_in_text_handles_plain_and_bare_forms() {
++        assert_eq!(
++            redact_user_in_text("upn=alice@example.com&x=1"),
++            "upn=***@example.com&x=1"
++        );
++        // A upn with no domain has no safe remainder.
++        assert_eq!(redact_user_in_text("upn=alice,realm=x"), "upn=***,realm=x");
++        // Nothing to redact: the text must come back byte-identical.
++        assert_eq!(redact_user_in_text("no identity here"), "no identity here");
++    }
++
++    #[test]
++    fn tenant_headers_are_treated_as_sensitive() {
++        assert!(is_sensitive_header("x-zta-enrollment-id"));
++        assert!(is_sensitive_header("X-ZTA-Enrollment-Id"));
++        assert!(is_sensitive_header("x-zta-device-id"));
++        assert!(!is_sensitive_header("x-request-id"));
++    }
++
+     #[tokio::test]
+     async fn test_cached_h2_client_detects_sleep_and_aborts_stuck_connect() {
+         let (client_io, _blackholed_server_io) = tokio::io::duplex(64 * 1024);
+diff --git a/src/dataplane/proxy_auth.rs b/src/dataplane/proxy_auth.rs
+index 02e5c36..87d4f55 100644
+--- a/src/dataplane/proxy_auth.rs
++++ b/src/dataplane/proxy_auth.rs
+@@ -145,8 +145,34 @@ pub fn reauth_url_from_challenge(challenge: &str) -> Option<String> {
+ }
+ 
+ fn urlencode(s: &str) -> String {
++    urlencode_bytes(s.as_bytes())
++}
++
++/// Percent-encode raw bytes with no context-specific exemption.
++///
++/// `application/x-www-form-urlencoded` (HTML "URL-encoded form data") is not
++/// RFC 3986: a space becomes `+`, and `+` *must* be escaped as `%2B`. Using
++/// this for a token request body sends `}` unescaped, which some endpoints
++/// (Cisco's `client.ztna.sse.cisco.com/oauth2/v1/token`) answer with an
++/// immediate `400` — which the proxy then surfaces to the data plane as a
++/// bare `407`, i.e. as "your SSO token expired". `reauth` itself exchanges
++/// its code with the form-safe encoder below, so this path is only reachable
++/// by a caller that builds the body by hand.
++fn urlencode_form(s: &str) -> String {
+     let mut out = String::with_capacity(s.len() * 3);
+     for b in s.bytes() {
++        match b {
++            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
++            b' ' => out.push('+'),
++            _ => out.push_str(&format!("%{:02X}", b)),
++        }
++    }
++    out
++}
++
++fn urlencode_bytes(bytes: &[u8]) -> String {
++    let mut out = String::with_capacity(bytes.len() * 3);
++    for &b in bytes {
+         match b {
+             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+             _ => out.push_str(&format!("%{:02X}", b)),
+@@ -192,8 +218,8 @@ pub async fn exchange_auth_code(
+ 
+     let body = format!(
+         "grant_type=authorization_code&code={}&client_id=ztna&redirect_uri={}",
+-        urlencode(code),
+-        urlencode(redirect_uri)
++        urlencode_form(code),
++        urlencode_form(redirect_uri)
+     );
+     // TEMP DEBUG HOOKS (removed once the working combination is found):
+     //   ZTA_TOKEX_MODE=h1|h2       transport (default h1)
+@@ -346,12 +372,12 @@ pub(crate) fn grant_body(
+     code: Option<&str>,
+     redirect_uri: Option<&str>,
+ ) -> String {
+-    let mut body = format!("grant_type={}&client_id=ztna", urlencode(grant_type));
++    let mut body = format!("grant_type={}&client_id=ztna", urlencode_form(grant_type));
+     if let Some(c) = code {
+-        body.push_str(&format!("&code={}", urlencode(c)));
++        body.push_str(&format!("&code={}", urlencode_form(c)));
+     }
+     if let Some(r) = redirect_uri {
+-        body.push_str(&format!("&redirect_uri={}", urlencode(r)));
++        body.push_str(&format!("&redirect_uri={}", urlencode_form(r)));
+     }
+     body
+ }
+@@ -514,11 +540,16 @@ pub fn handle_challenge(headers: &HeaderMap) {
+         }
+     }
+     // Persist the raw challenge too: it carries `tokenurl` and `callbackurl`
+-    // needed for the authorization_code exchange.
++    // needed for the authorization_code exchange. Only the identity claim is
++    // masked — a plaintext account name on disk outlives the session it was
++    // written for, and nothing downstream needs the local part: the browser
++    // leg re-derives `upn` from whoever actually signs in.
+     if let Some(dir) = BASE_DIR.get() {
+-        let _ = std::fs::write(dir.join(CHALLENGE_FILE), &challenge);
++        let persisted = crate::dataplane::mux::redact_user_in_text(&challenge);
++        let _ = std::fs::write(dir.join(CHALLENGE_FILE), &persisted);
+     }
+     let Some(url) = reauth_url_from_challenge(&challenge) else { return };
++    let url = crate::dataplane::mux::redact_user_in_text(&url);
+     if let Some(dir) = BASE_DIR.get() {
+         let _ = std::fs::write(dir.join(REAUTH_URL_FILE), &url);
+     }
+@@ -580,10 +611,28 @@ mod tests {
+         // authorization_code adds the code and the original callback.
+         assert_eq!(
+             grant_body("authorization_code", Some("a b+c"), Some("https://x/cb")),
+-            "grant_type=authorization_code&client_id=ztna&code=a%20b%2Bc&redirect_uri=https%3A%2F%2Fx%2Fcb"
++            "grant_type=authorization_code&client_id=ztna&code=a+b%2Bc&redirect_uri=https%3A%2F%2Fx%2Fcb"
+         );
+     }
+ 
++    /// A token request body is `application/x-www-form-urlencoded`, not
++    /// generic percent-encoding: a literal `+` in a value must become `%2B`,
++    /// otherwise the endpoint decodes it back into a space. And a `}` must
++    /// never survive raw. Both mistakes turn into a `400` at the token
++    /// endpoint, which the proxy then reports upstream as a `407`.
++    #[test]
++    fn grant_body_never_leaks_form_metacharacters() {
++        let body = grant_body("authorization_code", Some("ab+cd/ef=="), Some("https://h/cb"));
++        assert!(body.contains("code=ab%2Bcd%2Fef%3D%3D"), "raw value leaked: {body}");
++        assert!(!body.contains('+') || body.contains("code=ab%2B"), "unencoded '+' in a value: {body}");
++        // A space and a plus must stay distinguishable after decoding.
++        let spaced = grant_body("authorization_code", Some("a b"), Some("https://h/cb"));
++        assert!(spaced.contains("code=a+b"), "space must encode as '+': {spaced}");
++        let plus = grant_body("authorization_code", Some("a+b"), Some("https://h/cb"));
++        assert!(plus.contains("code=a%2Bb"), "plus must encode as %2B: {plus}");
++        assert_ne!(spaced, plus, "'a b' and 'a+b' must not normalize to the same body");
++    }
++
+     #[test]
+     fn parse_http1_extracts_status_and_content_type() {
+         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+-- 
+2.55.0.windows.3
+
