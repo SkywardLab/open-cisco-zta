@@ -118,12 +118,21 @@ if (Test-Path -LiteralPath (Join-Path $selfContained 'dlltool.exe')) {
 $rustcVersion = (& $rustcExe -Vv 2>&1 | Out-String).Trim()
 $cargoVersion = (& $CargoExe -V 2>&1 | Out-String).Trim()
 
+# `cargo test` and `cargo build` must be given the SAME feature set. They were
+# not, and that cost a full rebuild: the test compile resolved `openssl-sys`
+# without `vendored-openssl`, so it went looking for a system OpenSSL that this
+# toolchain does not have ("Could not find directory of OpenSSL installation"),
+# while the build below it would have succeeded. A release gate that cannot run
+# is worse than no gate, so the flags are assembled once and shared.
+$featureArgs = @()
+if ($Features) { $featureArgs = @('--features', $Features) }
+
 if (-not $SkipTests) {
-    Invoke-Checked $CargoExe @('test', '--locked', '--manifest-path', (Join-Path $sourceDir 'Cargo.toml')) 'cargo test'
+    Invoke-Checked $CargoExe (@('test', '--locked', '--manifest-path', (Join-Path $sourceDir 'Cargo.toml')) + $featureArgs) 'cargo test'
 }
 
 $buildArgs = @('build', '--release', '--locked', '--manifest-path', (Join-Path $sourceDir 'Cargo.toml'))
-if ($Features) { $buildArgs += @('--features', $Features) }
+$buildArgs += $featureArgs
 Invoke-Checked $CargoExe $buildArgs 'cargo build'
 
 $exe = Join-Path $sourceDir 'target\release\open-cisco-zta.exe'
