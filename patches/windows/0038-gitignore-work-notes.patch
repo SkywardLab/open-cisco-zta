@@ -1,0 +1,11 @@
+diff --git a/.gitignore b/.gitignore
+index ad83a9e..b54b4b1 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -50,3 +50,6 @@ machine_id
+ .vscode/
+ .DS_Store
+ Thumbs.db
++
++# Local reverse-engineering notes (scope gates, captured traffic)
++/work/
