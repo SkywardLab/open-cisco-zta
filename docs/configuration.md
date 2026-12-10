@@ -114,8 +114,13 @@ open-cisco-zta/
 ├── client_cert.pem        # Signed mTLS client certificate chain
 ├── client_key.pem         # Client EC P-256 private key (PEM format)
 ├── machine_id             # Persistent hardware UDID for posture stability
-└── .update_cache.json     # Cached latest release version and check timestamp
+├── .update_cache.json     # Cached latest release version and check timestamp
+├── renewal_state.json     # Renewal attempts, backoff and last installed thumbprint
+├── proxy_cookies.json     # Proxy-issued cookies (e.g. posture-cookie) to replay
+└── identity-backup/       # Public ZTNA leaves exported before each re-import
 ```
+
+`renewal_state.json` only exists once the renewal supervisor has tried something in the current window; deleting it just makes the next attempt immediate. `identity-backup/<unix-time>/` contains DER copies plus a `manifest.json`; TPM-backed private keys are not exportable and are intentionally absent.
 
 ---
 
