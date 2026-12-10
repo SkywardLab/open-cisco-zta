@@ -14,7 +14,7 @@
 | 私钥来源 | DPoP keypair（`this` 上的内存对象） | **`CertKeyStore`**（现有证书私钥） |
 | 请求主体 | 空 payload，身份全在 DPoP header/claims 里 | `{"token": "<renewal-jwt>"}` |
 | 前置校验 | identifier 值必须等于 order 期望值 | 同左 |
-| 失败点 | CA 按设备登记表裁决 → `rejectedIdentifier` | CA 校验续期 JWT → 同族错误 |
+| 失败点 | CA 按 identifier 的**资格策略**裁决 → `rejectedIdentifier` | CA 校验续期 JWT → 同族错误 |
 
 **对本项目的直接意义**：续期路径用的是**已经在证书库里的私钥**，不需要服务端新登记设备。这条路径与我们 `acme-renew` 的实现目标一致，值得逐字段对齐。
 
@@ -173,7 +173,9 @@ Content-Type: application/jose+json
 - 构建失败会分别报 Build / Builder 两级错误，说明是 builder 链。
 - **payload 本身是空的** —— 设备身份全部编码在 DPoP JWT 的 header（`jwk`）和 claims 里。
 
-这正是 CA 能做 `rejectedIdentifier` 裁决的原因：CA 解出 DPoP 里的 `jwk` 与 claims 后，拿它去比对服务端设备登记表，发现"这台设备的公钥从未被登记"就拒绝。
+这正是 CA 能做 `rejectedIdentifier` 裁决的位置：CA 从这个 identifier 出发判断“当前账户是否有资格为它签发证书”。裁决在 identifier 上，不在公钥上 —— `jwk` 只是签名者身份的载体，它本身不进入这个判断。
+
+> **早期版本此处写的是“CA 拿 `jwk` 比对设备登记表，发现公钥未登记就拒绝”。这个说法是错的，不要再据此做实现。** 有两条反证：其一，同一台设备、同一个公钥，在重新走完 SSO 注册（`...d817dd`）之后就能正常拿到 200，公钥从未变过；其二，`rejectedIdentifier` 的 RFC 7807 响应里 `identifier` 字段回指的始终是设备标识，而不是任何 key/thumbprint。见 §5.1。
 
 ### 4.2 RENEW 路径（`ztna-renew` / `ztna-c-renew`）
 
@@ -204,7 +206,7 @@ Content-Type: application/jose+json
 | **凭证放哪** | HTTP header (`Authorization: DPoP`) | JSON body (`{"token": ...}`) |
 | **私钥来源** | DPoP keypair（内存） | **`CertKeyStore`（现有证书）** |
 | **签名算法** | 由 builder 决定 | **ES256** 固定 |
-| **是否需服务端预登记** | **是**（否则 rejectedIdentifier） | **否**（证书本身就是登记证明） |
+| **是否需服务端预登记** | **是**（否则 rejectedIdentifier） | **否**（证书本身就是资格证明） |
 | **客户端的自救能力** | 无（只能上报错误） | 有（可用现有证书生成） |
 | **失败模式** | CA 侧裁决 | 本地 `CertKeyStore` 不可用 / identity 定位失败 |
 
@@ -229,20 +231,28 @@ Content-Type: application/jose+json
 
 官方客户端在 ACME 层与我们**完全同构**：同样的三种 challenge、同样的 `ZtnaUriList` identifier、同样只是被动接收服务端错误码。**它没有任何额外的客户端侧证明。**
 
-所以官方能签发，是因为它的设备在服务端有官方登记记录；不是因为它多做了一步。
+所以官方能签发，是因为它的设备在服务端**具备为该 identifier 签发的资格**；不是因为它多做了一步。
+
+关于“资格”具体是什么，能确定的只有边界，不能确定内部策略：
+
+- **能确定**：这是 CA 侧的准入判断，客户端无法通过构造请求绕过；`identifier` 回指的是设备标识，与提交的公钥无关。
+- **能确定**：资格可以被重新建立。同一设备重新走完 SSO 注册后，`rejectedIdentifier` 消失。
+- **不能确定**：服务端依据哪张表、哪个字段做判断。这部分在 CA 内部，没有可观测的接口。
+
+> 因此本项目的正确做法是：把 `rejectedIdentifier` 当作**终端状态**上报给用户，并给出“重新注册设备”的指引。不要试图在客户端侧用字段对齐去“修”它 —— 早期版本正是这么假设的，并因此把排查方向带偏了整整一轮。
 
 ### 5.2 续期路径值得对齐的点
 
-`docs/uninstall-identity-sop.md` 里"真实续期从未成功验证"这个遗留缺口，现在有了明确的排查方向：
+`docs/uninstall-identity-sop.md` 里"真实续期从未成功验证"这个遗留缺口，排查方向如下。注意前两条已经落地，保留在此是为了记录**为什么**当初要改。
 
-1. **私钥来源必须是 `CertKeyStore`**
-   我们的 `acme-renew` 用 `ZTA_ACME_ACCOUNT_CNG` / PEM account key 签名。官方用的是**当前设备证书的私钥**（`CertKeyStore`）。这是本质差异 —— 续期 JWT 用新私钥签，CA 认不出来。
+1. **私钥来源必须是 `CertKeyStore`** ✅ 已改
+   我们的 `acme-renew` 原先用 `ZTA_ACME_ACCOUNT_CNG` / PEM account key 签名；官方用的是**当前设备证书的私钥**。已按此改为设备证书私钥签名。
 
-2. **payload 是 `{"token": ...}` 而非裸 JWT**
+2. **payload 是 `{"token": ...}` 而非裸 JWT** ✅ 已确认
    如果我们的实现把 JWT 直接当 body 发，服务端会解析失败。
 
 3. **算法固定 ES256**
-   不是任意 ECDSA。若用了 ES384/PS256 会被拒。
+   官方固定 ES256。若用了 ES384/PS256，签名校验会先失败 —— 但错误会表现为签名不合法，而不是 `rejectedIdentifier`。不要把这两类错误混为一谈。
 
 4. **先做本地 iat 校验**
    官方客户端在提交前比对本地时间与 JWT 的 `iat`，不一致直接中止。我们目前没有这条检查，时钟漂移会表现为服务端错误，排查方向被误导。
@@ -251,6 +261,8 @@ Content-Type: application/jose+json
    它是 `ztna-renew` 的变体（长度 12 vs 10），官方对两者走同一个 RENEW 分支。若服务端只 offer `ztna-c-renew` 而我们只认 `ztna-renew`，会静默走到"忽略未知类型"。
 
 > 第 5 点尤其值得注意：客户端对未知 challenge 类型的处理是**静默忽略**（`Ignoring unrecognized challenge:`），不报错。错误现象会是"ACME 卡住没有反应"，而不是明确的失败信息。
+
+> **一条跨路径的通用教训**：续期和 posture 上报都是多副本后端。同一个请求、同样的字节，短时间内连续发送会得到不一致的结果（posture 端点实测 8 次中 5 次 200、3 次 400）。遇到间歇性失败，先确认是不是副本状态不一致，再去怀疑请求内容。详见 `docs/posture-keepalive.md` §5。
 
 ---
 
@@ -305,9 +317,9 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
 
 | 文档 | 关系 |
 |---|---|
-| `docs/tpm-computer-key.md` | `rejectedIdentifier` 是服务端策略的结论 — **本文独立验证成立** |
+| `docs/tpm-computer-key.md` | `rejectedIdentifier` 是服务端准入策略的结论 — **本文独立验证成立**，但“按公钥比对登记表”的具体机理已被证伪，见 §5.1 |
 | `docs/dha-staged-enrollment.md` | DHA 两阶段流程 — 本文补充 ACME 层的 challenge 分支 |
-| `docs/uninstall-identity-sop.md` | "真实续期从未成功验证" — **本文 §5.2 给出 5 个排查方向** |
+| `docs/uninstall-identity-sop.md` | "真实续期从未成功验证" — **本文 §5.2 给出 5 个排查方向**（第 1、2 条已落地） |
 
 ---
 
