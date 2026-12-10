@@ -17,6 +17,7 @@ This documentation provides an in-depth reference for architects, developers, se
 | **[Enrollment & Authentication Deep-Dive](enrollment.md)** | Step-by-step lifecycle of client enrollment: RFC 9449 DPoP, browser SSO cookie capture, Cisco Umbrella device registration, and custom ACME certificate issuance. |
 | **[DHA Staged Enrollment Notes](dha-staged-enrollment.md)** | Running the DHA stages one at a time (`dha-init` → `dha-register` → `dha-done` → `acme`): the two-stage JWT scope layering, the three distinct signing keys, single-use txid sessions, and which `rejectedIdentifier` hypotheses are already closed. |
 | **[Self-created TPM Computer Key](tpm-computer-key.md)** | Phase-3 result: the client can create Duo's SSE computer key in the local TPM; DHA accepts it, ACME still rejects certificate issuance for brand-new devices. |
+| **[Official Client ACME Reverse-Engineering](official-client-acme-reverse.md)** | Static analysis of Cisco Secure Client 5.1.20's `csc_zta_agent.exe`: the three challenge types (`ztna-jwt`, `ztna-renew`, `ztna-c-renew`), how `AcmeEnroller::HandleChallenge` dispatches them, and why the renewal path (which signs with the existing certificate key) is worth aligning with. |
 
 ---
 
