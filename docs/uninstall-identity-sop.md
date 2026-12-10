@@ -126,7 +126,7 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过�
 - 备份必须在卸载**之前**做；卸载后 blob 被删无法恢复（除非从更早备份拿）。
 - blob 与 TPM 绑定，只能在同一台机器恢复；换机器需重新注册。
 - 证书 2027-01-11 到期，到期后仍需 ACME 自签发（续期窗口自动化 id `b0a75e56` 在跑）。但卸不卸 ZTA 不影响这一点。
-- Duo 不装回也行——posture 靠自有密钥 + frozen payload + 内置 TPM 签名，已多次验证。
+- Duo 不装回也行——posture 的 payload 由客户端本地采集生成（`posture_inventory` + `posture_payload`），用自有密钥在进程内 TPM 签名，已多次验证；不再依赖 Duo 桌面端进程内存或冻结的 payload 文件。
 - 若 `repairstore` 后 fresh sync 报 10054，先查 `Cert:\LocalMachine\CA` 有没有中间证书。
 
 ## 残留服务定性：csc_vpnagent（2026-12-07 11:25 复核）

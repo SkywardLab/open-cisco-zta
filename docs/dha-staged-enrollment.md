@@ -274,6 +274,6 @@ again and fails. `openssl dgst -sha256 -verify` over `SHA256(payload)` returns
 | `is not a 3-segment JWT (got N segment(s))` | Truncated token — often a captured log line rather than the captured body |
 | `has no ztna_device_id claim` | An init JWT was placed in `done_jwt.txt` |
 | `rejectedIdentifier` at challenge | See the section above; check the device identity is consistent from `dev-reg` onward |
-| `MATCHING_DUO_DEVICE_NOT_FOUND` | The report went out without a `duo_device_id`, or with one that does not match the frozen payload's |
+| `MATCHING_DUO_DEVICE_NOT_FOUND` | The report went out without a `duo_device_id`, or with one that does not belong to the report's `ztna_device_id` |
 | `computer key for device … not found` | The device id has no `privatekey-zo-{id}-{org}` — usually the wrong device id rather than a missing key |
 | `has no ztna_device_id` / `has no org_id` | The identity source is incomplete; these are now rejected instead of sent empty |
