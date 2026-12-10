@@ -759,10 +759,21 @@ async fn cmd_enroll(
     let (auth_jwt, device_id, user_id, duo_device_id, dha_base_url, san_map) =
         if let Some(ref dha_reg_url) = claims.dha_reg_url {
             println!("  DHA Registration URL : {}", dha_reg_url);
-            let (dha_jwt, dha_claims) = svc
+            let registration = svc
                 .register_dha(dha_reg_url, &raw_token, &dr_jwt, &dpop, os_profile)
-                .await
-                .context("Failed to complete DHA posture registration with Cisco Cloud")?;
+                .await;
+            let (dha_jwt, dha_claims) = match registration {
+                Ok(result) => result,
+                Err(error) => {
+                    if matches!(os_profile, OsProfile::MacOS) {
+                        eprintln!("\n[!] The tenant rejected posture registration for a native macOS device.");
+                        eprintln!("    If your organization only admits Windows or Linux devices, retry with");
+                        eprintln!("    `--os-profile windows` or `--os-profile linux` to report that profile instead.\n");
+                    }
+                    return Err(error)
+                        .context("Failed to complete DHA posture registration with Cisco Cloud");
+                }
+            };
 
             let ztna_dev_id = dha_claims
                 .ztna_device_id
