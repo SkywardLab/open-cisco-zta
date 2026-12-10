@@ -175,7 +175,7 @@ Content-Type: application/jose+json
 
 这正是 CA 能做 `rejectedIdentifier` 裁决的位置：CA 从这个 identifier 出发判断“当前账户是否有资格为它签发证书”。裁决在 identifier 上，不在公钥上 —— `jwk` 只是签名者身份的载体，它本身不进入这个判断。
 
-> **早期版本此处写的是“CA 拿 `jwk` 比对设备登记表，发现公钥未登记就拒绝”。这个说法是错的，不要再据此做实现。** 有两条反证：其一，同一台设备、同一个公钥，在重新走完 SSO 注册（`...d817dd`）之后就能正常拿到 200，公钥从未变过；其二，`rejectedIdentifier` 的 RFC 7807 响应里 `identifier` 字段回指的始终是设备标识，而不是任何 key/thumbprint。见 §5.1。
+> **早期版本此处写的是“CA 拿 `jwk` 比对设备登记表，发现公钥未登记就拒绝”。这个说法是错的，不要再据此做实现。** 实测见 §5.1：CA 比对的是 identifier 集合，与公钥无关，与 jwk 也无关。
 
 ### 4.2 RENEW 路径（`ztna-renew` / `ztna-c-renew`）
 
@@ -227,19 +227,50 @@ Content-Type: application/jose+json
 
 ## 5. 对本项目的推论
 
-### 5.1 `rejectedIdentifier` 的机理（独立验证）
+### 5.1 `rejectedIdentifier` 的机理（实测确认）
 
 官方客户端在 ACME 层与我们**完全同构**：同样的三种 challenge、同样的 `ZtnaUriList` identifier、同样只是被动接收服务端错误码。**它没有任何额外的客户端侧证明。**
 
-所以官方能签发，是因为它的设备在服务端**具备为该 identifier 签发的资格**；不是因为它多做了一步。
+**2026-12-10 实测（命令与输出可复现）：**
 
-关于“资格”具体是什么，能确定的只有边界，不能确定内部策略：
+```
+$ open-cisco-zta acme-renew --output-dir /tmp/renew-test
+  [auto] leaf device id : 1000000028d817dd
+  [ACME 3/5] Submitting certificate order (ZtnaUriList)...
+  [order response] {"status":"pending", ...}          ← order 与 authz 都建成
+  [authz FULL] challenges: ztna-jwt(pending), ztna-renew(pending)
+  answering challenge type: ztna-renew
+💥 400 rejectedIdentifier
+   "The server will not issue certificates for the identifier"
+```
 
-- **能确定**：这是 CA 侧的准入判断，客户端无法通过构造请求绕过；`identifier` 回指的是设备标识，与提交的公钥无关。
-- **能确定**：资格可以被重新建立。同一设备重新走完 SSO 注册后，`rejectedIdentifier` 消失。
-- **不能确定**：服务端依据哪张表、哪个字段做判断。这部分在 CA 内部，没有可观测的接口。
+三个判别实验，逐一排除可能原因：
 
-> 因此本项目的正确做法是：把 `rejectedIdentifier` 当作**终端状态**上报给用户，并给出“重新注册设备”的指引。不要试图在客户端侧用字段对齐去“修”它 —— 早期版本正是这么假设的，并因此把排查方向带偏了整整一轮。
+| 实验 | 结果 | 排除了 |
+|---|---|---|
+| 同一 JWT 打 `ztna-renew` | 400 rejectedIdentifier | — |
+| 同一 JWT 打 `ztna-jwt` | **400，完全相同的错误** | 「ztna-renew 分支特有逻辑拒绝」 |
+| 看 order 提交阶段 | **成功**（pending，authz 已建） | 「identifier 在订单层就非法」 |
+
+所以拒绝发生在 **challenge 响应**，且与 challenge 类型无关 → 问题在**提交的 identifier 集合**本身。
+
+**真正的机理：CA 按自己对设备的记录裁决，而不是按证书里的 SAN。**
+
+实测对照（`done_jwt.txt` 的权威 `identifiers` vs 证书 SAN）：
+
+| 字段 | 证书 SAN | 服务端记录 |
+|---|---|---|
+| `dhaid` | `c14b1bea…` | `bfc85f28…` |
+| `ztna:deviceid` | `1000000028d817dd` | `1000000028e96861` |
+| `ztna:originid` | `685250525` | `686385249` |
+
+三项全不符。`ztna:originid` 由服务端在注册时分配，客户端无权决定——**证书是设备被重新注册之前签发的，它编码的是过期视图**。CA 比较后拒绝，`detail` 的字面意思就是对的。
+
+> **更正记录**：早期版本称“CA 拿 `jwk` 比对公钥登记表”，错；随后一版又称“错误码被复用、detail 文案误导”，**同样错**——order 阶段通过只是因为 identifier 的资格检查在 challenge 阶段才做，不是措辞问题。两次误判的共同根源都是没有把证书 SAN 和服务端记录放在一起对比。
+>
+> 运行时判据已固化为 `acme-renew` 的 `warn_on_identifier_drift`：不一致时在发请求之前就打印差异，不要再靠人肉比对。
+
+**结论**：`rejectedIdentifier` 是终端状态。证书侧无法修复，只能重新注册设备并重新签发。不要试图通过改 payload 字段绕过。
 
 ### 5.2 续期路径值得对齐的点
 
@@ -317,7 +348,7 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
 
 | 文档 | 关系 |
 |---|---|
-| `docs/tpm-computer-key.md` | `rejectedIdentifier` 是服务端准入策略的结论 — **本文独立验证成立**，但“按公钥比对登记表”的具体机理已被证伪，见 §5.1 |
+| `docs/tpm-computer-key.md` | `rejectedIdentifier` 是服务端准入策略的结论 — **本文 §5.1 实测确认**：CA 按自己的设备记录裁决 identifier 集合 |
 | `docs/dha-staged-enrollment.md` | DHA 两阶段流程 — 本文补充 ACME 层的 challenge 分支 |
 | `docs/uninstall-identity-sop.md` | "真实续期从未成功验证" — **本文 §5.2 给出 5 个排查方向**（第 1、2 条已落地） |
 

@@ -1140,6 +1140,7 @@ impl EnrollmentService {
         key_container: &str,
         x5c: &[String],
         output_dir: &Path,
+        challenge_type: &str,
     ) -> Result<()> {
         let mut san_uris: Vec<String> = san_map.iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
         san_uris.sort();
@@ -1218,12 +1219,30 @@ impl EnrollmentService {
         println!("  [ACME 4/5] Answering renewal challenge with renewal JWT...");
         let mut answered_renew: Vec<String> = Vec::new();
         for authz_url in &order.authorizations {
-            let wanted = if prefer_c_renew { "ztna-c-renew" } else { "ztna-renew" };
+            // The normal path always answers `ztna-renew`. `--challenge-type`
+            // exists solely so a diagnosis run can answer the *other*
+            // challenge on the same authorization (`ztna-jwt`) with the same
+            // renewal JWT. If that one is accepted while `ztna-renew` is
+            // rejected, the refusal belongs to the ztna-renew branch and not
+            // to the JWT, the certificate, or the identifier.
+            let explicit = !challenge_type.eq_ignore_ascii_case("ztna-renew");
+            let wanted = if explicit {
+                challenge_type
+            } else if prefer_c_renew {
+                "ztna-c-renew"
+            } else {
+                "ztna-renew"
+            };
             let chall = match acme
                 .fetch_challenge_typed(authz_url, &dir.new_nonce, wanted)
                 .await
             {
                 Ok(c) => c,
+                Err(e) if explicit => {
+                    return Err(e).with_context(|| {
+                        format!("--challenge-type={challenge_type} was not offered")
+                    })
+                }
                 Err(e) if prefer_c_renew => {
                     println!("  ztna-c-renew not offered ({}), falling back to ztna-renew", e);
                     acme.fetch_challenge_typed(authz_url, &dir.new_nonce, "ztna-renew")

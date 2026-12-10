@@ -310,6 +310,7 @@ pub(crate) async fn cmd_acme_renew(
     leaf_cert_override: Option<&Path>,
     intermediate_cert_override: Option<&Path>,
     output_dir_override: Option<&Path>,
+    challenge_type: &str,
 ) -> Result<()> {
     use open_cisco_zta::control::enroll::EnrollmentService;
     use open_cisco_zta::crypto::dpop::DpopSigner;
@@ -428,6 +429,15 @@ pub(crate) async fn cmd_acme_renew(
         keys.sort();
         keys
     });
+    // The CA decides `rejectedIdentifier` against ITS OWN record of the device,
+    // not against whatever the certificate we happen to hold says. A leaf
+    // issued before the device was re-registered carries a stale view, and the
+    // renewal is then refused with "The server will not issue certificates for
+    // the identifier" — which reads like a policy problem but is really a
+    // mismatch between this SAN set and the server's authoritative
+    // `identifiers` map (see docs/dha-staged-enrollment.md). Compare them up
+    // front so the mismatch is named before the request is sent.
+    warn_on_identifier_drift(mgr.base_dir(), &san_map);
 
     // --- DPoP signer over the TPM key -------------------------------------
     let dpop = DpopSigner::from_cng_prov(&container, &provider)
@@ -467,6 +477,7 @@ pub(crate) async fn cmd_acme_renew(
         &container,
         &x5c,
         &out_dir,
+        challenge_type,
     )
     .await
     .context("ACME renewal failed")?;
@@ -532,6 +543,80 @@ pub(crate) fn acme_enrollment_id_from_dr_jwt(jwt: &str) -> Option<String> {
         .as_str()
         .and_then(|s| s.split("::").next())
         .map(|s| s.to_string())
+}
+
+/// Warn when the certificate's SAN identifiers disagree with the server's
+/// authoritative `identifiers` map (carried by `done_jwt.txt`).
+///
+/// The CA evaluates `rejectedIdentifier` against its own device record. A leaf
+/// issued before the device was re-registered encodes an outdated view: its
+/// `ztna:originid` and `dhaid` name a tenant/agent the server no longer maps to
+/// this device. Renewal then fails with "The server will not issue
+/// certificates for the identifier", which is literally true but easy to
+/// misread as a policy refusal.
+///
+/// This only reports; it does not alter the request. Silently rewriting the
+/// identifiers to the server's view would send a set that the presented
+/// certificate does not attest to, so the mismatch has to be resolved by
+/// re-registering the device, not by patching the order.
+fn warn_on_identifier_drift(base_dir: &Path, san_map: &HashMap<String, String>) {
+    let Ok(raw) = fs::read_to_string(base_dir.join("done_jwt.txt")) else {
+        return;
+    };
+    let Some(authoritative) = authoritative_identifiers(&raw) else {
+        return;
+    };
+
+    let drift = identifier_drift(&authoritative, san_map);
+    if drift.is_empty() {
+        return;
+    }
+    println!("  [warn] certificate SANs disagree with the server's device record:");
+    for (key, local, server) in &drift {
+        println!("    {key}");
+        println!(
+            "      certificate: {}",
+            local.as_deref().unwrap_or("<absent>")
+        );
+        println!("      server     : {server}");
+    }
+    println!(
+        "  [warn] The CA decides rejectedIdentifier against its own record. Renewal\n         \
+         will be refused until this device is re-registered and re-issued, because\n         \
+         the identifiers above cannot be fixed from the certificate side."
+    );
+}
+
+/// Extracts the `identifiers` claim (the server's authoritative map) from a
+/// done JWT.
+fn authoritative_identifiers(jwt: &str) -> Option<HashMap<String, String>> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use base64::Engine as _;
+    let b64 = jwt.trim().trim_matches('"').split('.').nth(1)?;
+    let claims: serde_json::Value = serde_json::from_slice(&B64.decode(b64).ok()?).ok()?;
+    let map = claims.get("identifiers")?.as_object()?;
+    Some(
+        map.iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect(),
+    )
+}
+
+/// Returns `(key, local_value, server_value)` for every identifier where the
+/// presented certificate and the server's record disagree. `local_value` is
+/// `None` when the certificate does not carry that identifier at all.
+fn identifier_drift(
+    authoritative: &HashMap<String, String>,
+    san_map: &HashMap<String, String>,
+) -> Vec<(String, Option<String>, String)> {
+    let mut drift: Vec<(String, Option<String>, String)> = authoritative
+        .iter()
+        .filter(|(key, server)| san_map.get(*key) != Some(*server))
+        .map(|(key, server)| (key.clone(), san_map.get(key).cloned(), server.clone()))
+        .collect();
+    // Stable output regardless of HashMap iteration order.
+    drift.sort();
+    drift
 }
 
 pub(crate) async fn cmd_acme_create_key(
@@ -601,8 +686,7 @@ mod tests {
 
     fn future_exp() -> i64 {
         use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 3600
-    }
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 3600    }
 
     fn past_exp() -> i64 {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -678,5 +762,90 @@ mod tests {
         let err = load_done_jwt(&dir, false).unwrap_err().to_string();
         assert!(err.contains("exp"), "unexpected error: {err}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The identifiers the certificate carries are what a re-registered device
+    /// would have left behind: the server has moved on, the leaf has not.
+    /// Detect it before the request so the failure is named rather than
+    /// discovered as a misleading 400.
+    #[test]
+    fn identifier_drift_reports_every_disagreement() {
+        use std::collections::HashMap;
+
+        let mut authoritative = HashMap::new();
+        authoritative.insert("urn:cisco:sse:orgid".to_string(), "8431660".to_string());
+        authoritative.insert(
+            "urn:cisco:sse:ztna:deviceid".to_string(),
+            "1000000028e96861".to_string(),
+        );
+        authoritative.insert(
+            "urn:cisco:sse:ztna:originid".to_string(),
+            "686385249".to_string(),
+        );
+
+        let mut san = HashMap::new();
+        san.insert("urn:cisco:sse:orgid".to_string(), "8431660".to_string());
+        san.insert(
+            "urn:cisco:sse:ztna:deviceid".to_string(),
+            "1000000028d817dd".to_string(),
+        );
+        san.insert(
+            "urn:cisco:sse:ztna:originid".to_string(),
+            "685250525".to_string(),
+        );
+
+        let drift = super::identifier_drift(&authoritative, &san);
+        assert_eq!(drift.len(), 2, "only the mismatched keys may appear: {drift:?}");
+        assert_eq!(drift[0].0, "urn:cisco:sse:ztna:deviceid");
+        assert_eq!(drift[0].1.as_deref(), Some("1000000028d817dd"));
+        assert_eq!(drift[0].2, "1000000028e96861");
+        assert_eq!(drift[1].0, "urn:cisco:sse:ztna:originid");
+    }
+
+    /// A certificate that omits an identifier the server insists on is also a
+    /// refusal, and `None` is what distinguishes it from a wrong value.
+    #[test]
+    fn identifier_drift_reports_an_absent_identifier() {
+        use std::collections::HashMap;
+
+        let mut authoritative = HashMap::new();
+        authoritative.insert(
+            "urn:cisco:sse:dhaid".to_string(),
+            "bfc85f28ff5743ad9d32bbc46007ad40".to_string(),
+        );
+
+        let drift = super::identifier_drift(&authoritative, &HashMap::new());
+        assert_eq!(drift.len(), 1);
+        assert_eq!(drift[0].1, None, "absent must not read as a mismatched value");
+    }
+
+    /// Agreement must produce silence, otherwise the warning becomes noise and
+    /// gets ignored on the run that matters.
+    #[test]
+    fn identifier_drift_is_silent_when_the_certificate_agrees() {
+        use std::collections::HashMap;
+
+        let mut map = HashMap::new();
+        map.insert("urn:cisco:sse:orgid".to_string(), "8431660".to_string());
+        map.insert(
+            "urn:cisco:sse:ztna:deviceid".to_string(),
+            "1000000028d817dd".to_string(),
+        );
+        assert!(super::identifier_drift(&map, &map).is_empty());
+    }
+
+    /// The authoritative map comes from the done JWT; a token that predates
+    /// the `identifiers` claim must not be treated as "everything drifted".
+    #[test]
+    fn authoritative_identifiers_requires_the_claim() {
+        let without = jwt_with(serde_json::json!({ "exp": future_exp() }));
+        assert!(super::authoritative_identifiers(&without).is_none());
+
+        let with = jwt_with(serde_json::json!({
+            "exp": future_exp(),
+            "identifiers": { "urn:cisco:sse:orgid": "8431660" },
+        }));
+        let map = super::authoritative_identifiers(&with).expect("claim present");
+        assert_eq!(map.get("urn:cisco:sse:orgid").map(String::as_str), Some("8431660"));
     }
 }

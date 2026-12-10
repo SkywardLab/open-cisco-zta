@@ -107,7 +107,7 @@ pub(crate) enum Commands {
         reg_sig_key: String,
     },
 
-    #[command(about = "RENEWAL: run the ACME ztna-c-renew flow with the official client certificate key (auto-discovers the cert + CNG container in LocalMachine\\MY)")]
+    #[command(about = "RENEWAL: run the ACME ztna-c-renew flow with the official client certificate key (auto-discovers the cert + CNG container in LocalMachine\\MY). Warns before sending if the certificate's SANs disagree with the server's device record, because the CA then refuses with rejectedIdentifier and no client-side change can fix it")]
     AcmeRenew {
         /// Device id filter for certificate lookup (default: newest time-valid ZTNA cert)
         #[arg(long, default_value = None)]
@@ -136,6 +136,15 @@ pub(crate) enum Commands {
         /// Output directory for the renewed cert/key pair (default: config dir)
         #[arg(long, default_value = None)]
         output_dir: Option<PathBuf>,
+
+        /// Diagnosis only: answer a challenge type other than `ztna-renew`
+        /// with the renewal JWT. The server offers both `ztna-jwt` and
+        /// `ztna-renew` on the same authorization; answering the former with
+        /// a renewal JWT distinguishes "the JWT is rejected" from "the
+        /// ztna-renew branch rejects it". Never affects normal renewal, which
+        /// always answers `ztna-renew`.
+        #[arg(long, default_value = "ztna-renew")]
+        challenge_type: String,
     },
 
     #[command(about = "Install a renewed certificate pair into LocalMachine\\MY (backs up the current ZTNA leaves first; rolls back if the store does not resolve to the new certificate)")]

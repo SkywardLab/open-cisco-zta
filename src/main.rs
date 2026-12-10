@@ -59,6 +59,7 @@ async fn main() -> Result<()> {
             leaf_cert,
             intermediate_cert,
             output_dir,
+            challenge_type,
         } => {
             commands::acme::cmd_acme_renew(
                 &config_mgr,
@@ -69,6 +70,7 @@ async fn main() -> Result<()> {
                 leaf_cert.as_deref(),
                 intermediate_cert.as_deref(),
                 output_dir.as_deref(),
+                &challenge_type,
             )
             .await
         }
