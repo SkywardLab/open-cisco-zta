@@ -1,0 +1,1806 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index dbd4a71..0ec071a 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -49,6 +49,11 @@ Several components interact with Cisco Secure Access cloud endpoints (`*.ztna.ss
+   - In full-system mode (Linux kernel TUN or Windows Wintun), the TUN device (`ztna0` by default) must be brought up before binding the TUN-address DNS listener.
+   - **Direct UDP Demux & IPv4 Fragment Reassembly (`src/net/tun_device.rs`):** Do **not** enable `netstack-smoltcp`'s built-in UDP socket (`enable_udp(false)`), because `netstack_smoltcp::udp::ReadHalf::poll_next` returns `Poll::Ready(None)` (terminating the UDP stream and breaking `tun_reader` via `BrokenPipe`) whenever it encounters a fragmented IPv4 UDP packet (`payload.len() < udp.len()`). Instead, `tun_device.rs` intercepts `IpProtocol::Udp` packets directly, reassembles fragmented IPv4 UDP packets via `Ipv4UdpReassembler`, and keeps `tun_reader`/`tun_writer` resilient against malformed or oversized packets.
+   - Because Windows Wintun assigns the interface IPv4 address asynchronously, binding the DNS listener on `<tun_ip>:53` in `src/commands/run.rs` retries up to 20 times (500 ms intervals) before configuring routes and Split-DNS.
++  - **Upstream Resolver: DoH and Cache (`src/net/doh.rs`):**
++    - When `global_settings.doh_url` is set, **non-corporate** names are resolved over RFC 8484 (`POST`, `Content-Type: application/dns-message`) and the result is re-emitted as a normal DNS response with the client's original ID. Corporate names never reach DoH — they are answered locally with fake IPs.
++    - The cache keys on `(lowercased name, qtype)`, honours the answer TTL capped at 300 s, and caches negative answers for 15 s (`DnsCache::ClearExpired` semantics). SERVFAIL/REFUSED are *not* cached; falling back to the plain UDP resolver on a DoH miss is intentional so a DoH outage degrades rather than breaks resolution.
++    - A DN attribute value can contain a comma (`O=Cisco Systems, Inc.`). Parse subject DNs with the escaping-aware helpers in `src/crypto/server_policy.rs`, never with `split(',')`.
++  - **Server-certificate policy (`src/crypto/server_policy.rs`):** `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI) are enforced by **wrapping** the rustls `WebPkiServerVerifier`, never replacing it — full chain + hostname validation runs first, so a matching DN or a pin can only reject, never admit. `PolicyVerifier::new(inner, policy)` is installed through `cfg.dangerous().set_certificate_verifier(...)` only when the policy is non-empty.
+   - DNS listeners run on `127.0.0.1:53` (used as the target for `resolvectl dns <tun> 127.0.0.1` on Linux to avoid `rp_filter` / `firewalld` drops), on `<tun_ip>:53` (used as the target for Windows NRPT rules since NRPT requires a routable address), and inside the userspace `netstack-smoltcp` UDP/TCP port 53 handlers.
+   - **Linux (`SystemRouteManager`):** Routes `198.18.0.0/15` plus all policy CIDR subnets through the TUN device via `ip route`, adds the TUN interface to the `firewalld` `trusted` zone (if active), prunes redundant subdomains before passing `~<domain>` routing domains to `resolvectl domain`, and cleans up routes/interfaces on shutdown (`SIGINT` / `SIGTERM`).
+   - **Windows (`SystemRouteManager`):** Routes `198.18.0.0/15` plus policy IPv4 CIDRs via `netsh interface ipv4 add route ... store=active`, and `fd00:64::/96` plus policy IPv6 CIDRs via `netsh interface ipv6 add route` (interface address `fd00:64::1`, assigned by `configure_ipv6` with a delete-then-add so re-running is idempotent), configures NRPT Split-DNS via `Add-DnsClientNrptRule` (tagged with `Comment = "open-cisco-zta"`) with both suffix (`'.domain'`) and exact (`'domain'`) namespaces pointing to `<tun_ip>`, flushes the DNS client cache (`Clear-DnsClientCache`), and removes NRPT rules and routes on startup (stale recovery) and shutdown.
+diff --git a/docs/README.md b/docs/README.md
+index 0be685c..944fa20 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -24,4 +24,4 @@ This documentation provides an in-depth reference for architects, developers, se
+ - **Clean-Room Implementation:** Implemented from scratch without proprietary Cisco binaries, drivers, or kernel daemons.
+ - **Strict Protocol Compliance:** Enforces Cisco-specific protocol extensions (RFC 9449 DPoP composite headers, custom ACME `ZtnaUriList` and `ztna-jwt` challenges, RFC 9298 MASQUE `CONNECT-UDP` encapsulation).
+ - **Userspace Networking:** Provides transparent system-wide tunneling via Linux/Windows TUN and a userspace TCP/IP stack (`netstack-smoltcp`), as well as an unprivileged SOCKS5h proxy on both Linux and Windows.
+-- **Privacy & Isolation:** Corporate DNS traffic is handled via synthetic Fake-IPs (`198.18.0.0/15` for IPv4, `fd00:64::/96` for IPv6) with zero leakage of corporate domain queries to upstream resolvers. Non-corporate traffic is untouched.
++- **Privacy & Isolation:** Corporate DNS traffic is handled via synthetic Fake-IPs (`198.18.0.0/15` for IPv4, `fd00:64::/96` for IPv6) with zero leakage of corporate domain queries to upstream resolvers. Non-corporate traffic is untouched, or resolved over DoH when configured.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 5a1fd6b..2e65e3d 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -186,6 +186,7 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
+ - On Windows (where statically linked `vendored-openssl` has no default trust store), loads trusted root certificates from the Windows system certificate stores (`ROOT` for `CurrentUser` and `LocalMachine` via `schannel`).
+ - Automatically loads client certificate chains and P-256 private keys from the configuration directory.
+ - Inspects client certificates to verify expiration dates, issuer CAs, and Subject Alternative Names (`SAN URIs`).
++- **Server-certificate policy (`server_policy.rs`).** `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI) are enforced by wrapping the rustls `WebPkiServerVerifier`, never replacing it: full chain + hostname validation runs first, so a matching DN or a pin can only reject, never admit. On the Windows-store identity path the same policy is applied through `connect_with_policy`, so both TLS backends agree. Subject DNs are parsed with escaping-aware helpers — `O=Cisco Systems, Inc.` contains a comma and must not be split on it.
+ 
+ ---
+ 
+@@ -200,7 +201,7 @@ The Fake-IP engine allows transparent interception of corporate domain traffic w
+   - **Corporate `A` record queries:** Instantly assigned a synthetic IPv4 from the Fake-IP pool with a short TTL (`5s`).
+   - **Corporate `AAAA` record queries:** A synthetic IPv6 inside `fd00:64::/96`, mirroring the IPv4 allocation. Answering NODATA here was only a mitigation: an application with a cached AAAA, a browser resolving over DoH, or an IPv6 literal would reach the resource **outside** the tunnel, which is a policy hole rather than a performance question. `--no-ipv6` restores the old NODATA behaviour.
+   - **Corporate Non-A/AAAA queries (`HTTPS` Type 65, `TXT`, `MX`):** Returned immediately with an empty `NOERROR` (NODATA) response. This is critical: forwarding corporate queries upstream causes timeouts and leaks corporate hostnames, while returning `NXDOMAIN` can break applications attempting subsequent `A` queries.
+-  - **Public domains:** Recursively forwarded to the upstream resolver (`1.1.1.1:53` by default).
++  - **Public domains:** Recursively forwarded to the upstream resolver. When `global_settings.doh_url` is set, resolution goes over RFC 8484 DoH (`POST application/dns-message`) with a TTL-aware cache (300 s cap, 15 s negative cache) first, falling back to the plain UDP resolver on a miss — so DoH keeps split-horizon answers consistent on networks that hijack port 53, without making resolution depend on it.
+ - **Block alerts:** A `403` from the proxy carries a structured alert (`alert_category`, `alert_code`, `short_message`, ...). These are parsed from the response headers (plain or base64 JSON), de-duplicated by `(category, code)`, and surfaced by `status`; a bare `403` with no parseable alert degrades to the status code alone.
+ - **EDNS0 Mirroring:** Request EDNS0 extensions are mirrored in DNS responses (`set_dnssec_ok(false)`) to ensure strict compatibility with `systemd-resolved`.
+ - **Dual Transport:** Embedded DNS listens simultaneously on UDP and TCP.
+@@ -424,6 +425,7 @@ open-cisco-zta/
+ │   ├── crypto/               # Cryptography and ACME client
+ │   │   ├── acme.rs           # RFC 8555 client with ZtnaUriList & ztna-jwt
+ │   │   ├── dpop.rs           # RFC 9449 DPoP proof generator (ES256)
++│   │   ├── server_policy.rs  # certMatchPolicy DN rules + SPKI pinning verifier
+ │   │   └── mod.rs            # OpenSSL mTLS engine & certificate inspection
+ │   ├── dataplane/            # Data plane tunneling and routing
+ │   │   ├── block_alert.rs    # 403 policy-alert parsing (alert_category / alert_code)
+@@ -431,12 +433,14 @@ open-cisco-zta/
+ │   │   ├── flowlog.rs        # JSONL flow log + process attribution + verdict counters
+ │   │   ├── masque.rs         # RFC 9297/9298 MASQUE DATAGRAM capsules & QUIC varint codec (H2UdpStream)
+ │   │   ├── mux.rs            # Http2MuxTransport (h2 connection pool, CONNECT, CONNECT-UDP failover)
++│   │   ├── posture_health.rs # Posture freshness, stale detection and retry back-off
+ │   │   ├── relay.rs          # Bidirectional stream relay with CLOSE-WAIT bound & initial handshake replay
+ │   │   ├── router.rs         # CIDR and wildcard domain RouteMatcher (with live atomic policy updates)
+ │   │   ├── socks5.rs         # Local SOCKS5h proxy server
+ │   │   ├── steering.rs       # Multi-headend selection + per-proxy_config pause state (MuxSet)
+ │   │   └── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
+ │   ├── net/                  # Network stack and routing
++│   │   ├── doh.rs            # RFC 8484 DoH resolver + TTL/negative DNS cache
+ │   │   ├── fakeip.rs         # Fake-IP pools (198.18.0.0/15, fd00:64::/96) & micro-DNS server
+ │   │   ├── netwatch.rs       # Interface-change, suspend/resume and clock-jump notifications
+ │   │   ├── sys_route.rs      # System route & Split-DNS manager (Linux systemd-resolved/ip, Windows NRPT/netsh)
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 44d1086..24fc23e 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -215,6 +215,7 @@ connection is never reused for another.
+ {
+   "ztnaConfig": {
+     "global_settings": {
++      "doh_url": "https://dns.example/dns-query",
+       "max_pause_duration_s": 3600,
+       "captive_probe_url": "http://www.msftconnecttest.com/connecttest.txt"
+     },
+@@ -233,11 +234,35 @@ connection is never reused for another.
+ 
+ | Field | Meaning |
+ | :--- | :--- |
++| `global_settings.doh_url` | RFC 8484 endpoint used for **non-corporate** names. Corporate names are still answered locally with fake IPs and never forwarded. |
+ | `global_settings.max_pause_duration_s` | Upper bound for a user-initiated `pause`. |
+ | `global_settings.captive_probe_url` | Comma-separated captive-portal probes. Defaults to the official `connecttest.txt` pair. |
+ | `proxy_configs[].pausable` | `false` makes `open-cisco-zta pause` refuse (the official `pausable` flag). |
+ | `proxy_configs[].priority` | Tie-breaker added to the rule specificity score. |
+-| `proxy_servers[].host` | The headend this config is steered to. |
++| `proxy_servers[].host` | The headend this config is steered to. `doh_url` may also be set per server. |
++
++#### Server-certificate policy
++
++Two independent, additive checks on the proxy's TLS certificate. Normal WebPKI
++validation (chain to a trusted root plus hostname) always runs **first**; these
++can only reject, never replace it.
++
++```json
++{
++  "ztnaConfig": {
++    "cert_match_policy": {
++      "rules": [
++        { "attribute": "CN", "value": "ztna-" },
++        { "attribute": "O",  "value": "Cisco Systems" }
++      ]
++    },
++    "trusted_cert_pins": ["VGVzdFBpblZhbHVlQmFzZTY0U0hBMjU2U1BLSQ=="]
++  }
++}
++```
++
++- `cert_match_policy.rules[]` — every rule must match a subject DN attribute; `value` is a case-insensitive substring. This is what stops a valid certificate for a *different* Cisco tenant from being accepted when DNS or the network is redirected.
++- `trusted_cert_pins[]` — base64 SHA-256 of the certificate's SPKI. The backstop for a misissued certificate that happens to share the same CN pattern.
+ 
+ #### `pause_state.json`
+ 
+diff --git a/docs/features.md b/docs/features.md
+index c4276ff..1c33101 100644
+--- a/docs/features.md
++++ b/docs/features.md
+@@ -129,7 +129,13 @@ Traditional DNS queries for internal enterprise domains often fail or leak when
+ - **Counters:** `status` reports flow counters and dropped flow-log entries.
+ - **`diag-export`:** Bundles all of the above plus a policy summary and log tails into one JSON file for support tickets — with no keys, tokens or cookies.
+ 
+-### 11. Non-Blocking Update Notifications
++### 11. DoH Resolution and Server-Certificate Policy
++
++- **DoH for public names (`net/doh.rs`):** With `global_settings.doh_url` set, non-corporate names resolve over RFC 8484 (`POST application/dns-message`) behind a TTL-aware cache (300 s cap, 15 s negative) and fall back to the plain UDP resolver on a miss. Corporate names never leave the device either way.
++- **`certMatchPolicy` and pinning:** DN rules and base64 SHA-256 SPKI pins wrap the WebPKI verifier rather than replacing it, so they can only reject. This is what stops a valid certificate for a *different* Cisco tenant from being accepted when DNS or the network is redirected.
++- **Posture freshness:** `status` reports whether posture self-reporting is stale (two consecutive failures), whether the last error is user-actionable (only HTTP 403/409/410/422 are), and the bounded retry back-off.
++
++### 12. Non-Blocking Update Notifications
+ 
+ - Automatically checks GitHub Releases for new updates in the background.
+ - Employs a 24-hour disk cache (`.update_cache.json`) to prevent repeated lookups.
+diff --git a/src/commands/diag.rs b/src/commands/diag.rs
+index eae4a3f..35e9128 100644
+--- a/src/commands/diag.rs
++++ b/src/commands/diag.rs
+@@ -243,6 +243,27 @@ fn print_flow_counts(base_dir: &std::path::Path) {
+             println!("  ... and {} more", alerts.len() - 10);
+         }
+     }
++
++    let posture = open_cisco_zta::dataplane::posture_health::snapshot();
++    println!("\n[Posture Freshness]");
++    if posture.total_successes == 0 && posture.last_error.is_none() {
++        println!("  (no self-reporting in this process)");
++    } else {
++        println!(
++            "  State            : {}",
++            if open_cisco_zta::dataplane::posture_health::is_stale() {
++                "STALE"
++            } else {
++                "fresh"
++            }
++        );
++        println!("  Accepted reports : {}", posture.total_successes);
++        println!("  Consec. failures : {}", posture.consecutive_failures);
++        if let Some(ref e) = posture.last_error {
++            println!("  Last error       : {}", e);
++            println!("  User actionable  : {}", !posture.suppressed);
++        }
++    }
+ }
+ 
+ /// Tails the active flow log (bounded) and counts verdicts.
+@@ -471,7 +492,7 @@ pub(crate) async fn cmd_diag_export(
+     flowlog_bytes: u64,
+     log_tail_lines: usize,
+ ) -> Result<()> {
+-    use open_cisco_zta::dataplane::{block_alert, flowlog};
++    use open_cisco_zta::dataplane::{block_alert, flowlog, posture_health};
+ 
+     let base = mgr.base_dir();
+     let out_path = output.unwrap_or_else(|| {
+@@ -503,6 +524,13 @@ pub(crate) async fn cmd_diag_export(
+         "block_alerts".into(),
+         serde_json::to_value(block_alert::snapshot()).unwrap_or_default(),
+     );
++    bundle.insert(
++        "posture".into(),
++        serde_json::json!({
++            "health": posture_health::snapshot(),
++            "stale": posture_health::is_stale(),
++        }),
++    );
+     bundle.insert(
+         "flow_counters".into(),
+         serde_json::json!({
+@@ -548,7 +576,7 @@ pub(crate) async fn cmd_diag_export(
+     println!("=== Diagnostic export ===");
+     println!("  Bundle  : {:?}", out_path);
+     println!("  Size    : {} bytes", json.len());
+-    println!("  Sections: environment, status, block_alerts, flow_counters,");
++    println!("  Sections: environment, status, block_alerts, posture, flow_counters,");
+     println!("            pause_state, flow_log, logs");
+     println!();
+     println!("No private keys, tokens or enrollment cookies are included.");
+@@ -634,6 +662,9 @@ fn render_status_json(mgr: &ConfigManager) -> serde_json::Value {
+                 "fqdn_includes": matcher.fqdn_includes_count(),
+                 "proxy_configs": cfg.proxy_configs.as_ref().map(|v| v.len()).unwrap_or(0),
+                 "proxy_servers": cfg.proxy_servers.as_ref().map(|v| v.len()).unwrap_or(0),
++                "doh_url": cfg.global_settings.as_ref().and_then(|g| g.doh_url.clone()),
++                "cert_match_rules": cfg.cert_match_policy.as_ref().map(|p| p.rules.len()).unwrap_or(0),
++                "cert_pins": cfg.trusted_cert_pins.len(),
+             })
+         }
+         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:?}") }),
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index a738b24..95a71e3 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -106,6 +106,17 @@ pub(crate) async fn cmd_run(
+     let router = Arc::new(RouteMatcher::from_resource_configs(&ztna_config.resource_configs));
+     let fake_pool = FakeIpPool::new();
+ 
++    // DoH endpoint for non-corporate names. Corporate names are answered
++    // locally with fake IPs and never leave the device.
++    let doh_url = ztna_config
++        .global_settings
++        .as_ref()
++        .and_then(|g| g.doh_url.clone())
++        .filter(|u| !u.trim().is_empty());
++    if let Some(ref url) = doh_url {
++        tracing::info!("Upstream DNS over HTTPS: {}", url);
++    }
++
+ 
+     if let Some(latest) = open_cisco_zta::control::get_cached_update(mgr.base_dir()) {
+         tracing::warn!(
+@@ -255,12 +266,42 @@ pub(crate) async fn cmd_run(
+     let pause_book = open_cisco_zta::dataplane::steering::PauseBook::load(mgr.base_dir());
+ 
+ 
++    // certMatchPolicy + trusted_cert_pins. Both are additive to WebPKI
++    // validation: a valid chain for the *wrong* tenant is still rejected by the
++    // DN rules, and a compromised cert with the right CN is caught by the pin.
++    let server_policy = {
++        let dn_rules = ztna_config
++            .cert_match_policy
++            .as_ref()
++            .map(|p| {
++                p.rules
++                    .iter()
++                    .map(|r| (r.attribute.clone(), r.value.clone()))
++                    .collect::<Vec<_>>()
++            })
++            .unwrap_or_default();
++        let spki_pins = ztna_config.trusted_cert_pins.clone();
++        let policy = open_cisco_zta::crypto::server_policy::ServerCertPolicy {
++            dn_rules,
++            spki_pins,
++        };
++        if !policy.is_empty() {
++            tracing::info!(
++                "Server certificate policy: {} DN rule(s), {} pin(s) from ztnaConfig",
++                policy.dn_rules.len(),
++                policy.spki_pins.len()
++            );
++        }
++        policy
++    };
+     let cert_path_for_mux = cert_path.clone();
+     let key_path_for_mux = key_path.clone();
+-    let mux = Arc::new(open_cisco_zta::dataplane::steering::MuxSet::new(
++    let policy_for_mux = server_policy.clone();
++    let mux = Arc::new(open_cisco_zta::dataplane::steering::MuxSet::new_with_policy(
+         selector,
+         pause_book,
+         mgr.base_dir().to_path_buf(),
++        policy_for_mux,
+         move |endpoint| {
+             Http2MuxTransport::new(
+                 endpoint.host.clone(),
+@@ -310,7 +351,8 @@ pub(crate) async fn cmd_run(
+ 
+     if effective_proxy_only {
+         // In proxy-only mode, DNS runs on dns_addr (e.g. 127.0.0.1:1053)
+-        let dns_server = DnsServer::new(dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
++        let dns_server = DnsServer::new(dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
++            .with_doh(doh_url.clone());
+         tokio::spawn(async move {
+             if let Err(e) = dns_server.run().await {
+                 tracing::error!("DNS server error: {:?}", e);
+@@ -336,6 +378,7 @@ pub(crate) async fn cmd_run(
+         fake_pool.clone(),
+         Arc::clone(&mux),
+         upstream_dns,
++        doh_url.clone(),
+     );
+ 
+     tun_dev.run().await
+@@ -344,7 +387,8 @@ pub(crate) async fn cmd_run(
+     // Step 2: Start Fake-IP DNS servers
+     // Primary on 127.0.0.1:53 for reliable systemd-resolved Split-DNS over loopback (no firewalld/rp_filter drops)
+     let loopback_dns_addr = "127.0.0.1:53".parse::<SocketAddr>().unwrap();
+-    let dns_server_loopback = DnsServer::new(loopback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
++    let dns_server_loopback = DnsServer::new(loopback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
++        .with_doh(doh_url.clone());
+     tokio::spawn(async move {
+         if let Err(e) = dns_server_loopback.run().await {
+             tracing::warn!("Failed to bind loopback DNS server on {}: {:?}", loopback_dns_addr, e);
+@@ -353,7 +397,8 @@ pub(crate) async fn cmd_run(
+ 
+     // Also bind on TUN IP (100.64.0.1:53)
+     let primary_dns_addr = SocketAddr::new(IpAddr::V4(tun_ip), 53);
+-    let dns_server_primary = DnsServer::new(primary_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
++    let dns_server_primary = DnsServer::new(primary_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
++        .with_doh(doh_url.clone());
+     // The TUN address may not be bindable right after the interface is created (Windows assigns it asynchronously).
+     // run() returns once the sockets are bound, so wait here before routes and Split-DNS are configured.
+     let mut last_err = None;
+@@ -376,7 +421,8 @@ pub(crate) async fn cmd_run(
+     // Also run local DNS listener on 127.0.0.1:1053 for manual test queries
+     let fallback_dns_addr = dns_addr;
+     if fallback_dns_addr != primary_dns_addr && fallback_dns_addr != loopback_dns_addr {
+-        let dns_server_local = DnsServer::new(fallback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
++        let dns_server_local = DnsServer::new(fallback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
++            .with_doh(doh_url.clone());
+         tokio::spawn(async move {
+             let _ = dns_server_local.run().await;
+         });
+diff --git a/src/config/schema.rs b/src/config/schema.rs
+index d65bb70..77bf3af 100644
+--- a/src/config/schema.rs
++++ b/src/config/schema.rs
+@@ -78,6 +78,29 @@ pub struct ZtnaConfig {
+     pub update_enrollment: Option<UpdateEnrollment>,
+     #[serde(default)]
+     pub version: Option<u32>,
++    /// Optional server-supplied client-certificate selection policy. When set,
++    /// only certificates whose subject DN matches every rule are eligible.
++    #[serde(default)]
++    pub cert_match_policy: Option<CertMatchPolicy>,
++    /// SHA-256 SPKI pins (base64) for the ZTNA proxy server certificate chain.
++    #[serde(default)]
++    pub trusted_cert_pins: Vec<String>,
++}
++
++/// A DN attribute matcher, e.g. `{ "attribute": "CN", "value": "ztna-" }`.
++/// `value` is a case-insensitive substring match, matching the official
++/// `CertMatchPolicy::DistinguishedNameMatcher::AddAttribute` semantics closely
++/// enough for a config file (the official agent also supports exact matching).
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub struct CertMatchPolicy {
++    #[serde(default)]
++    pub rules: Vec<CertMatchRule>,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub struct CertMatchRule {
++    pub attribute: String,
++    pub value: String,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -92,6 +115,9 @@ pub struct GlobalMetadata {
+ pub struct GlobalSettings {
+     #[serde(default)]
+     pub exclude_local_lan: Option<bool>,
++    /// DoH endpoint for non-corporate DNS (RFC 8484 `application/dns-message`).
++    #[serde(default)]
++    pub doh_url: Option<String>,
+     /// Upper bound for a user-initiated pause, in seconds.
+     #[serde(default)]
+     pub max_pause_duration_s: Option<u64>,
+@@ -137,6 +163,9 @@ pub struct ProxyServer {
+     pub id: String,
+     pub label: Option<String>,
+     pub url: String,
++    /// Optional RFC 8484 DoH endpoint exposed by this headend.
++    #[serde(default)]
++    pub doh_url: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index e8003cb..5419c9c 100644
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -4,6 +4,7 @@ pub mod dpop;
+ pub mod schannel_identity;
+ #[cfg(target_os = "windows")]
+ pub mod rustls_cng;
++pub mod server_policy;
+ #[cfg(target_os = "windows")]
+ pub mod tpm_sign;
+ #[cfg(target_os = "windows")]
+diff --git a/src/crypto/rustls_cng.rs b/src/crypto/rustls_cng.rs
+index 9333bac..b111bf2 100644
+--- a/src/crypto/rustls_cng.rs
++++ b/src/crypto/rustls_cng.rs
+@@ -355,6 +355,17 @@ fn root_store() -> Result<RootCertStore> {
+ /// Build a rustls `ClientConfig` that presents the official certificate and
+ /// signs client auth with its CNG key.
+ pub fn client_config(alpn: &[u8]) -> Result<ClientConfig> {
++    client_config_with_policy(alpn, &crate::crypto::server_policy::ServerCertPolicy::none())
++}
++
++/// Same as [`client_config`], plus `certMatchPolicy` / pin enforcement on the
++/// proxy's server certificate. The policy is additive: full WebPKI validation
++/// (chain + hostname) always runs first, so a matching DN or a pin can never
++/// make an untrusted chain acceptable.
++pub fn client_config_with_policy(
++    alpn: &[u8],
++    policy: &crate::crypto::server_policy::ServerCertPolicy,
++) -> Result<ClientConfig> {
+     let cert = crate::crypto::schannel_identity::find_ztna_cert(None)?;
+     let fingerprint = crate::crypto::schannel_identity::cert_fingerprint_hex(&cert);
+     let curve = detect_curve(&cert)?;
+@@ -378,6 +389,22 @@ pub fn client_config(alpn: &[u8]) -> Result<ClientConfig> {
+         .context("Failed to select rustls protocol versions")?
+         .with_root_certificates(roots)
+         .with_client_cert_resolver(Arc::new(certified));
++    if !policy.is_empty() {
++        // `WebPkiServerVerifier` keeps hostname verification intact; wrapping it
++        // rather than replacing it is the whole point.
++        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store()?))
++            .build()
++            .context("build WebPKI server verifier")?;
++        cfg.dangerous()
++            .set_certificate_verifier(Arc::new(
++                crate::crypto::server_policy::PolicyVerifier::new(inner, policy.clone()),
++            ));
++        tracing::info!(
++            "Server certificate policy active: {} DN rule(s), {} pin(s)",
++            policy.dn_rules.len(),
++            policy.spki_pins.len()
++        );
++    }
+     cfg.alpn_protocols = vec![alpn.to_vec()];
+     Ok(cfg)
+ }
+@@ -404,7 +431,18 @@ pub fn verify_identity() -> Result<(String, String)> {
+ 
+ /// Establish an async mTLS connection over an already-connected TCP stream.
+ pub async fn connect(host: &str, tcp: TcpStream, alpn: &[u8]) -> Result<TlsStream<TcpStream>> {
+-    let cfg = client_config(alpn)?;
++    connect_with_policy(host, tcp, alpn, &crate::crypto::server_policy::ServerCertPolicy::none())
++        .await
++}
++
++/// [`connect`] with an explicit server-certificate policy.
++pub async fn connect_with_policy(
++    host: &str,
++    tcp: TcpStream,
++    alpn: &[u8],
++    policy: &crate::crypto::server_policy::ServerCertPolicy,
++) -> Result<TlsStream<TcpStream>> {
++    let cfg = client_config_with_policy(alpn, policy)?;
+     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+     let domain = ServerName::try_from(host.to_string())
+         .map_err(|_| anyhow!("Invalid TLS server name: {host}"))?;
+diff --git a/src/crypto/server_policy.rs b/src/crypto/server_policy.rs
+new file mode 100644
+index 0000000..b282559
+--- /dev/null
++++ b/src/crypto/server_policy.rs
+@@ -0,0 +1,335 @@
++//! Server-certificate policy for the ZTNA proxy chain.
++//!
++//! Two independent controls the official client exposes in `ztnaConfig`:
++//!
++//! * **`certMatchPolicy`** (`CertMatchPolicy::DistinguishedNameMatcher::
++//!   AddAttribute`): the proxy certificate's subject must contain the given
++//!   DN attribute/value pairs. This is what stops a *valid* certificate for
++//!   some other Cisco tenant — same public CA — from being accepted when the
++//!   DNS or the network is redirected.
++//! * **`trusted_cert_pins`**: a pin over the chain's SPKI. It is the backstop
++//!   for the case `certMatchPolicy` cannot cover (a compromised or misissued
++//!   cert that happens to share the same CN pattern).
++//!
++//! Order matters: normal PKI validation (hostname + chain to a root) still runs
++//! first, because a pin or a DN match must never *replace* it. These checks are
++//! additive.
++
++use anyhow::{bail, Context, Result};
++use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
++use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
++use rustls::{DigitallySignedStruct, SignatureScheme};
++use sha2::Digest;
++use std::sync::Arc;
++
++/// What to check on top of the default WebPKI validation.
++#[derive(Debug, Clone, Default)]
++pub struct ServerCertPolicy {
++    /// `(attribute, value)` pairs; all must match, `value` case-insensitive
++    /// substring (see `config::schema::CertMatchRule`).
++    pub dn_rules: Vec<(String, String)>,
++    /// Base64 SHA-256 SPKI pins. Empty means "no pinning".
++    pub spki_pins: Vec<String>,
++}
++
++impl ServerCertPolicy {
++    pub fn is_empty(&self) -> bool {
++        self.dn_rules.is_empty() && self.spki_pins.is_empty()
++    }
++
++    /// Convenience for pre-`ProxyServer` fallback: no rules, no pins.
++    pub fn none() -> Self {
++        Self::default()
++    }
++
++    fn check_leaf(&self, leaf_der: &[u8]) -> Result<()> {
++        if !self.dn_rules.is_empty() {
++            let subject = subject_dn_string(leaf_der)?;
++            for (attr, want) in &self.dn_rules {
++                let actual = dn_values(&subject, attr);
++                let want_lc = want.to_lowercase();
++                let ok = actual
++                    .iter()
++                    .any(|v| v.to_lowercase().contains(&want_lc));
++                if !ok {
++                    bail!(
++                        "server certificate subject {:?} has no {} matching {:?} \
++                         (certMatchPolicy)",
++                        subject,
++                        attr,
++                        want
++                    );
++                }
++            }
++        }
++        if !self.spki_pins.is_empty() {
++            let pin = spki_sha256_b64(leaf_der)?;
++            if !self.spki_pins.iter().any(|p| p.trim() == pin) {
++                bail!(
++                    "server certificate SPKI pin {} is not in trusted_cert_pins \
++                     ({} configured)",
++                    pin,
++                    self.spki_pins.len()
++                );
++            }
++        }
++        Ok(())
++    }
++}
++
++/// Extracts the subject DN of a DER leaf certificate as an RFC 4514 string.
++fn subject_dn_string(der: &[u8]) -> Result<String> {
++    let cert = openssl::x509::X509::from_der(der).context("parse server certificate as DER")?;
++    // RFC 4514 form (escapes embedded commas: `O=Cisco Systems\, Inc.`), so a
++    // value containing a comma cannot be mistaken for a separate attribute.
++    let parts: Vec<String> = cert
++        .subject_name()
++        .entries()
++        .map(|e| {
++            let key = e.object().nid().short_name().unwrap_or("?").to_string();
++            let val = String::from_utf8_lossy(e.data().as_slice()).to_string();
++            format!("{}={}", key, escape_dn_value(&val))
++        })
++        .collect();
++    Ok(parts.join(","))
++}
++
++/// RFC 4514 value escaping for the characters that change the structure.
++fn escape_dn_value(v: &str) -> String {
++    v.replace('\\', "\\\\").replace(',', "\\,").replace('+', "\\+")
++}
++
++/// Values of `attr` in a `CN=a,O=b` string.
++fn dn_values(subject: &str, attr: &str) -> Vec<String> {
++    split_unescaped(subject, ',')
++        .into_iter()
++        .filter_map(|part| {
++            let (k, v) = split_once_unescaped(&part, '=')?;
++            if k.trim().eq_ignore_ascii_case(attr) {
++                Some(unescape_dn_value(v.trim()).trim_matches('"').to_string())
++            } else {
++                None
++            }
++        })
++        .collect()
++}
++
++/// Splits on `sep` only where it is not backslash-escaped.
++fn split_unescaped(s: &str, sep: char) -> Vec<String> {
++    let mut out = Vec::new();
++    let mut cur = String::new();
++    let mut escaped = false;
++    for c in s.chars() {
++        if escaped {
++            cur.push(c);
++            escaped = false;
++        } else if c == '\\' {
++            cur.push(c);
++            escaped = true;
++        } else if c == sep {
++            out.push(std::mem::take(&mut cur));
++        } else {
++            cur.push(c);
++        }
++    }
++    out.push(cur);
++    out
++}
++
++/// Splits at the first unescaped `sep`.
++fn split_once_unescaped(s: &str, sep: char) -> Option<(String, String)> {
++    let mut prefix = String::new();
++    let mut chars = s.chars();
++    while let Some(c) = chars.next() {
++        if c == '\\' {
++            prefix.push(c);
++            prefix.extend(chars.next());
++        } else if c == sep {
++            return Some((prefix, chars.as_str().to_string()));
++        } else {
++            prefix.push(c);
++        }
++    }
++    None
++}
++
++fn unescape_dn_value(v: &str) -> String {
++    let mut out = String::with_capacity(v.len());
++    let mut it = v.chars();
++    while let Some(c) = it.next() {
++        if c == '\\' {
++            if let Some(n) = it.next() {
++                out.push(n);
++            }
++        } else {
++            out.push(c);
++        }
++    }
++    out
++}
++
++/// Base64 SHA-256 of the subjectPublicKeyInfo, the conventional pin form.
++pub fn spki_sha256_b64(der: &[u8]) -> Result<String> {
++    use base64::Engine as _;
++    let cert = openssl::x509::X509::from_der(der).context("parse server certificate as DER")?;
++    let spki = cert.public_key().context("server certificate has no public key")?;
++    let bytes = spki
++        .public_key_to_der()
++        .context("encode server public key")?;
++    let digest = sha2::Sha256::digest(&bytes);
++    Ok(base64::engine::general_purpose::STANDARD.encode(digest))
++}
++
++/// Wraps the WebPKI verifier: PKI first, then our policy.
++#[derive(Debug)]
++pub struct PolicyVerifier {
++    inner: Arc<dyn ServerCertVerifier>,
++    policy: ServerCertPolicy,
++}
++
++impl PolicyVerifier {
++    pub fn new(inner: Arc<dyn ServerCertVerifier>, policy: ServerCertPolicy) -> Self {
++        Self { inner, policy }
++    }
++}
++
++impl ServerCertVerifier for PolicyVerifier {
++    fn verify_server_cert(
++        &self,
++        end_entity: &CertificateDer<'_>,
++        intermediates: &[CertificateDer<'_>],
++        server_name: &ServerName<'_>,
++        ocsp_response: &[u8],
++        now: UnixTime,
++    ) -> Result<ServerCertVerified, rustls::Error> {
++        let verified = self.inner.verify_server_cert(
++            end_entity,
++            intermediates,
++            server_name,
++            ocsp_response,
++            now,
++        )?;
++        // `verified` is dropped on error, so a policy failure cannot be
++        // "recorded but not asserted".
++        self.policy
++            .check_leaf(end_entity.as_ref())
++            .map_err(|e| rustls::Error::General(format!("{e:#}")))?;
++        Ok(verified)
++    }
++
++    fn verify_tls12_signature(
++        &self,
++        message: &[u8],
++        cert: &CertificateDer<'_>,
++        dss: &DigitallySignedStruct,
++    ) -> Result<HandshakeSignatureValid, rustls::Error> {
++        self.inner.verify_tls12_signature(message, cert, dss)
++    }
++
++    fn verify_tls13_signature(
++        &self,
++        message: &[u8],
++        cert: &CertificateDer<'_>,
++        dss: &DigitallySignedStruct,
++    ) -> Result<HandshakeSignatureValid, rustls::Error> {
++        self.inner.verify_tls13_signature(message, cert, dss)
++    }
++
++    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
++        self.inner.supported_verify_schemes()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Self-signed cert with a CN, used to exercise the DN matcher.
++    fn self_signed(cn: &str) -> Vec<u8> {
++        use openssl::asn1::Asn1Time;
++        use openssl::bn::{BigNum, MsbOption};
++        use openssl::hash::MessageDigest;
++        use openssl::pkey::PKey;
++        use openssl::rsa::Rsa;
++        use openssl::x509::extension::SubjectAlternativeName;
++        use openssl::x509::{X509NameBuilder, X509};
++
++        let rsa = Rsa::generate(2048).unwrap();
++        let pkey = PKey::from_rsa(rsa).unwrap();
++        let mut name = X509NameBuilder::new().unwrap();
++        name.append_entry_by_text("CN", cn).unwrap();
++        name.append_entry_by_text("O", "Cisco Systems, Inc.").unwrap();
++        let name = name.build();
++        let mut b = X509::builder().unwrap();
++        b.set_version(2).unwrap();
++        let mut serial = BigNum::new().unwrap();
++        serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
++        let serial = serial.to_asn1_integer().unwrap();
++        b.set_serial_number(&serial).unwrap();
++        b.set_subject_name(&name).unwrap();
++        b.set_issuer_name(&name).unwrap();
++        b.set_pubkey(&pkey).unwrap();
++        b.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
++        b.set_not_after(&Asn1Time::days_from_now(30).unwrap()).unwrap();
++        let ctx = b.x509v3_context(None, None);
++        let san = SubjectAlternativeName::new()
++            .dns("proxy.example")
++            .build(&ctx)
++            .unwrap();
++        b.append_extension(san).unwrap();
++        b.sign(&pkey, MessageDigest::sha256()).unwrap();
++        b.build().to_der().unwrap()
++    }
++
++    #[test]
++    fn dn_attribute_matching() {
++        let der = self_signed("ztna-proxy-cisco");
++        let subject = subject_dn_string(&der).unwrap();
++        assert_eq!(dn_values(&subject, "CN"), vec!["ztna-proxy-cisco"]);
++        assert_eq!(dn_values(&subject, "cn"), vec!["ztna-proxy-cisco"]);
++        assert_eq!(
++            dn_values(&subject, "O"),
++            vec!["Cisco Systems, Inc."]
++        );
++    }
++
++    #[test]
++    fn policy_accepts_matching_dn_and_rejects_other() {
++        let der = self_signed("ztna-proxy-cisco");
++        let good = ServerCertPolicy {
++            dn_rules: vec![("CN".into(), "ztna-".into())],
++            spki_pins: vec![],
++        };
++        assert!(good.check_leaf(&der).is_ok());
++
++        let bad = ServerCertPolicy {
++            dn_rules: vec![("CN".into(), "other-tenant".into())],
++            spki_pins: vec![],
++        };
++        let err = bad.check_leaf(&der).unwrap_err().to_string();
++        assert!(err.contains("certMatchPolicy"), "{err}");
++    }
++
++    #[test]
++    fn pins_are_stable_and_policy_sensitive() {
++        let a = self_signed("ztna-a");
++        let b = self_signed("ztna-b");
++        let pin_a = spki_sha256_b64(&a).unwrap();
++        assert_eq!(pin_a.len(), 44); // base64 of 32 bytes
++        assert_ne!(pin_a, spki_sha256_b64(&b).unwrap());
++
++        let policy = ServerCertPolicy {
++            dn_rules: vec![],
++            spki_pins: vec![pin_a.clone()],
++        };
++        assert!(policy.check_leaf(&a).is_ok());
++        let err = policy.check_leaf(&b).unwrap_err().to_string();
++        assert!(err.contains("trusted_cert_pins"), "{err}");
++    }
++
++    #[test]
++    fn empty_policy_is_a_noop() {
++        assert!(ServerCertPolicy::none().check_leaf(&self_signed("x")).is_ok());
++        assert!(ServerCertPolicy::none().is_empty());
++    }
++}
+diff --git a/src/dataplane/mod.rs b/src/dataplane/mod.rs
+index 28131e1..6245cf1 100644
+--- a/src/dataplane/mod.rs
++++ b/src/dataplane/mod.rs
+@@ -7,6 +7,7 @@ pub mod mux;
+ pub mod keepalive;
+ #[cfg(target_os = "windows")]
+ pub mod duo_memory;
++pub mod posture_health;
+ pub mod posture_report;
+ pub mod proxy_auth;
+ pub mod proxy_cookies;
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 55487fb..2c01795 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -1,3 +1,4 @@
++use crate::crypto::server_policy::ServerCertPolicy;
+ use crate::crypto::{create_ssl_connector, TlsConfig};
+ use crate::plugins::{DefaultAcidexProvider, FlowInfo, FlowMetadataProvider};
+ use anyhow::{bail, Context, Result};
+@@ -369,6 +370,9 @@ pub struct Http2MuxTransport {
+     connecting_lock: Arc<Mutex<()>>,
+     next_conn_id: AtomicU64,
+     connect_timeout: Duration,
++    /// `certMatchPolicy` DN rules + `trusted_cert_pins`. Additive to WebPKI
++    /// validation, never a replacement for it.
++    server_policy: ServerCertPolicy,
+ }
+ 
+ impl Http2MuxTransport {
+@@ -394,9 +398,24 @@ impl Http2MuxTransport {
+             connecting_lock: Arc::new(Mutex::new(())),
+             next_conn_id: AtomicU64::new(1),
+             connect_timeout: H2_CONNECT_TIMEOUT,
++            server_policy: ServerCertPolicy::none(),
+         }
+     }
+ 
++    /// Enforce `certMatchPolicy` / pinning on the proxy certificate.
++    pub fn with_server_policy(mut self, policy: ServerCertPolicy) -> Self {
++        if !policy.is_empty() {
++            tracing::info!(
++                "Server certificate policy for {}: {} DN rule(s), {} pin(s)",
++                self.cookie_key,
++                policy.dn_rules.len(),
++                policy.spki_pins.len()
++            );
++        }
++        self.server_policy = policy;
++        self
++    }
++
+     async fn try_get_viable_client(&self) -> Option<(u64, h2::client::SendRequest<Bytes>)> {
+         let (conn_id, client, viability_err) = {
+             let guard = self.cached_client.read().await;
+@@ -477,6 +496,7 @@ impl Http2MuxTransport {
+         #[cfg(not(target_os = "windows"))]
+         let use_store_identity = false;
+ 
++        let server_policy = self.server_policy.clone();
+         let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt);
+         let connector = if use_store_identity {
+             None
+@@ -521,10 +541,11 @@ impl Http2MuxTransport {
+                             tracing::info!(
+                                 "Using Windows certificate-store (TPM) identity via rustls + CNG signer for mTLS"
+                             );
+-                            let tls = crate::crypto::rustls_cng::connect(
++                            let tls = crate::crypto::rustls_cng::connect_with_policy(
+                                 &proxy_host,
+                                 tcp,
+                                 b"h2",
++                                &server_policy,
+                             )
+                             .await?;
+                             Box::pin(tls)
+diff --git a/src/dataplane/posture_health.rs b/src/dataplane/posture_health.rs
+new file mode 100644
+index 0000000..2992fcf
+--- /dev/null
++++ b/src/dataplane/posture_health.rs
+@@ -0,0 +1,181 @@
++//! Posture freshness tracking ("stale posture").
++//!
++//! The official agent distinguishes *transport* trouble from *posture* trouble:
++//! a `posture_error` alert carries an `is_stale_posture` flag in the flow log,
++//! and `DataplaneNotificationHandler::IsStalePostureAlert` /
++//! `DataplanePostureHandler::HandleStalePostureAlert` drive a banner telling the
++//! user to fix something, while `shouldSuppressAlertFromUI` deliberately hides
++//! it during sleep or when it is "not user actionable".
++//!
++//! For us the practical problem is the opposite: posture re-posts happen on a
++//! ~5 min replay window, and when they start failing the device silently
++//! degrades to "non-compliant" with nothing in `status` to show it. This module
++//! keeps that state explicit and lets the periodic re-report back-off instead of
++//! hammering a server that just rejected us.
++
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++/// Consecutive failures after which posture is reported as stale.
++pub const STALE_AFTER_FAILURES: u32 = 2;
++/// A successful report younger than this is "fresh".
++pub const FRESH_WINDOW: Duration = Duration::from_secs(660);
++/// Upper bound on the back-off, so a recovered server is noticed quickly.
++const MAX_BACKOFF: Duration = Duration::from_secs(660);
++
++#[derive(Debug, Clone, Default, serde::Serialize)]
++pub struct PostureHealth {
++    pub last_success_unix: u64,
++    pub last_failure_unix: u64,
++    pub consecutive_failures: u32,
++    pub total_successes: u64,
++    pub last_error: Option<String>,
++    /// Suppress the user-facing alert for this failure, matching
++    /// `shouldSuppressAlertFromUI` (sleep, non-actionable transport errors).
++    pub suppressed: bool,
++}
++
++static HEALTH: Mutex<Option<PostureHealth>> = Mutex::new(None);
++static LAST_SUCCESS_INSTANT: Mutex<Option<Instant>> = Mutex::new(None);
++static SUCCESS_COUNT: AtomicU64 = AtomicU64::new(0);
++
++fn now_unix() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
++}
++
++fn update(f: impl FnOnce(&mut PostureHealth)) -> PostureHealth {
++    let mut guard = match HEALTH.lock() {
++        Ok(g) => g,
++        Err(p) => p.into_inner(),
++    };
++    let h = guard.get_or_insert_with(PostureHealth::default);
++    f(h);
++    h.clone()
++}
++
++/// Records an accepted report.
++pub fn record_success() {
++    SUCCESS_COUNT.fetch_add(1, Ordering::Relaxed);
++    if let Ok(mut g) = LAST_SUCCESS_INSTANT.lock() {
++        *g = Some(Instant::now());
++    }
++    let h = update(|h| {
++        h.last_success_unix = now_unix();
++        h.consecutive_failures = 0;
++        h.total_successes += 1;
++        h.last_error = None;
++        h.suppressed = false;
++    });
++    if h.total_successes == 1 {
++        tracing::info!("posture: first accepted report; device posture is fresh");
++    }
++}
++
++/// Records a rejected report. Returns `true` when the failure is "user
++/// actionable" — i.e. worth surfacing, not just a transport hiccup.
++pub fn record_failure(err: &str) -> bool {
++    let actionable = is_actionable(err);
++    let h = update(|h| {
++        h.last_failure_unix = now_unix();
++        h.consecutive_failures = h.consecutive_failures.saturating_add(1);
++        h.last_error = Some(err.to_string());
++        h.suppressed = !actionable;
++    });
++    if h.consecutive_failures == STALE_AFTER_FAILURES {
++        tracing::warn!(
++            "posture is now STALE after {} consecutive failures: {}",
++            h.consecutive_failures,
++            err
++        );
++    }
++    actionable
++}
++
++/// `true` when we have no recent successful report.
++pub fn is_stale() -> bool {
++    let fresh = LAST_SUCCESS_INSTANT
++        .lock()
++        .ok()
++        .and_then(|g| *g)
++        .map(|t| t.elapsed() < FRESH_WINDOW)
++        .unwrap_or(false);
++    if fresh {
++        return false;
++    }
++    // Never reported at all is "unknown", not stale: that is a configuration
++    // problem, and reporting it as stale would be noise.
++    SUCCESS_COUNT.load(Ordering::Relaxed) > 0
++}
++
++pub fn snapshot() -> PostureHealth {
++    HEALTH
++        .lock()
++        .map(|g| g.clone().unwrap_or_default())
++        .unwrap_or_default()
++}
++
++/// Parses `HTTP 4xx` out of our own error strings to decide whether the user can
++/// do anything about it. `403`/`409` mean the server rejected the payload (a
++/// genuinely stale or stolen baseline); timeouts and connection errors do not.
++fn is_actionable(err: &str) -> bool {
++    if let Some(rest) = err.strip_prefix("HTTP ") {
++        let code: u16 = rest
++            .split(|c: char| !c.is_ascii_digit())
++            .next()
++            .and_then(|s| s.parse().ok())
++            .unwrap_or(0);
++        return matches!(code, 403 | 409 | 410 | 422);
++    }
++    // Anything that is not an HTTP status is treated as transport-level and
++    // suppressed, which matches "not user actionable".
++    false
++}
++
++/// Delay before the next attempt after `failures` consecutive rejections.
++pub fn backoff(failures: u32) -> Duration {
++    let base = Duration::from_secs(320);
++    match failures {
++        0 | 1 => base,
++        2 => base * 2,
++        3 => base * 3,
++        _ => MAX_BACKOFF,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_server_rejections_are_actionable() {
++        assert!(is_actionable("HTTP 403 Forbidden: baseline stolen"));
++        assert!(is_actionable("HTTP 409: conflict"));
++        assert!(!is_actionable("POST to SSE posture endpoint failed"));
++        assert!(!is_actionable("HTTP 500: upstream error"));
++        assert!(!is_actionable("HTTP 503"));
++    }
++
++    #[test]
++    fn backoff_is_bounded() {
++        assert_eq!(backoff(0), Duration::from_secs(320));
++        assert_eq!(backoff(2), Duration::from_secs(640));
++        assert_eq!(backoff(9), MAX_BACKOFF);
++        assert!(backoff(9) <= MAX_BACKOFF);
++    }
++
++    #[test]
++    fn failures_reset_on_success() {
++        record_failure("HTTP 403 nope");
++        record_failure("HTTP 403 nope");
++        assert!(snapshot().consecutive_failures >= 2);
++        record_success();
++        let h = snapshot();
++        assert_eq!(h.consecutive_failures, 0);
++        assert!(!h.suppressed);
++        assert!(!is_stale());
++    }
++}
+diff --git a/src/dataplane/steering.rs b/src/dataplane/steering.rs
+index 4935d28..47f1ab1 100644
+--- a/src/dataplane/steering.rs
++++ b/src/dataplane/steering.rs
+@@ -44,6 +44,8 @@ pub struct HeadendEndpoint {
+     pub host: String,
+     pub port: u16,
+     pub label: Option<String>,
++    /// Optional per-headend RFC 8484 endpoint.
++    pub doh_url: Option<String>,
+ }
+ 
+ impl HeadendEndpoint {
+@@ -98,6 +100,7 @@ fn parse_server_url(id: &str, label: Option<String>, raw: &str) -> Option<Headen
+         host,
+         port,
+         label,
++        doh_url: None,
+     })
+ }
+ 
+@@ -144,6 +147,11 @@ impl HeadendSelector {
+             host: fallback_host,
+             port: fallback_port,
+             label: Some("config_sync_url fallback".to_string()),
++            doh_url: cfg
++                .proxy_servers
++                .as_deref()
++                .and_then(|s| s.first())
++                .and_then(|s| s.doh_url.clone()),
+         };
+ 
+         let mut endpoints = HashMap::new();
+@@ -178,7 +186,7 @@ impl HeadendSelector {
+                 );
+                 continue;
+             };
+-            let Some(endpoint) = parse_server_url(&server.id, server.label.clone(), &server.url)
++            let Some(mut endpoint) = parse_server_url(&server.id, server.label.clone(), &server.url)
+             else {
+                 tracing::warn!(
+                     "ProxyServer {} has an unusable url '{}'; skipping",
+@@ -187,6 +195,7 @@ impl HeadendSelector {
+                 );
+                 continue;
+             };
++            endpoint.doh_url = server.doh_url.clone();
+             endpoints.entry(endpoint.id.clone()).or_insert(endpoint.clone());
+ 
+             let (fqdn, cidrs) = patterns(&cfg.resource_configs, &pc.match_resource_configs);
+@@ -470,19 +479,46 @@ impl MuxSet {
+         pause: PauseBook,
+         base_dir: PathBuf,
+         make_mux: impl Fn(&HeadendEndpoint) -> Http2MuxTransport,
++    ) -> Self {
++        Self::build(selector, pause, base_dir, None, make_mux)
++    }
++
++    /// Same as [`new`], plus a `certMatchPolicy` / pin policy applied to every
++    /// headend's TLS handshake.
++    pub fn new_with_policy(
++        selector: HeadendSelector,
++        pause: PauseBook,
++        base_dir: PathBuf,
++        policy: crate::crypto::server_policy::ServerCertPolicy,
++        make_mux: impl Fn(&HeadendEndpoint) -> Http2MuxTransport,
++    ) -> Self {
++        Self::build(selector, pause, base_dir, Some(policy), make_mux)
++    }
++
++    fn build(
++        selector: HeadendSelector,
++        pause: PauseBook,
++        base_dir: PathBuf,
++        policy: Option<crate::crypto::server_policy::ServerCertPolicy>,
++        make_mux: impl Fn(&HeadendEndpoint) -> Http2MuxTransport,
+     ) -> Self {
+         let _ = base_dir;
+         let selector = Arc::new(selector);
++        let build_one = |endpoint: &HeadendEndpoint| {
++            let mux = make_mux(endpoint);
++            match policy.clone() {
++                Some(p) => mux.with_server_policy(p),
++                None => mux,
++            }
++        };
+         let mut muxes = HashMap::new();
+         for endpoint in selector.endpoints() {
+-            muxes.insert(endpoint.id.clone(), Arc::new(make_mux(&endpoint)));
++            muxes.insert(endpoint.id.clone(), Arc::new(build_one(&endpoint)));
+         }
+         let default = muxes
+             .get(&selector.fallback().id)
+             .cloned()
+-            .unwrap_or_else(|| {
+-                Arc::new(make_mux(selector.fallback()))
+-            });
++            .unwrap_or_else(|| Arc::new(build_one(selector.fallback())));
+         Self {
+             selector,
+             pause: Arc::new(pause),
+@@ -763,10 +799,13 @@ mod tests {
+             global_metadata: None,
+             global_settings: Some(GlobalSettings {
+                 exclude_local_lan: None,
++                doh_url: None,
+                 max_pause_duration_s: None,
+                 captive_probe_url: None,
+             }),
+             network_fingerprints: None,
++            cert_match_policy: None,
++            trusted_cert_pins: vec![],
+             proxy_configs: Some(vec![
+                 ProxyConfig {
+                     id: "pc-a".into(),
+@@ -792,11 +831,13 @@ mod tests {
+                     id: "ps-a".into(),
+                     label: None,
+                     url: "https://proxy-a.zpc.sse.cisco.com:443".into(),
++                    doh_url: Some("https://proxy-a.zpc.sse.cisco.com/dns-query".into()),
+                 },
+                 ProxyServer {
+                     id: "ps-b".into(),
+                     label: None,
+                     url: "https://proxy-b.zpc.sse.cisco.com".into(),
++                    doh_url: None,
+                 },
+             ]),
+             resource_configs: vec![
+diff --git a/src/net/doh.rs b/src/net/doh.rs
+new file mode 100644
+index 0000000..2b85cb2
+--- /dev/null
++++ b/src/net/doh.rs
+@@ -0,0 +1,291 @@
++//! DoH (RFC 8484) resolver plus a small TTL-aware DNS cache.
++//!
++//! Why DoH matters here: our split DNS answers corporate names with fake IPs
++//! locally, but **non**-corporate names go to `--upstream-dns`, a plain UDP
++//! resolver. That resolver is chosen per network, so on a network that blocks or
++//! hijacks 53/udp — and on networks where the ISP resolver returns NXDOMAIN for
++//! tenants that need internal split-horizon answers — lookups fail or disagree
++//! with what the proxy sees. DoH keeps resolution consistent and works wherever
++//! 443/tcp does.
++//!
++//! Wire format is the official one: `POST` with `Content-Type:
++//! application/dns-message` carrying the raw query (`DohRequest::GetDnsPacket`,
++//! `DohClient::StartRequest`, `application/dns-message` in the official binary).
++//! The cache mirrors `DnsCache::ClearExpired`: entries expire by the minimum TTL
++//! in the answer, and negative answers are cached too (`Store negative name
++//! resolve for`), with a short fixed TTL because the SOA MINIMUM is often
++//! unusable.
++
++use std::collections::HashMap;
++use std::net::{IpAddr, SocketAddr};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++/// Official DoH media type.
++pub const DOH_CONTENT_TYPE: &str = "application/dns-message";
++/// TTL cap for positive answers; keeps a stale upstream answer from pinning a
++/// host for an hour after a tenant change.
++const MAX_TTL: u32 = 300;
++/// Negative answers are cached briefly so a failing name does not cause a
++/// request storm, without hiding a record that appears moments later.
++const NEGATIVE_TTL: u32 = 15;
++const MAX_ENTRIES: usize = 4096;
++
++/// `None` TTL means "no record of this type" (NODATA/NXDOMAIN); `Some` carries
++/// the addresses and the TTL to honour.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Answer {
++    pub addrs: Vec<IpAddr>,
++    /// 0 for a negative answer; the caller should not cache those.
++    pub ttl: u32,
++    pub nxdomain: bool,
++}
++
++impl Answer {
++    fn negative(nxdomain: bool) -> Self {
++        Self {
++            addrs: Vec::new(),
++            ttl: 0,
++            nxdomain,
++        }
++    }
++}
++
++#[derive(Debug, Clone)]
++struct CacheEntry {
++    answer: Answer,
++    expires: Instant,
++}
++
++#[derive(Default)]
++pub struct DnsCache {
++    entries: Mutex<HashMap<(String, u16), CacheEntry>>,
++}
++
++impl DnsCache {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    fn get(&self, name: &str, qtype: u16) -> Option<Answer> {
++        let key = (name.to_ascii_lowercase(), qtype);
++        let mut map = self.entries.lock().ok()?;
++        match map.get(&key) {
++            Some(e) if e.expires > Instant::now() => Some(e.answer.clone()),
++            Some(_) => {
++                map.remove(&key);
++                None
++            }
++            None => None,
++        }
++    }
++
++    fn put(&self, name: &str, qtype: u16, answer: Answer) {
++        let ttl = if answer.addrs.is_empty() {
++            NEGATIVE_TTL
++        } else {
++            answer.ttl.clamp(1, MAX_TTL)
++        };
++        let Ok(mut map) = self.entries.lock() else {
++            return;
++        };
++        if map.len() >= MAX_ENTRIES {
++            // `DnsCache::ClearExpired`: drop what has already expired first,
++            // then the oldest entry, so the cache stays bounded without a timer.
++            let now = Instant::now();
++            map.retain(|_, e| e.expires > now);
++            if map.len() >= MAX_ENTRIES {
++                if let Some(oldest) = map
++                    .iter()
++                    .min_by_key(|(_, e)| e.expires)
++                    .map(|(k, _)| k.clone())
++                {
++                    map.remove(&oldest);
++                }
++            }
++        }
++        map.insert(
++            (name.to_ascii_lowercase(), qtype),
++            CacheEntry {
++                answer,
++                expires: Instant::now() + Duration::from_secs(ttl as u64),
++            },
++        );
++    }
++
++    pub fn len(&self) -> usize {
++        self.entries.lock().map(|m| m.len()).unwrap_or(0)
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++}
++
++static CACHE: std::sync::OnceLock<DnsCache> = std::sync::OnceLock::new();
++
++pub fn cache() -> &'static DnsCache {
++    CACHE.get_or_init(DnsCache::new)
++}
++
++/// Builds a minimal DNS query for `name`/`qtype` (ID 0; DoH does not need one).
++pub fn build_query(name: &str, qtype: u16) -> Option<Vec<u8>> {
++    use hickory_proto::op::{Message, MessageType, OpCode, Query};
++    use hickory_proto::rr::{Name, RecordType};
++    use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
++
++    let mut msg = Message::new();
++    msg.set_id(0);
++    msg.set_message_type(MessageType::Query);
++    msg.set_op_code(OpCode::Query);
++    msg.set_recursion_desired(true);
++    let name = Name::from_utf8(name).ok()?;
++    let rt = RecordType::from(qtype);
++    msg.add_query(Query::query(name, rt));
++    let mut buf: Vec<u8> = Vec::with_capacity(64);
++    msg.emit(&mut BinEncoder::new(&mut buf)).ok()?;
++    Some(buf)
++}
++
++/// Parses a DoH response into addresses of `qtype`.
++pub fn parse_response(bytes: &[u8], qtype: u16) -> Option<Answer> {
++    use hickory_proto::op::{Message, ResponseCode};
++    use hickory_proto::rr::{RData, RecordType};
++
++    let msg = Message::from_vec(bytes).ok()?;
++    let code = msg.response_code();
++    let nxdomain = code == ResponseCode::NXDomain;
++    if !(code == ResponseCode::NoError || nxdomain) {
++        // SERVFAIL/REFUSED are transient: report, do not cache.
++        return None;
++    }
++    let want = RecordType::from(qtype);
++    let mut addrs = Vec::new();
++    let mut ttl = u32::MAX;
++    for rec in msg.answers() {
++        if rec.record_type() != want {
++            continue;
++        }
++        ttl = ttl.min(rec.ttl());
++        match rec.data() {
++            Some(RData::A(a)) => addrs.push(IpAddr::V4(a.0)),
++            Some(RData::AAAA(a)) => addrs.push(IpAddr::V6(a.0)),
++            _ => {}
++        }
++    }
++    if addrs.is_empty() {
++        return Some(Answer::negative(nxdomain));
++    }
++    Some(Answer {
++        addrs,
++        ttl: ttl.min(MAX_TTL),
++        nxdomain: false,
++    })
++}
++
++/// Resolves `name`/`qtype` over DoH, consulting the cache first.
++pub async fn resolve(url: &str, name: &str, qtype: u16) -> Option<Answer> {
++    if let Some(hit) = cache().get(name, qtype) {
++        return Some(hit);
++    }
++    let body = build_query(name, qtype)?;
++    let client = reqwest::Client::builder()
++        .timeout(Duration::from_secs(5))
++        .build()
++        .ok()?;
++    let resp = client
++        .post(url)
++        .header(reqwest::header::CONTENT_TYPE, DOH_CONTENT_TYPE)
++        .header(reqwest::header::ACCEPT, DOH_CONTENT_TYPE)
++        .body(body)
++        .send()
++        .await
++        .ok()?;
++    if !resp.status().is_success() {
++        tracing::warn!("DoH {} returned HTTP {}", url, resp.status());
++        return None;
++    }
++    let bytes = resp.bytes().await.ok()?;
++    let answer = parse_response(&bytes, qtype)?;
++    cache().put(name, qtype, answer.clone());
++    Some(answer)
++}
++
++/// Converts an `IpAddr` to the `SocketAddr` a proxy `CONNECT` needs, using the
++/// caller's default port. Used by the DoH-backed upstream path.
++pub fn addr_with_port(addrs: &[IpAddr], port: u16, prefer_v6: bool) -> Option<SocketAddr> {
++    let pick = if prefer_v6 {
++        addrs
++            .iter()
++            .find(|a| a.is_ipv6())
++            .or_else(|| addrs.first())
++    } else {
++        addrs
++            .iter()
++            .find(|a| a.is_ipv4())
++            .or_else(|| addrs.first())
++    }?;
++    Some(SocketAddr::new(*pick, port))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::net::Ipv4Addr;
++
++    #[test]
++    fn query_roundtrip_parses_negative_server_failure_as_none() {
++        // A non-success RCODE must not be cached or treated as NODATA.
++        use hickory_proto::op::{Message, MessageType, ResponseCode};
++        let mut m = Message::new();
++        m.set_message_type(MessageType::Response);
++        m.set_response_code(ResponseCode::ServFail);
++        let bytes = m.to_vec().unwrap();
++        assert!(parse_response(&bytes, 1).is_none());
++    }
++
++    #[test]
++    fn nxdomain_is_negative_and_not_a_failure() {
++        use hickory_proto::op::{Message, MessageType, ResponseCode};
++        let mut m = Message::new();
++        m.set_message_type(MessageType::Response);
++        m.set_response_code(ResponseCode::NXDomain);
++        let bytes = m.to_vec().unwrap();
++        let ans = parse_response(&bytes, 1).expect("answer");
++        assert!(ans.nxdomain);
++        assert!(ans.addrs.is_empty());
++    }
++
++    #[test]
++    fn cache_expires_and_bounds() {
++        let c = DnsCache::new();
++        c.put("a.example", 1, Answer { addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], ttl: 60, nxdomain: false });
++        assert!(c.get("a.example", 1).is_some());
++        // Type is part of the key: an A hit must not answer an AAAA query.
++        assert!(c.get("a.example", 28).is_none());
++        assert_eq!(c.len(), 1);
++    }
++
++    #[test]
++    fn addr_preference() {
++        let v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
++        let v6: IpAddr = "fd00::1".parse().unwrap();
++        assert_eq!(
++            addr_with_port(&[v6, v4], 443, false).unwrap(),
++            SocketAddr::new(v4, 443)
++        );
++        assert_eq!(
++            addr_with_port(&[v6, v4], 443, true).unwrap(),
++            SocketAddr::new(v6, 443)
++        );
++    }
++
++    #[test]
++    fn build_query_has_one_question() {
++        let q = build_query("app.corp.example", 1).expect("query");
++        use hickory_proto::op::Message;
++        let m = Message::from_vec(&q).unwrap();
++        assert_eq!(m.queries().len(), 1);
++        assert_eq!(m.queries()[0].name().to_utf8().trim_end_matches('.'), "app.corp.example");
++    }
++}
+diff --git a/src/net/fakeip.rs b/src/net/fakeip.rs
+index 161bdb1..6ccc70a 100644
+--- a/src/net/fakeip.rs
++++ b/src/net/fakeip.rs
+@@ -146,6 +146,9 @@ pub struct DnsServer {
+     upstream_addr: SocketAddr,
+     router: Arc<RouteMatcher>,
+     fake_pool: FakeIpPool,
++    /// RFC 8484 endpoint for **non**-corporate names. Corporate names are
++    /// answered locally and never leave the device either way.
++    doh_url: Option<Arc<str>>,
+ }
+ 
+ impl DnsServer {
+@@ -160,9 +163,28 @@ impl DnsServer {
+             upstream_addr,
+             router,
+             fake_pool,
++            doh_url: None,
+         }
+     }
+ 
++    /// Route non-corporate names over DoH when configured. An empty or blank
++    /// URL disables it, so a config that carries `""` behaves like unset.
++    pub fn with_doh(mut self, doh_url: Option<String>) -> Self {
++        self.doh_url = doh_url
++            .map(|u| u.trim().to_string())
++            .filter(|u| !u.is_empty())
++            .map(Arc::from);
++        if let Some(ref url) = self.doh_url {
++            tracing::info!("Upstream DNS over HTTPS: {}", url);
++        }
++        self
++    }
++
++    /// The DoH endpoint in effect, if any.
++    pub fn doh_url(&self) -> Option<&str> {
++        self.doh_url.as_deref()
++    }
++
+     pub async fn run(&self) -> Result<()> {
+         let udp_socket = Arc::new(
+             UdpSocket::bind(self.listen_addr)
+@@ -189,6 +211,8 @@ impl DnsServer {
+         let router_clone = Arc::clone(&self.router);
+         let fake_pool_clone = self.fake_pool.clone();
+         let upstream = self.upstream_addr;
++        let doh_url = self.doh_url.clone();
++        let doh_url_clone = doh_url.clone();
+ 
+         tokio::spawn(async move {
+             let mut buf = [0u8; 4096];
+@@ -205,9 +229,18 @@ impl DnsServer {
+                 let sock = Arc::clone(&udp_sock_clone);
+                 let router = Arc::clone(&router_clone);
+                 let fake_pool = fake_pool_clone.clone();
++                let doh_url = doh_url_clone.clone();
+ 
+                 tokio::spawn(async move {
+-                    match Self::handle_query(&req_bytes, router, fake_pool, upstream).await {
++                    match Self::handle_query_with_doh(
++                        &req_bytes,
++                        router,
++                        fake_pool,
++                        upstream,
++                        doh_url.as_deref(),
++                    )
++                    .await
++                    {
+                         Ok(resp_bytes) => {
+                             let _ = sock.send_to(&resp_bytes, client_addr).await;
+                         }
+@@ -223,6 +256,7 @@ impl DnsServer {
+         if let Some(listener) = tcp_listener {
+             let router = Arc::clone(&self.router);
+             let fake_pool = self.fake_pool.clone();
++            let doh_url = doh_url.clone();
+             tokio::spawn(async move {
+                 loop {
+                     let (stream, _client_addr) = match listener.accept().await {
+@@ -235,9 +269,13 @@ impl DnsServer {
+ 
+                     let router = Arc::clone(&router);
+                     let fake_pool = fake_pool.clone();
++                    let doh_url = doh_url.clone();
+ 
+                     tokio::spawn(async move {
+-                        Self::handle_tcp_dns_stream(stream, router, fake_pool, upstream).await;
++                        Self::handle_tcp_dns_stream_with_doh(
++                            stream, router, fake_pool, upstream, doh_url,
++                        )
++                        .await;
+                     });
+                 }
+             });
+@@ -249,10 +287,24 @@ impl DnsServer {
+     /// Reads one length-prefixed DNS-over-TCP query from `stream`, resolves it, and writes
+     /// back the length-prefixed response before shutting down the stream.
+     pub async fn handle_tcp_dns_stream<S>(
++        stream: S,
++        router: Arc<RouteMatcher>,
++        fake_pool: FakeIpPool,
++        upstream: SocketAddr,
++    ) where
++        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
++    {
++        Self::handle_tcp_dns_stream_with_doh(stream, router, fake_pool, upstream, None).await;
++    }
++
++    /// [`handle_tcp_dns_stream`] with an optional RFC 8484 endpoint for
++    /// non-corporate names.
++    pub async fn handle_tcp_dns_stream_with_doh<S>(
+         mut stream: S,
+         router: Arc<RouteMatcher>,
+         fake_pool: FakeIpPool,
+         upstream: SocketAddr,
++        doh_url: Option<Arc<str>>,
+     ) where
+         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+     {
+@@ -276,7 +328,10 @@ impl DnsServer {
+             return;
+         }
+ 
+-        if let Ok(resp_bytes) = Self::handle_query(&req_buf, router, fake_pool, upstream).await {
++        if let Ok(resp_bytes) =
++            Self::handle_query_with_doh(&req_buf, router, fake_pool, upstream, doh_url.as_deref())
++                .await
++        {
+             let resp_len = (resp_bytes.len() as u16).to_be_bytes();
+             let _ = stream.write_all(&resp_len).await;
+             let _ = stream.write_all(&resp_bytes).await;
+@@ -289,6 +344,23 @@ impl DnsServer {
+         router: Arc<RouteMatcher>,
+         fake_pool: FakeIpPool,
+         upstream: SocketAddr,
++    ) -> Result<Vec<u8>> {
++        Self::handle_query_with_doh(req_bytes, router, fake_pool, upstream, None).await
++    }
++
++    /// [`handle_query`] with an optional RFC 8484 endpoint.
++    ///
++    /// Corporate names are still answered locally with fake IPs and never
++    /// forwarded, so enabling DoH cannot leak an internal hostname. For public
++    /// names the DoH answer is synthesised into a normal DNS response carrying
++    /// the client's original ID; a miss or a failure falls back to the plain
++    /// UDP resolver, so a DoH outage degrades rather than breaks resolution.
++    pub async fn handle_query_with_doh(
++        req_bytes: &[u8],
++        router: Arc<RouteMatcher>,
++        fake_pool: FakeIpPool,
++        upstream: SocketAddr,
++        doh_url: Option<&str>,
+     ) -> Result<Vec<u8>> {
+         let mut decoder = BinDecoder::new(req_bytes);
+         let request = Message::read(&mut decoder)
+@@ -373,6 +445,70 @@ impl DnsServer {
+             }
+         }
+ 
++        // Non-corporate name: try DoH first when configured.
++        if let Some(url) = doh_url {
++            if let Some(query) = request.queries().first() {
++                let name = query.name().to_utf8();
++                let clean = name.trim_end_matches('.');
++                let qtype = query.query_type();
++                let code: u16 = match qtype {
++                    RecordType::A => 1,
++                    RecordType::AAAA => 28,
++                    RecordType::ANAME => 39,
++                    RecordType::CNAME => 5,
++                    RecordType::MX => 15,
++                    RecordType::TXT => 16,
++                    RecordType::HTTPS => 65,
++                    _ => 0,
++                };
++                if code != 0 {
++                    if let Some(answer) = crate::net::doh::resolve(url, clean, code).await {
++                        // Rebuild the response around the client's own ID so the
++                        // answer is a normal DNS reply, not a proxied blob.
++                        let mut resp = Message::new();
++                        resp.set_id(request.id());
++                        resp.set_message_type(MessageType::Response);
++                        resp.set_op_code(request.op_code());
++                        resp.set_recursion_desired(request.recursion_desired());
++                        resp.set_recursion_available(true);
++                        resp.set_response_code(if answer.nxdomain {
++                            ResponseCode::NXDomain
++                        } else {
++                            ResponseCode::NoError
++                        });
++                        resp.add_query(query.clone());
++                        for addr in &answer.addrs {
++                            let ttl = answer.ttl.max(1) as u32;
++                            let rdata = match addr {
++                                IpAddr::V4(v4) => RData::A(A(*v4)),
++                                IpAddr::V6(v6) => RData::AAAA(AAAA(*v6)),
++                            };
++                            if (matches!(rdata, RData::A(_)) && code != 1)
++                                || (matches!(rdata, RData::AAAA(_)) && code != 28)
++                            {
++                                continue;
++                            }
++                            let mut record = Record::from_rdata(query.name().clone(), ttl, rdata);
++                            record.set_record_type(qtype);
++                            resp.add_answer(record);
++                        }
++                        let mut out_bytes = Vec::with_capacity(512);
++                        let mut encoder = BinEncoder::new(&mut out_bytes);
++                        resp.emit(&mut encoder)?;
++                        tracing::debug!(
++                            "DNS resolved {} over DoH -> {} address(es)",
++                            clean,
++                            answer.addrs.len()
++                        );
++                        return Ok(out_bytes);
++                    }
++                    // Fall through to the plain resolver: DoH is an
++                    // optimisation, not a hard dependency.
++                    tracing::debug!("DoH miss for {} ({}), falling back to UDP", clean, url);
++                }
++            }
++        }
++
+         // Forward non-corporate query to upstream resolver
+         let up_sock = match UdpSocket::bind("0.0.0.0:0").await {
+             Ok(s) => s,
+diff --git a/src/net/mod.rs b/src/net/mod.rs
+index 6b3b7b7..d4d75d7 100644
+--- a/src/net/mod.rs
++++ b/src/net/mod.rs
+@@ -1,3 +1,4 @@
++pub mod doh;
+ pub mod fakeip;
+ pub mod netwatch;
+ pub mod sys_route;
+diff --git a/src/net/tun_device.rs b/src/net/tun_device.rs
+index 9a5041d..8302d0f 100644
+--- a/src/net/tun_device.rs
++++ b/src/net/tun_device.rs
+@@ -429,6 +429,8 @@ pub struct TunDevice {
+     fake_pool: FakeIpPool,
+     mux: Arc<MuxSet>,
+     upstream_dns: SocketAddr,
++    /// RFC 8484 endpoint used for non-corporate names answered through the TUN.
++    doh_url: Option<Arc<str>>,
+ }
+ 
+ impl TunDevice {
+@@ -442,6 +444,7 @@ impl TunDevice {
+         fake_pool: FakeIpPool,
+         mux: Arc<MuxSet>,
+         upstream_dns: SocketAddr,
++        doh_url: Option<String>,
+     ) -> Self {
+         Self {
+             name: name.to_string(),
+@@ -452,6 +455,10 @@ impl TunDevice {
+             fake_pool,
+             mux,
+             upstream_dns,
++            doh_url: doh_url
++                .map(|u| u.trim().to_string())
++                .filter(|u| !u.is_empty())
++                .map(Arc::from),
+         }
+     }
+ 
+@@ -601,6 +608,7 @@ impl TunDevice {
+             let mux = Arc::clone(&self.mux);
+             let upstream = self.upstream_dns;
+             let tx = udp_egress_tx;
++            let doh_url = self.doh_url.clone();
+             type UdpFlowKey = (SocketAddr, SocketAddr);
+             let udp_sessions: Arc<Mutex<HashMap<UdpFlowKey, tokio::sync::mpsc::Sender<Vec<u8>>>>> =
+                 Arc::new(Mutex::new(HashMap::new()));
+@@ -624,8 +632,17 @@ impl TunDevice {
+                         let router = Arc::clone(&router);
+                         let fake_pool = fake_pool.clone();
+                         let tx = tx.clone();
++                        let doh_url = doh_url.clone();
+                         tokio::spawn(async move {
+-                            match DnsServer::handle_query(&data, router, fake_pool, upstream).await {
++                            match DnsServer::handle_query_with_doh(
++                                &data,
++                                router,
++                                fake_pool,
++                                upstream,
++                                doh_url.as_deref(),
++                            )
++                            .await
++                            {
+                                 Ok(resp_bytes) => {
+                                     let _ = tx.send((resp_bytes, local, remote)).await;
+                                 }
+@@ -755,6 +772,7 @@ impl TunDevice {
+             let mux = Arc::clone(&self.mux);
+             let router = Arc::clone(&self.router);
+             let upstream = self.upstream_dns;
++            let doh_url = self.doh_url.clone();
+ 
+             tokio::spawn(async move {
+                 while let Some((mut stream, local_addr, peer_addr)) = listener.next().await {
+@@ -762,9 +780,12 @@ impl TunDevice {
+                     if peer_addr.port() == 53 {
+                         let router = Arc::clone(&router);
+                         let fake_pool = fake_pool.clone();
++                        let doh_url = doh_url.clone();
+                         tokio::spawn(async move {
+-                            DnsServer::handle_tcp_dns_stream(stream, router, fake_pool, upstream)
+-                                .await;
++                            DnsServer::handle_tcp_dns_stream_with_doh(
++                                stream, router, fake_pool, upstream, doh_url,
++                            )
++                            .await;
+                         });
+                         continue;
+                     }

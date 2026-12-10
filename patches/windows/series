@@ -27,3 +27,4 @@
 0027-renewal-install.patch
 0028-ipv6-steering-renewal.patch
 0029-flowlog-blockalert-captive.patch
+0030-doh-posture-certpolicy.patch
