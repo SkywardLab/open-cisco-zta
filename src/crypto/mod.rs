@@ -4,6 +4,7 @@ pub mod dpop;
 pub mod schannel_identity;
 #[cfg(target_os = "windows")]
 pub mod rustls_cng;
+pub mod server_policy;
 #[cfg(target_os = "windows")]
 pub mod tpm_sign;
 #[cfg(target_os = "windows")]

@@ -186,6 +186,7 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
 - On Windows (where statically linked `vendored-openssl` has no default trust store), loads trusted root certificates from the Windows system certificate stores (`ROOT` for `CurrentUser` and `LocalMachine` via `schannel`).
 - Automatically loads client certificate chains and P-256 private keys from the configuration directory.
 - Inspects client certificates to verify expiration dates, issuer CAs, and Subject Alternative Names (`SAN URIs`).
+- **Server-certificate policy (`server_policy.rs`).** `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI) are enforced by wrapping the rustls `WebPkiServerVerifier`, never replacing it: full chain + hostname validation runs first, so a matching DN or a pin can only reject, never admit. On the Windows-store identity path the same policy is applied through `connect_with_policy`, so both TLS backends agree. Subject DNs are parsed with escaping-aware helpers — `O=Cisco Systems, Inc.` contains a comma and must not be split on it.
 
 ---
 
@@ -200,7 +201,7 @@ The Fake-IP engine allows transparent interception of corporate domain traffic w
   - **Corporate `A` record queries:** Instantly assigned a synthetic IPv4 from the Fake-IP pool with a short TTL (`5s`).
   - **Corporate `AAAA` record queries:** A synthetic IPv6 inside `fd00:64::/96`, mirroring the IPv4 allocation. Answering NODATA here was only a mitigation: an application with a cached AAAA, a browser resolving over DoH, or an IPv6 literal would reach the resource **outside** the tunnel, which is a policy hole rather than a performance question. `--no-ipv6` restores the old NODATA behaviour.
   - **Corporate Non-A/AAAA queries (`HTTPS` Type 65, `TXT`, `MX`):** Returned immediately with an empty `NOERROR` (NODATA) response. This is critical: forwarding corporate queries upstream causes timeouts and leaks corporate hostnames, while returning `NXDOMAIN` can break applications attempting subsequent `A` queries.
-  - **Public domains:** Recursively forwarded to the upstream resolver (`1.1.1.1:53` by default).
+  - **Public domains:** Recursively forwarded to the upstream resolver. When `global_settings.doh_url` is set, resolution goes over RFC 8484 DoH (`POST application/dns-message`) with a TTL-aware cache (300 s cap, 15 s negative cache) first, falling back to the plain UDP resolver on a miss — so DoH keeps split-horizon answers consistent on networks that hijack port 53, without making resolution depend on it.
 - **Block alerts:** A `403` from the proxy carries a structured alert (`alert_category`, `alert_code`, `short_message`, ...). These are parsed from the response headers (plain or base64 JSON), de-duplicated by `(category, code)`, and surfaced by `status`; a bare `403` with no parseable alert degrades to the status code alone.
 - **EDNS0 Mirroring:** Request EDNS0 extensions are mirrored in DNS responses (`set_dnssec_ok(false)`) to ensure strict compatibility with `systemd-resolved`.
 - **Dual Transport:** Embedded DNS listens simultaneously on UDP and TCP.
@@ -424,6 +425,7 @@ open-cisco-zta/
 │   ├── crypto/               # Cryptography and ACME client
 │   │   ├── acme.rs           # RFC 8555 client with ZtnaUriList & ztna-jwt
 │   │   ├── dpop.rs           # RFC 9449 DPoP proof generator (ES256)
+│   │   ├── server_policy.rs  # certMatchPolicy DN rules + SPKI pinning verifier
 │   │   └── mod.rs            # OpenSSL mTLS engine & certificate inspection
 │   ├── dataplane/            # Data plane tunneling and routing
 │   │   ├── block_alert.rs    # 403 policy-alert parsing (alert_category / alert_code)
@@ -431,12 +433,14 @@ open-cisco-zta/
 │   │   ├── flowlog.rs        # JSONL flow log + process attribution + verdict counters
 │   │   ├── masque.rs         # RFC 9297/9298 MASQUE DATAGRAM capsules & QUIC varint codec (H2UdpStream)
 │   │   ├── mux.rs            # Http2MuxTransport (h2 connection pool, CONNECT, CONNECT-UDP failover)
+│   │   ├── posture_health.rs # Posture freshness, stale detection and retry back-off
 │   │   ├── relay.rs          # Bidirectional stream relay with CLOSE-WAIT bound & initial handshake replay
 │   │   ├── router.rs         # CIDR and wildcard domain RouteMatcher (with live atomic policy updates)
 │   │   ├── socks5.rs         # Local SOCKS5h proxy server
 │   │   ├── steering.rs       # Multi-headend selection + per-proxy_config pause state (MuxSet)
 │   │   └── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
 │   ├── net/                  # Network stack and routing
+│   │   ├── doh.rs            # RFC 8484 DoH resolver + TTL/negative DNS cache
 │   │   ├── fakeip.rs         # Fake-IP pools (198.18.0.0/15, fd00:64::/96) & micro-DNS server
 │   │   ├── netwatch.rs       # Interface-change, suspend/resume and clock-jump notifications
 │   │   ├── sys_route.rs      # System route & Split-DNS manager (Linux systemd-resolved/ip, Windows NRPT/netsh)

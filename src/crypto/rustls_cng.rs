@@ -355,6 +355,17 @@ fn root_store() -> Result<RootCertStore> {
 /// Build a rustls `ClientConfig` that presents the official certificate and
 /// signs client auth with its CNG key.
 pub fn client_config(alpn: &[u8]) -> Result<ClientConfig> {
+    client_config_with_policy(alpn, &crate::crypto::server_policy::ServerCertPolicy::none())
+}
+
+/// Same as [`client_config`], plus `certMatchPolicy` / pin enforcement on the
+/// proxy's server certificate. The policy is additive: full WebPKI validation
+/// (chain + hostname) always runs first, so a matching DN or a pin can never
+/// make an untrusted chain acceptable.
+pub fn client_config_with_policy(
+    alpn: &[u8],
+    policy: &crate::crypto::server_policy::ServerCertPolicy,
+) -> Result<ClientConfig> {
     let cert = crate::crypto::schannel_identity::find_ztna_cert(None)?;
     let fingerprint = crate::crypto::schannel_identity::cert_fingerprint_hex(&cert);
     let curve = detect_curve(&cert)?;
@@ -378,6 +389,22 @@ pub fn client_config(alpn: &[u8]) -> Result<ClientConfig> {
         .context("Failed to select rustls protocol versions")?
         .with_root_certificates(roots)
         .with_client_cert_resolver(Arc::new(certified));
+    if !policy.is_empty() {
+        // `WebPkiServerVerifier` keeps hostname verification intact; wrapping it
+        // rather than replacing it is the whole point.
+        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store()?))
+            .build()
+            .context("build WebPKI server verifier")?;
+        cfg.dangerous()
+            .set_certificate_verifier(Arc::new(
+                crate::crypto::server_policy::PolicyVerifier::new(inner, policy.clone()),
+            ));
+        tracing::info!(
+            "Server certificate policy active: {} DN rule(s), {} pin(s)",
+            policy.dn_rules.len(),
+            policy.spki_pins.len()
+        );
+    }
     cfg.alpn_protocols = vec![alpn.to_vec()];
     Ok(cfg)
 }
@@ -404,7 +431,18 @@ pub fn verify_identity() -> Result<(String, String)> {
 
 /// Establish an async mTLS connection over an already-connected TCP stream.
 pub async fn connect(host: &str, tcp: TcpStream, alpn: &[u8]) -> Result<TlsStream<TcpStream>> {
-    let cfg = client_config(alpn)?;
+    connect_with_policy(host, tcp, alpn, &crate::crypto::server_policy::ServerCertPolicy::none())
+        .await
+}
+
+/// [`connect`] with an explicit server-certificate policy.
+pub async fn connect_with_policy(
+    host: &str,
+    tcp: TcpStream,
+    alpn: &[u8],
+    policy: &crate::crypto::server_policy::ServerCertPolicy,
+) -> Result<TlsStream<TcpStream>> {
+    let cfg = client_config_with_policy(alpn, policy)?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
     let domain = ServerName::try_from(host.to_string())
         .map_err(|_| anyhow!("Invalid TLS server name: {host}"))?;

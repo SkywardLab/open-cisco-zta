@@ -106,6 +106,17 @@ pub(crate) async fn cmd_run(
     let router = Arc::new(RouteMatcher::from_resource_configs(&ztna_config.resource_configs));
     let fake_pool = FakeIpPool::new();
 
+    // DoH endpoint for non-corporate names. Corporate names are answered
+    // locally with fake IPs and never leave the device.
+    let doh_url = ztna_config
+        .global_settings
+        .as_ref()
+        .and_then(|g| g.doh_url.clone())
+        .filter(|u| !u.trim().is_empty());
+    if let Some(ref url) = doh_url {
+        tracing::info!("Upstream DNS over HTTPS: {}", url);
+    }
+
 
     if let Some(latest) = open_cisco_zta::control::get_cached_update(mgr.base_dir()) {
         tracing::warn!(
@@ -255,12 +266,42 @@ pub(crate) async fn cmd_run(
     let pause_book = open_cisco_zta::dataplane::steering::PauseBook::load(mgr.base_dir());
 
 
+    // certMatchPolicy + trusted_cert_pins. Both are additive to WebPKI
+    // validation: a valid chain for the *wrong* tenant is still rejected by the
+    // DN rules, and a compromised cert with the right CN is caught by the pin.
+    let server_policy = {
+        let dn_rules = ztna_config
+            .cert_match_policy
+            .as_ref()
+            .map(|p| {
+                p.rules
+                    .iter()
+                    .map(|r| (r.attribute.clone(), r.value.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let spki_pins = ztna_config.trusted_cert_pins.clone();
+        let policy = open_cisco_zta::crypto::server_policy::ServerCertPolicy {
+            dn_rules,
+            spki_pins,
+        };
+        if !policy.is_empty() {
+            tracing::info!(
+                "Server certificate policy: {} DN rule(s), {} pin(s) from ztnaConfig",
+                policy.dn_rules.len(),
+                policy.spki_pins.len()
+            );
+        }
+        policy
+    };
     let cert_path_for_mux = cert_path.clone();
     let key_path_for_mux = key_path.clone();
-    let mux = Arc::new(open_cisco_zta::dataplane::steering::MuxSet::new(
+    let policy_for_mux = server_policy.clone();
+    let mux = Arc::new(open_cisco_zta::dataplane::steering::MuxSet::new_with_policy(
         selector,
         pause_book,
         mgr.base_dir().to_path_buf(),
+        policy_for_mux,
         move |endpoint| {
             Http2MuxTransport::new(
                 endpoint.host.clone(),
@@ -310,7 +351,8 @@ pub(crate) async fn cmd_run(
 
     if effective_proxy_only {
         // In proxy-only mode, DNS runs on dns_addr (e.g. 127.0.0.1:1053)
-        let dns_server = DnsServer::new(dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
+        let dns_server = DnsServer::new(dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
+            .with_doh(doh_url.clone());
         tokio::spawn(async move {
             if let Err(e) = dns_server.run().await {
                 tracing::error!("DNS server error: {:?}", e);
@@ -336,6 +378,7 @@ pub(crate) async fn cmd_run(
         fake_pool.clone(),
         Arc::clone(&mux),
         upstream_dns,
+        doh_url.clone(),
     );
 
     tun_dev.run().await
@@ -344,7 +387,8 @@ pub(crate) async fn cmd_run(
     // Step 2: Start Fake-IP DNS servers
     // Primary on 127.0.0.1:53 for reliable systemd-resolved Split-DNS over loopback (no firewalld/rp_filter drops)
     let loopback_dns_addr = "127.0.0.1:53".parse::<SocketAddr>().unwrap();
-    let dns_server_loopback = DnsServer::new(loopback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
+    let dns_server_loopback = DnsServer::new(loopback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
+        .with_doh(doh_url.clone());
     tokio::spawn(async move {
         if let Err(e) = dns_server_loopback.run().await {
             tracing::warn!("Failed to bind loopback DNS server on {}: {:?}", loopback_dns_addr, e);
@@ -353,7 +397,8 @@ pub(crate) async fn cmd_run(
 
     // Also bind on TUN IP (100.64.0.1:53)
     let primary_dns_addr = SocketAddr::new(IpAddr::V4(tun_ip), 53);
-    let dns_server_primary = DnsServer::new(primary_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
+    let dns_server_primary = DnsServer::new(primary_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
+        .with_doh(doh_url.clone());
     // The TUN address may not be bindable right after the interface is created (Windows assigns it asynchronously).
     // run() returns once the sockets are bound, so wait here before routes and Split-DNS are configured.
     let mut last_err = None;
@@ -376,7 +421,8 @@ pub(crate) async fn cmd_run(
     // Also run local DNS listener on 127.0.0.1:1053 for manual test queries
     let fallback_dns_addr = dns_addr;
     if fallback_dns_addr != primary_dns_addr && fallback_dns_addr != loopback_dns_addr {
-        let dns_server_local = DnsServer::new(fallback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone());
+        let dns_server_local = DnsServer::new(fallback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
+            .with_doh(doh_url.clone());
         tokio::spawn(async move {
             let _ = dns_server_local.run().await;
         });

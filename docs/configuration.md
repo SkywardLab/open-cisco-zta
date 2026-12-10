@@ -215,6 +215,7 @@ connection is never reused for another.
 {
   "ztnaConfig": {
     "global_settings": {
+      "doh_url": "https://dns.example/dns-query",
       "max_pause_duration_s": 3600,
       "captive_probe_url": "http://www.msftconnecttest.com/connecttest.txt"
     },
@@ -233,11 +234,35 @@ connection is never reused for another.
 
 | Field | Meaning |
 | :--- | :--- |
+| `global_settings.doh_url` | RFC 8484 endpoint used for **non-corporate** names. Corporate names are still answered locally with fake IPs and never forwarded. |
 | `global_settings.max_pause_duration_s` | Upper bound for a user-initiated `pause`. |
 | `global_settings.captive_probe_url` | Comma-separated captive-portal probes. Defaults to the official `connecttest.txt` pair. |
 | `proxy_configs[].pausable` | `false` makes `open-cisco-zta pause` refuse (the official `pausable` flag). |
 | `proxy_configs[].priority` | Tie-breaker added to the rule specificity score. |
-| `proxy_servers[].host` | The headend this config is steered to. |
+| `proxy_servers[].host` | The headend this config is steered to. `doh_url` may also be set per server. |
+
+#### Server-certificate policy
+
+Two independent, additive checks on the proxy's TLS certificate. Normal WebPKI
+validation (chain to a trusted root plus hostname) always runs **first**; these
+can only reject, never replace it.
+
+```json
+{
+  "ztnaConfig": {
+    "cert_match_policy": {
+      "rules": [
+        { "attribute": "CN", "value": "ztna-" },
+        { "attribute": "O",  "value": "Cisco Systems" }
+      ]
+    },
+    "trusted_cert_pins": ["VGVzdFBpblZhbHVlQmFzZTY0U0hBMjU2U1BLSQ=="]
+  }
+}
+```
+
+- `cert_match_policy.rules[]` — every rule must match a subject DN attribute; `value` is a case-insensitive substring. This is what stops a valid certificate for a *different* Cisco tenant from being accepted when DNS or the network is redirected.
+- `trusted_cert_pins[]` — base64 SHA-256 of the certificate's SPKI. The backstop for a misissued certificate that happens to share the same CN pattern.
 
 #### `pause_state.json`
 

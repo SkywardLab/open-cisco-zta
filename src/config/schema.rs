@@ -78,6 +78,29 @@ pub struct ZtnaConfig {
     pub update_enrollment: Option<UpdateEnrollment>,
     #[serde(default)]
     pub version: Option<u32>,
+    /// Optional server-supplied client-certificate selection policy. When set,
+    /// only certificates whose subject DN matches every rule are eligible.
+    #[serde(default)]
+    pub cert_match_policy: Option<CertMatchPolicy>,
+    /// SHA-256 SPKI pins (base64) for the ZTNA proxy server certificate chain.
+    #[serde(default)]
+    pub trusted_cert_pins: Vec<String>,
+}
+
+/// A DN attribute matcher, e.g. `{ "attribute": "CN", "value": "ztna-" }`.
+/// `value` is a case-insensitive substring match, matching the official
+/// `CertMatchPolicy::DistinguishedNameMatcher::AddAttribute` semantics closely
+/// enough for a config file (the official agent also supports exact matching).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertMatchPolicy {
+    #[serde(default)]
+    pub rules: Vec<CertMatchRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertMatchRule {
+    pub attribute: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +115,9 @@ pub struct GlobalMetadata {
 pub struct GlobalSettings {
     #[serde(default)]
     pub exclude_local_lan: Option<bool>,
+    /// DoH endpoint for non-corporate DNS (RFC 8484 `application/dns-message`).
+    #[serde(default)]
+    pub doh_url: Option<String>,
     /// Upper bound for a user-initiated pause, in seconds.
     #[serde(default)]
     pub max_pause_duration_s: Option<u64>,
@@ -137,6 +163,9 @@ pub struct ProxyServer {
     pub id: String,
     pub label: Option<String>,
     pub url: String,
+    /// Optional RFC 8484 DoH endpoint exposed by this headend.
+    #[serde(default)]
+    pub doh_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

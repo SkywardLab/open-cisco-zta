@@ -1,3 +1,4 @@
+use crate::crypto::server_policy::ServerCertPolicy;
 use crate::crypto::{create_ssl_connector, TlsConfig};
 use crate::plugins::{DefaultAcidexProvider, FlowInfo, FlowMetadataProvider};
 use anyhow::{bail, Context, Result};
@@ -369,6 +370,9 @@ pub struct Http2MuxTransport {
     connecting_lock: Arc<Mutex<()>>,
     next_conn_id: AtomicU64,
     connect_timeout: Duration,
+    /// `certMatchPolicy` DN rules + `trusted_cert_pins`. Additive to WebPKI
+    /// validation, never a replacement for it.
+    server_policy: ServerCertPolicy,
 }
 
 impl Http2MuxTransport {
@@ -394,7 +398,22 @@ impl Http2MuxTransport {
             connecting_lock: Arc::new(Mutex::new(())),
             next_conn_id: AtomicU64::new(1),
             connect_timeout: H2_CONNECT_TIMEOUT,
+            server_policy: ServerCertPolicy::none(),
         }
+    }
+
+    /// Enforce `certMatchPolicy` / pinning on the proxy certificate.
+    pub fn with_server_policy(mut self, policy: ServerCertPolicy) -> Self {
+        if !policy.is_empty() {
+            tracing::info!(
+                "Server certificate policy for {}: {} DN rule(s), {} pin(s)",
+                self.cookie_key,
+                policy.dn_rules.len(),
+                policy.spki_pins.len()
+            );
+        }
+        self.server_policy = policy;
+        self
     }
 
     async fn try_get_viable_client(&self) -> Option<(u64, h2::client::SendRequest<Bytes>)> {
@@ -477,6 +496,7 @@ impl Http2MuxTransport {
         #[cfg(not(target_os = "windows"))]
         let use_store_identity = false;
 
+        let server_policy = self.server_policy.clone();
         let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt);
         let connector = if use_store_identity {
             None
@@ -521,10 +541,11 @@ impl Http2MuxTransport {
                             tracing::info!(
                                 "Using Windows certificate-store (TPM) identity via rustls + CNG signer for mTLS"
                             );
-                            let tls = crate::crypto::rustls_cng::connect(
+                            let tls = crate::crypto::rustls_cng::connect_with_policy(
                                 &proxy_host,
                                 tcp,
                                 b"h2",
+                                &server_policy,
                             )
                             .await?;
                             Box::pin(tls)

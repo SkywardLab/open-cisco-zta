@@ -146,6 +146,9 @@ pub struct DnsServer {
     upstream_addr: SocketAddr,
     router: Arc<RouteMatcher>,
     fake_pool: FakeIpPool,
+    /// RFC 8484 endpoint for **non**-corporate names. Corporate names are
+    /// answered locally and never leave the device either way.
+    doh_url: Option<Arc<str>>,
 }
 
 impl DnsServer {
@@ -160,7 +163,26 @@ impl DnsServer {
             upstream_addr,
             router,
             fake_pool,
+            doh_url: None,
         }
+    }
+
+    /// Route non-corporate names over DoH when configured. An empty or blank
+    /// URL disables it, so a config that carries `""` behaves like unset.
+    pub fn with_doh(mut self, doh_url: Option<String>) -> Self {
+        self.doh_url = doh_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .map(Arc::from);
+        if let Some(ref url) = self.doh_url {
+            tracing::info!("Upstream DNS over HTTPS: {}", url);
+        }
+        self
+    }
+
+    /// The DoH endpoint in effect, if any.
+    pub fn doh_url(&self) -> Option<&str> {
+        self.doh_url.as_deref()
     }
 
     pub async fn run(&self) -> Result<()> {
@@ -189,6 +211,8 @@ impl DnsServer {
         let router_clone = Arc::clone(&self.router);
         let fake_pool_clone = self.fake_pool.clone();
         let upstream = self.upstream_addr;
+        let doh_url = self.doh_url.clone();
+        let doh_url_clone = doh_url.clone();
 
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
@@ -205,9 +229,18 @@ impl DnsServer {
                 let sock = Arc::clone(&udp_sock_clone);
                 let router = Arc::clone(&router_clone);
                 let fake_pool = fake_pool_clone.clone();
+                let doh_url = doh_url_clone.clone();
 
                 tokio::spawn(async move {
-                    match Self::handle_query(&req_bytes, router, fake_pool, upstream).await {
+                    match Self::handle_query_with_doh(
+                        &req_bytes,
+                        router,
+                        fake_pool,
+                        upstream,
+                        doh_url.as_deref(),
+                    )
+                    .await
+                    {
                         Ok(resp_bytes) => {
                             let _ = sock.send_to(&resp_bytes, client_addr).await;
                         }
@@ -223,6 +256,7 @@ impl DnsServer {
         if let Some(listener) = tcp_listener {
             let router = Arc::clone(&self.router);
             let fake_pool = self.fake_pool.clone();
+            let doh_url = doh_url.clone();
             tokio::spawn(async move {
                 loop {
                     let (stream, _client_addr) = match listener.accept().await {
@@ -235,9 +269,13 @@ impl DnsServer {
 
                     let router = Arc::clone(&router);
                     let fake_pool = fake_pool.clone();
+                    let doh_url = doh_url.clone();
 
                     tokio::spawn(async move {
-                        Self::handle_tcp_dns_stream(stream, router, fake_pool, upstream).await;
+                        Self::handle_tcp_dns_stream_with_doh(
+                            stream, router, fake_pool, upstream, doh_url,
+                        )
+                        .await;
                     });
                 }
             });
@@ -249,10 +287,24 @@ impl DnsServer {
     /// Reads one length-prefixed DNS-over-TCP query from `stream`, resolves it, and writes
     /// back the length-prefixed response before shutting down the stream.
     pub async fn handle_tcp_dns_stream<S>(
+        stream: S,
+        router: Arc<RouteMatcher>,
+        fake_pool: FakeIpPool,
+        upstream: SocketAddr,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        Self::handle_tcp_dns_stream_with_doh(stream, router, fake_pool, upstream, None).await;
+    }
+
+    /// [`handle_tcp_dns_stream`] with an optional RFC 8484 endpoint for
+    /// non-corporate names.
+    pub async fn handle_tcp_dns_stream_with_doh<S>(
         mut stream: S,
         router: Arc<RouteMatcher>,
         fake_pool: FakeIpPool,
         upstream: SocketAddr,
+        doh_url: Option<Arc<str>>,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
@@ -276,7 +328,10 @@ impl DnsServer {
             return;
         }
 
-        if let Ok(resp_bytes) = Self::handle_query(&req_buf, router, fake_pool, upstream).await {
+        if let Ok(resp_bytes) =
+            Self::handle_query_with_doh(&req_buf, router, fake_pool, upstream, doh_url.as_deref())
+                .await
+        {
             let resp_len = (resp_bytes.len() as u16).to_be_bytes();
             let _ = stream.write_all(&resp_len).await;
             let _ = stream.write_all(&resp_bytes).await;
@@ -289,6 +344,23 @@ impl DnsServer {
         router: Arc<RouteMatcher>,
         fake_pool: FakeIpPool,
         upstream: SocketAddr,
+    ) -> Result<Vec<u8>> {
+        Self::handle_query_with_doh(req_bytes, router, fake_pool, upstream, None).await
+    }
+
+    /// [`handle_query`] with an optional RFC 8484 endpoint.
+    ///
+    /// Corporate names are still answered locally with fake IPs and never
+    /// forwarded, so enabling DoH cannot leak an internal hostname. For public
+    /// names the DoH answer is synthesised into a normal DNS response carrying
+    /// the client's original ID; a miss or a failure falls back to the plain
+    /// UDP resolver, so a DoH outage degrades rather than breaks resolution.
+    pub async fn handle_query_with_doh(
+        req_bytes: &[u8],
+        router: Arc<RouteMatcher>,
+        fake_pool: FakeIpPool,
+        upstream: SocketAddr,
+        doh_url: Option<&str>,
     ) -> Result<Vec<u8>> {
         let mut decoder = BinDecoder::new(req_bytes);
         let request = Message::read(&mut decoder)
@@ -369,6 +441,70 @@ impl DnsServer {
                         );
                         return Ok(out_bytes);
                     }
+                }
+            }
+        }
+
+        // Non-corporate name: try DoH first when configured.
+        if let Some(url) = doh_url {
+            if let Some(query) = request.queries().first() {
+                let name = query.name().to_utf8();
+                let clean = name.trim_end_matches('.');
+                let qtype = query.query_type();
+                let code: u16 = match qtype {
+                    RecordType::A => 1,
+                    RecordType::AAAA => 28,
+                    RecordType::ANAME => 39,
+                    RecordType::CNAME => 5,
+                    RecordType::MX => 15,
+                    RecordType::TXT => 16,
+                    RecordType::HTTPS => 65,
+                    _ => 0,
+                };
+                if code != 0 {
+                    if let Some(answer) = crate::net::doh::resolve(url, clean, code).await {
+                        // Rebuild the response around the client's own ID so the
+                        // answer is a normal DNS reply, not a proxied blob.
+                        let mut resp = Message::new();
+                        resp.set_id(request.id());
+                        resp.set_message_type(MessageType::Response);
+                        resp.set_op_code(request.op_code());
+                        resp.set_recursion_desired(request.recursion_desired());
+                        resp.set_recursion_available(true);
+                        resp.set_response_code(if answer.nxdomain {
+                            ResponseCode::NXDomain
+                        } else {
+                            ResponseCode::NoError
+                        });
+                        resp.add_query(query.clone());
+                        for addr in &answer.addrs {
+                            let ttl = answer.ttl.max(1) as u32;
+                            let rdata = match addr {
+                                IpAddr::V4(v4) => RData::A(A(*v4)),
+                                IpAddr::V6(v6) => RData::AAAA(AAAA(*v6)),
+                            };
+                            if (matches!(rdata, RData::A(_)) && code != 1)
+                                || (matches!(rdata, RData::AAAA(_)) && code != 28)
+                            {
+                                continue;
+                            }
+                            let mut record = Record::from_rdata(query.name().clone(), ttl, rdata);
+                            record.set_record_type(qtype);
+                            resp.add_answer(record);
+                        }
+                        let mut out_bytes = Vec::with_capacity(512);
+                        let mut encoder = BinEncoder::new(&mut out_bytes);
+                        resp.emit(&mut encoder)?;
+                        tracing::debug!(
+                            "DNS resolved {} over DoH -> {} address(es)",
+                            clean,
+                            answer.addrs.len()
+                        );
+                        return Ok(out_bytes);
+                    }
+                    // Fall through to the plain resolver: DoH is an
+                    // optimisation, not a hard dependency.
+                    tracing::debug!("DoH miss for {} ({}), falling back to UDP", clean, url);
                 }
             }
         }

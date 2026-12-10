@@ -243,6 +243,27 @@ fn print_flow_counts(base_dir: &std::path::Path) {
             println!("  ... and {} more", alerts.len() - 10);
         }
     }
+
+    let posture = open_cisco_zta::dataplane::posture_health::snapshot();
+    println!("\n[Posture Freshness]");
+    if posture.total_successes == 0 && posture.last_error.is_none() {
+        println!("  (no self-reporting in this process)");
+    } else {
+        println!(
+            "  State            : {}",
+            if open_cisco_zta::dataplane::posture_health::is_stale() {
+                "STALE"
+            } else {
+                "fresh"
+            }
+        );
+        println!("  Accepted reports : {}", posture.total_successes);
+        println!("  Consec. failures : {}", posture.consecutive_failures);
+        if let Some(ref e) = posture.last_error {
+            println!("  Last error       : {}", e);
+            println!("  User actionable  : {}", !posture.suppressed);
+        }
+    }
 }
 
 /// Tails the active flow log (bounded) and counts verdicts.
@@ -471,7 +492,7 @@ pub(crate) async fn cmd_diag_export(
     flowlog_bytes: u64,
     log_tail_lines: usize,
 ) -> Result<()> {
-    use open_cisco_zta::dataplane::{block_alert, flowlog};
+    use open_cisco_zta::dataplane::{block_alert, flowlog, posture_health};
 
     let base = mgr.base_dir();
     let out_path = output.unwrap_or_else(|| {
@@ -502,6 +523,13 @@ pub(crate) async fn cmd_diag_export(
     bundle.insert(
         "block_alerts".into(),
         serde_json::to_value(block_alert::snapshot()).unwrap_or_default(),
+    );
+    bundle.insert(
+        "posture".into(),
+        serde_json::json!({
+            "health": posture_health::snapshot(),
+            "stale": posture_health::is_stale(),
+        }),
     );
     bundle.insert(
         "flow_counters".into(),
@@ -548,7 +576,7 @@ pub(crate) async fn cmd_diag_export(
     println!("=== Diagnostic export ===");
     println!("  Bundle  : {:?}", out_path);
     println!("  Size    : {} bytes", json.len());
-    println!("  Sections: environment, status, block_alerts, flow_counters,");
+    println!("  Sections: environment, status, block_alerts, posture, flow_counters,");
     println!("            pause_state, flow_log, logs");
     println!();
     println!("No private keys, tokens or enrollment cookies are included.");
@@ -634,6 +662,9 @@ fn render_status_json(mgr: &ConfigManager) -> serde_json::Value {
                 "fqdn_includes": matcher.fqdn_includes_count(),
                 "proxy_configs": cfg.proxy_configs.as_ref().map(|v| v.len()).unwrap_or(0),
                 "proxy_servers": cfg.proxy_servers.as_ref().map(|v| v.len()).unwrap_or(0),
+                "doh_url": cfg.global_settings.as_ref().and_then(|g| g.doh_url.clone()),
+                "cert_match_rules": cfg.cert_match_policy.as_ref().map(|p| p.rules.len()).unwrap_or(0),
+                "cert_pins": cfg.trusted_cert_pins.len(),
             })
         }
         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:?}") }),

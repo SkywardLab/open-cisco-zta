@@ -44,6 +44,8 @@ pub struct HeadendEndpoint {
     pub host: String,
     pub port: u16,
     pub label: Option<String>,
+    /// Optional per-headend RFC 8484 endpoint.
+    pub doh_url: Option<String>,
 }
 
 impl HeadendEndpoint {
@@ -98,6 +100,7 @@ fn parse_server_url(id: &str, label: Option<String>, raw: &str) -> Option<Headen
         host,
         port,
         label,
+        doh_url: None,
     })
 }
 
@@ -144,6 +147,11 @@ impl HeadendSelector {
             host: fallback_host,
             port: fallback_port,
             label: Some("config_sync_url fallback".to_string()),
+            doh_url: cfg
+                .proxy_servers
+                .as_deref()
+                .and_then(|s| s.first())
+                .and_then(|s| s.doh_url.clone()),
         };
 
         let mut endpoints = HashMap::new();
@@ -178,7 +186,7 @@ impl HeadendSelector {
                 );
                 continue;
             };
-            let Some(endpoint) = parse_server_url(&server.id, server.label.clone(), &server.url)
+            let Some(mut endpoint) = parse_server_url(&server.id, server.label.clone(), &server.url)
             else {
                 tracing::warn!(
                     "ProxyServer {} has an unusable url '{}'; skipping",
@@ -187,6 +195,7 @@ impl HeadendSelector {
                 );
                 continue;
             };
+            endpoint.doh_url = server.doh_url.clone();
             endpoints.entry(endpoint.id.clone()).or_insert(endpoint.clone());
 
             let (fqdn, cidrs) = patterns(&cfg.resource_configs, &pc.match_resource_configs);
@@ -471,18 +480,45 @@ impl MuxSet {
         base_dir: PathBuf,
         make_mux: impl Fn(&HeadendEndpoint) -> Http2MuxTransport,
     ) -> Self {
+        Self::build(selector, pause, base_dir, None, make_mux)
+    }
+
+    /// Same as [`new`], plus a `certMatchPolicy` / pin policy applied to every
+    /// headend's TLS handshake.
+    pub fn new_with_policy(
+        selector: HeadendSelector,
+        pause: PauseBook,
+        base_dir: PathBuf,
+        policy: crate::crypto::server_policy::ServerCertPolicy,
+        make_mux: impl Fn(&HeadendEndpoint) -> Http2MuxTransport,
+    ) -> Self {
+        Self::build(selector, pause, base_dir, Some(policy), make_mux)
+    }
+
+    fn build(
+        selector: HeadendSelector,
+        pause: PauseBook,
+        base_dir: PathBuf,
+        policy: Option<crate::crypto::server_policy::ServerCertPolicy>,
+        make_mux: impl Fn(&HeadendEndpoint) -> Http2MuxTransport,
+    ) -> Self {
         let _ = base_dir;
         let selector = Arc::new(selector);
+        let build_one = |endpoint: &HeadendEndpoint| {
+            let mux = make_mux(endpoint);
+            match policy.clone() {
+                Some(p) => mux.with_server_policy(p),
+                None => mux,
+            }
+        };
         let mut muxes = HashMap::new();
         for endpoint in selector.endpoints() {
-            muxes.insert(endpoint.id.clone(), Arc::new(make_mux(&endpoint)));
+            muxes.insert(endpoint.id.clone(), Arc::new(build_one(&endpoint)));
         }
         let default = muxes
             .get(&selector.fallback().id)
             .cloned()
-            .unwrap_or_else(|| {
-                Arc::new(make_mux(selector.fallback()))
-            });
+            .unwrap_or_else(|| Arc::new(build_one(selector.fallback())));
         Self {
             selector,
             pause: Arc::new(pause),
@@ -763,10 +799,13 @@ mod tests {
             global_metadata: None,
             global_settings: Some(GlobalSettings {
                 exclude_local_lan: None,
+                doh_url: None,
                 max_pause_duration_s: None,
                 captive_probe_url: None,
             }),
             network_fingerprints: None,
+            cert_match_policy: None,
+            trusted_cert_pins: vec![],
             proxy_configs: Some(vec![
                 ProxyConfig {
                     id: "pc-a".into(),
@@ -792,11 +831,13 @@ mod tests {
                     id: "ps-a".into(),
                     label: None,
                     url: "https://proxy-a.zpc.sse.cisco.com:443".into(),
+                    doh_url: Some("https://proxy-a.zpc.sse.cisco.com/dns-query".into()),
                 },
                 ProxyServer {
                     id: "ps-b".into(),
                     label: None,
                     url: "https://proxy-b.zpc.sse.cisco.com".into(),
+                    doh_url: None,
                 },
             ]),
             resource_configs: vec![
