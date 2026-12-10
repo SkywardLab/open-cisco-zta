@@ -1,0 +1,445 @@
+From 4ff92907913f74c6661a3383f5f727262ba62c5d Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Thu, 10 Dec 2026 22:02:31 +0800
+Subject: [PATCH] feat(acme): detect identifier drift before a renewal is
+ refused
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Running acme-renew against the real device settled what rejectedIdentifier
+means, and it is not what the docs said.
+
+Measured: the order is accepted (status pending, authorization created), then
+the challenge answer is refused with
+`400 rejectedIdentifier "The server will not issue certificates for the
+identifier"`. Answering the same authorization's `ztna-jwt` challenge with the
+same renewal JWT returns the identical error, so the refusal is not specific to
+the ztna-renew branch and not a property of the JWT.
+
+The cause is a stale view on our side. The CA judges the identifier set against
+its own record of the device, while acme-renew builds that set from the leaf
+certificate's SANs. A leaf issued before the device was re-registered encodes
+the previous registration:
+
+  dhaid            c14b1bea…  vs bfc85f28…
+  ztna:deviceid    1000000028d817dd vs 1000000028e96861
+  ztna:originid    685250525  vs 686385249
+
+originid is assigned by the server, so no client-side change can fix this - the
+detail string is literally correct.
+
+acme-renew now compares the certificate against done_jwt.txt's authoritative
+`identifiers` claim and reports every disagreement before sending anything.
+It only warns: rewriting the order to the server's values would submit a set
+the presented certificate does not attest to, so the honest fix is to
+re-register the device.
+
+Adds `--challenge-type` for diagnosis only (default `ztna-renew` keeps the
+normal path byte-identical); it exists to run the experiment above.
+
+Docs: rewrite §5.1 with the reproduction commands, the three experiments and
+their outcomes, the identifier comparison table, and a correction note - the
+earlier "CA compares the jwk against a key registry" claim and the later
+"error code reused, detail misleading" claim are both wrong.
+---
+ docs/official-client-acme-reverse.md |  49 ++++++--
+ src/cli.rs                           |  11 +-
+ src/commands/acme.rs                 | 173 ++++++++++++++++++++++++++-
+ src/control/enroll.rs                |  21 +++-
+ src/main.rs                          |   2 +
+ 5 files changed, 243 insertions(+), 13 deletions(-)
+
+diff --git a/docs/official-client-acme-reverse.md b/docs/official-client-acme-reverse.md
+index 6d3fd75..d26de71 100644
+--- a/docs/official-client-acme-reverse.md
++++ b/docs/official-client-acme-reverse.md
+@@ -175,7 +175,7 @@ Content-Type: application/jose+json
+ 
+ 这正是 CA 能做 `rejectedIdentifier` 裁决的位置：CA 从这个 identifier 出发判断“当前账户是否有资格为它签发证书”。裁决在 identifier 上，不在公钥上 —— `jwk` 只是签名者身份的载体，它本身不进入这个判断。
+ 
+-> **早期版本此处写的是“CA 拿 `jwk` 比对设备登记表，发现公钥未登记就拒绝”。这个说法是错的，不要再据此做实现。** 有两条反证：其一，同一台设备、同一个公钥，在重新走完 SSO 注册（`...d817dd`）之后就能正常拿到 200，公钥从未变过；其二，`rejectedIdentifier` 的 RFC 7807 响应里 `identifier` 字段回指的始终是设备标识，而不是任何 key/thumbprint。见 §5.1。
++> **早期版本此处写的是“CA 拿 `jwk` 比对设备登记表，发现公钥未登记就拒绝”。这个说法是错的，不要再据此做实现。** 实测见 §5.1：CA 比对的是 identifier 集合，与公钥无关，与 jwk 也无关。
+ 
+ ### 4.2 RENEW 路径（`ztna-renew` / `ztna-c-renew`）
+ 
+@@ -227,19 +227,50 @@ Content-Type: application/jose+json
+ 
+ ## 5. 对本项目的推论
+ 
+-### 5.1 `rejectedIdentifier` 的机理（独立验证）
++### 5.1 `rejectedIdentifier` 的机理（实测确认）
+ 
+ 官方客户端在 ACME 层与我们**完全同构**：同样的三种 challenge、同样的 `ZtnaUriList` identifier、同样只是被动接收服务端错误码。**它没有任何额外的客户端侧证明。**
+ 
+-所以官方能签发，是因为它的设备在服务端**具备为该 identifier 签发的资格**；不是因为它多做了一步。
++**2026-12-10 实测（命令与输出可复现）：**
+ 
+-关于“资格”具体是什么，能确定的只有边界，不能确定内部策略：
++```
++$ open-cisco-zta acme-renew --output-dir /tmp/renew-test
++  [auto] leaf device id : 1000000028d817dd
++  [ACME 3/5] Submitting certificate order (ZtnaUriList)...
++  [order response] {"status":"pending", ...}          ← order 与 authz 都建成
++  [authz FULL] challenges: ztna-jwt(pending), ztna-renew(pending)
++  answering challenge type: ztna-renew
++💥 400 rejectedIdentifier
++   "The server will not issue certificates for the identifier"
++```
++
++三个判别实验，逐一排除可能原因：
++
++| 实验 | 结果 | 排除了 |
++|---|---|---|
++| 同一 JWT 打 `ztna-renew` | 400 rejectedIdentifier | — |
++| 同一 JWT 打 `ztna-jwt` | **400，完全相同的错误** | 「ztna-renew 分支特有逻辑拒绝」 |
++| 看 order 提交阶段 | **成功**（pending，authz 已建） | 「identifier 在订单层就非法」 |
++
++所以拒绝发生在 **challenge 响应**，且与 challenge 类型无关 → 问题在**提交的 identifier 集合**本身。
+ 
+-- **能确定**：这是 CA 侧的准入判断，客户端无法通过构造请求绕过；`identifier` 回指的是设备标识，与提交的公钥无关。
+-- **能确定**：资格可以被重新建立。同一设备重新走完 SSO 注册后，`rejectedIdentifier` 消失。
+-- **不能确定**：服务端依据哪张表、哪个字段做判断。这部分在 CA 内部，没有可观测的接口。
++**真正的机理：CA 按自己对设备的记录裁决，而不是按证书里的 SAN。**
++
++实测对照（`done_jwt.txt` 的权威 `identifiers` vs 证书 SAN）：
++
++| 字段 | 证书 SAN | 服务端记录 |
++|---|---|---|
++| `dhaid` | `c14b1bea…` | `bfc85f28…` |
++| `ztna:deviceid` | `1000000028d817dd` | `1000000028e96861` |
++| `ztna:originid` | `685250525` | `686385249` |
++
++三项全不符。`ztna:originid` 由服务端在注册时分配，客户端无权决定——**证书是设备被重新注册之前签发的，它编码的是过期视图**。CA 比较后拒绝，`detail` 的字面意思就是对的。
++
++> **更正记录**：早期版本称“CA 拿 `jwk` 比对公钥登记表”，错；随后一版又称“错误码被复用、detail 文案误导”，**同样错**——order 阶段通过只是因为 identifier 的资格检查在 challenge 阶段才做，不是措辞问题。两次误判的共同根源都是没有把证书 SAN 和服务端记录放在一起对比。
++>
++> 运行时判据已固化为 `acme-renew` 的 `warn_on_identifier_drift`：不一致时在发请求之前就打印差异，不要再靠人肉比对。
+ 
+-> 因此本项目的正确做法是：把 `rejectedIdentifier` 当作**终端状态**上报给用户，并给出“重新注册设备”的指引。不要试图在客户端侧用字段对齐去“修”它 —— 早期版本正是这么假设的，并因此把排查方向带偏了整整一轮。
++**结论**：`rejectedIdentifier` 是终端状态。证书侧无法修复，只能重新注册设备并重新签发。不要试图通过改 payload 字段绕过。
+ 
+ ### 5.2 续期路径值得对齐的点
+ 
+@@ -317,7 +348,7 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
+ 
+ | 文档 | 关系 |
+ |---|---|
+-| `docs/tpm-computer-key.md` | `rejectedIdentifier` 是服务端准入策略的结论 — **本文独立验证成立**，但“按公钥比对登记表”的具体机理已被证伪，见 §5.1 |
++| `docs/tpm-computer-key.md` | `rejectedIdentifier` 是服务端准入策略的结论 — **本文 §5.1 实测确认**：CA 按自己的设备记录裁决 identifier 集合 |
+ | `docs/dha-staged-enrollment.md` | DHA 两阶段流程 — 本文补充 ACME 层的 challenge 分支 |
+ | `docs/uninstall-identity-sop.md` | "真实续期从未成功验证" — **本文 §5.2 给出 5 个排查方向**（第 1、2 条已落地） |
+ 
+diff --git a/src/cli.rs b/src/cli.rs
+index 253c6f8..583a1af 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -107,7 +107,7 @@ pub(crate) enum Commands {
+         reg_sig_key: String,
+     },
+ 
+-    #[command(about = "RENEWAL: run the ACME ztna-c-renew flow with the official client certificate key (auto-discovers the cert + CNG container in LocalMachine\\MY)")]
++    #[command(about = "RENEWAL: run the ACME ztna-c-renew flow with the official client certificate key (auto-discovers the cert + CNG container in LocalMachine\\MY). Warns before sending if the certificate's SANs disagree with the server's device record, because the CA then refuses with rejectedIdentifier and no client-side change can fix it")]
+     AcmeRenew {
+         /// Device id filter for certificate lookup (default: newest time-valid ZTNA cert)
+         #[arg(long, default_value = None)]
+@@ -136,6 +136,15 @@ pub(crate) enum Commands {
+         /// Output directory for the renewed cert/key pair (default: config dir)
+         #[arg(long, default_value = None)]
+         output_dir: Option<PathBuf>,
++
++        /// Diagnosis only: answer a challenge type other than `ztna-renew`
++        /// with the renewal JWT. The server offers both `ztna-jwt` and
++        /// `ztna-renew` on the same authorization; answering the former with
++        /// a renewal JWT distinguishes "the JWT is rejected" from "the
++        /// ztna-renew branch rejects it". Never affects normal renewal, which
++        /// always answers `ztna-renew`.
++        #[arg(long, default_value = "ztna-renew")]
++        challenge_type: String,
+     },
+ 
+     #[command(about = "Install a renewed certificate pair into LocalMachine\\MY (backs up the current ZTNA leaves first; rolls back if the store does not resolve to the new certificate)")]
+diff --git a/src/commands/acme.rs b/src/commands/acme.rs
+index 98f7398..a4f2ec3 100644
+--- a/src/commands/acme.rs
++++ b/src/commands/acme.rs
+@@ -310,6 +310,7 @@ pub(crate) async fn cmd_acme_renew(
+     leaf_cert_override: Option<&Path>,
+     intermediate_cert_override: Option<&Path>,
+     output_dir_override: Option<&Path>,
++    challenge_type: &str,
+ ) -> Result<()> {
+     use open_cisco_zta::control::enroll::EnrollmentService;
+     use open_cisco_zta::crypto::dpop::DpopSigner;
+@@ -428,6 +429,15 @@ pub(crate) async fn cmd_acme_renew(
+         keys.sort();
+         keys
+     });
++    // The CA decides `rejectedIdentifier` against ITS OWN record of the device,
++    // not against whatever the certificate we happen to hold says. A leaf
++    // issued before the device was re-registered carries a stale view, and the
++    // renewal is then refused with "The server will not issue certificates for
++    // the identifier" — which reads like a policy problem but is really a
++    // mismatch between this SAN set and the server's authoritative
++    // `identifiers` map (see docs/dha-staged-enrollment.md). Compare them up
++    // front so the mismatch is named before the request is sent.
++    warn_on_identifier_drift(mgr.base_dir(), &san_map);
+ 
+     // --- DPoP signer over the TPM key -------------------------------------
+     let dpop = DpopSigner::from_cng_prov(&container, &provider)
+@@ -467,6 +477,7 @@ pub(crate) async fn cmd_acme_renew(
+         &container,
+         &x5c,
+         &out_dir,
++        challenge_type,
+     )
+     .await
+     .context("ACME renewal failed")?;
+@@ -534,6 +545,80 @@ pub(crate) fn acme_enrollment_id_from_dr_jwt(jwt: &str) -> Option<String> {
+         .map(|s| s.to_string())
+ }
+ 
++/// Warn when the certificate's SAN identifiers disagree with the server's
++/// authoritative `identifiers` map (carried by `done_jwt.txt`).
++///
++/// The CA evaluates `rejectedIdentifier` against its own device record. A leaf
++/// issued before the device was re-registered encodes an outdated view: its
++/// `ztna:originid` and `dhaid` name a tenant/agent the server no longer maps to
++/// this device. Renewal then fails with "The server will not issue
++/// certificates for the identifier", which is literally true but easy to
++/// misread as a policy refusal.
++///
++/// This only reports; it does not alter the request. Silently rewriting the
++/// identifiers to the server's view would send a set that the presented
++/// certificate does not attest to, so the mismatch has to be resolved by
++/// re-registering the device, not by patching the order.
++fn warn_on_identifier_drift(base_dir: &Path, san_map: &HashMap<String, String>) {
++    let Ok(raw) = fs::read_to_string(base_dir.join("done_jwt.txt")) else {
++        return;
++    };
++    let Some(authoritative) = authoritative_identifiers(&raw) else {
++        return;
++    };
++
++    let drift = identifier_drift(&authoritative, san_map);
++    if drift.is_empty() {
++        return;
++    }
++    println!("  [warn] certificate SANs disagree with the server's device record:");
++    for (key, local, server) in &drift {
++        println!("    {key}");
++        println!(
++            "      certificate: {}",
++            local.as_deref().unwrap_or("<absent>")
++        );
++        println!("      server     : {server}");
++    }
++    println!(
++        "  [warn] The CA decides rejectedIdentifier against its own record. Renewal\n         \
++         will be refused until this device is re-registered and re-issued, because\n         \
++         the identifiers above cannot be fixed from the certificate side."
++    );
++}
++
++/// Extracts the `identifiers` claim (the server's authoritative map) from a
++/// done JWT.
++fn authoritative_identifiers(jwt: &str) -> Option<HashMap<String, String>> {
++    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
++    use base64::Engine as _;
++    let b64 = jwt.trim().trim_matches('"').split('.').nth(1)?;
++    let claims: serde_json::Value = serde_json::from_slice(&B64.decode(b64).ok()?).ok()?;
++    let map = claims.get("identifiers")?.as_object()?;
++    Some(
++        map.iter()
++            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
++            .collect(),
++    )
++}
++
++/// Returns `(key, local_value, server_value)` for every identifier where the
++/// presented certificate and the server's record disagree. `local_value` is
++/// `None` when the certificate does not carry that identifier at all.
++fn identifier_drift(
++    authoritative: &HashMap<String, String>,
++    san_map: &HashMap<String, String>,
++) -> Vec<(String, Option<String>, String)> {
++    let mut drift: Vec<(String, Option<String>, String)> = authoritative
++        .iter()
++        .filter(|(key, server)| san_map.get(*key) != Some(*server))
++        .map(|(key, server)| (key.clone(), san_map.get(key).cloned(), server.clone()))
++        .collect();
++    // Stable output regardless of HashMap iteration order.
++    drift.sort();
++    drift
++}
++
+ pub(crate) async fn cmd_acme_create_key(
+     container: &str,
+     provider: &str,
+@@ -601,8 +686,7 @@ mod tests {
+ 
+     fn future_exp() -> i64 {
+         use std::time::{SystemTime, UNIX_EPOCH};
+-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 3600
+-    }
++        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 3600    }
+ 
+     fn past_exp() -> i64 {
+         use std::time::{SystemTime, UNIX_EPOCH};
+@@ -679,4 +763,89 @@ mod tests {
+         assert!(err.contains("exp"), "unexpected error: {err}");
+         std::fs::remove_dir_all(&dir).ok();
+     }
++
++    /// The identifiers the certificate carries are what a re-registered device
++    /// would have left behind: the server has moved on, the leaf has not.
++    /// Detect it before the request so the failure is named rather than
++    /// discovered as a misleading 400.
++    #[test]
++    fn identifier_drift_reports_every_disagreement() {
++        use std::collections::HashMap;
++
++        let mut authoritative = HashMap::new();
++        authoritative.insert("urn:cisco:sse:orgid".to_string(), "8431660".to_string());
++        authoritative.insert(
++            "urn:cisco:sse:ztna:deviceid".to_string(),
++            "1000000028e96861".to_string(),
++        );
++        authoritative.insert(
++            "urn:cisco:sse:ztna:originid".to_string(),
++            "686385249".to_string(),
++        );
++
++        let mut san = HashMap::new();
++        san.insert("urn:cisco:sse:orgid".to_string(), "8431660".to_string());
++        san.insert(
++            "urn:cisco:sse:ztna:deviceid".to_string(),
++            "1000000028d817dd".to_string(),
++        );
++        san.insert(
++            "urn:cisco:sse:ztna:originid".to_string(),
++            "685250525".to_string(),
++        );
++
++        let drift = super::identifier_drift(&authoritative, &san);
++        assert_eq!(drift.len(), 2, "only the mismatched keys may appear: {drift:?}");
++        assert_eq!(drift[0].0, "urn:cisco:sse:ztna:deviceid");
++        assert_eq!(drift[0].1.as_deref(), Some("1000000028d817dd"));
++        assert_eq!(drift[0].2, "1000000028e96861");
++        assert_eq!(drift[1].0, "urn:cisco:sse:ztna:originid");
++    }
++
++    /// A certificate that omits an identifier the server insists on is also a
++    /// refusal, and `None` is what distinguishes it from a wrong value.
++    #[test]
++    fn identifier_drift_reports_an_absent_identifier() {
++        use std::collections::HashMap;
++
++        let mut authoritative = HashMap::new();
++        authoritative.insert(
++            "urn:cisco:sse:dhaid".to_string(),
++            "bfc85f28ff5743ad9d32bbc46007ad40".to_string(),
++        );
++
++        let drift = super::identifier_drift(&authoritative, &HashMap::new());
++        assert_eq!(drift.len(), 1);
++        assert_eq!(drift[0].1, None, "absent must not read as a mismatched value");
++    }
++
++    /// Agreement must produce silence, otherwise the warning becomes noise and
++    /// gets ignored on the run that matters.
++    #[test]
++    fn identifier_drift_is_silent_when_the_certificate_agrees() {
++        use std::collections::HashMap;
++
++        let mut map = HashMap::new();
++        map.insert("urn:cisco:sse:orgid".to_string(), "8431660".to_string());
++        map.insert(
++            "urn:cisco:sse:ztna:deviceid".to_string(),
++            "1000000028d817dd".to_string(),
++        );
++        assert!(super::identifier_drift(&map, &map).is_empty());
++    }
++
++    /// The authoritative map comes from the done JWT; a token that predates
++    /// the `identifiers` claim must not be treated as "everything drifted".
++    #[test]
++    fn authoritative_identifiers_requires_the_claim() {
++        let without = jwt_with(serde_json::json!({ "exp": future_exp() }));
++        assert!(super::authoritative_identifiers(&without).is_none());
++
++        let with = jwt_with(serde_json::json!({
++            "exp": future_exp(),
++            "identifiers": { "urn:cisco:sse:orgid": "8431660" },
++        }));
++        let map = super::authoritative_identifiers(&with).expect("claim present");
++        assert_eq!(map.get("urn:cisco:sse:orgid").map(String::as_str), Some("8431660"));
++    }
+ }
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index 51ce67c..cceb1c9 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -1140,6 +1140,7 @@ impl EnrollmentService {
+         key_container: &str,
+         x5c: &[String],
+         output_dir: &Path,
++        challenge_type: &str,
+     ) -> Result<()> {
+         let mut san_uris: Vec<String> = san_map.iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
+         san_uris.sort();
+@@ -1218,12 +1219,30 @@ impl EnrollmentService {
+         println!("  [ACME 4/5] Answering renewal challenge with renewal JWT...");
+         let mut answered_renew: Vec<String> = Vec::new();
+         for authz_url in &order.authorizations {
+-            let wanted = if prefer_c_renew { "ztna-c-renew" } else { "ztna-renew" };
++            // The normal path always answers `ztna-renew`. `--challenge-type`
++            // exists solely so a diagnosis run can answer the *other*
++            // challenge on the same authorization (`ztna-jwt`) with the same
++            // renewal JWT. If that one is accepted while `ztna-renew` is
++            // rejected, the refusal belongs to the ztna-renew branch and not
++            // to the JWT, the certificate, or the identifier.
++            let explicit = !challenge_type.eq_ignore_ascii_case("ztna-renew");
++            let wanted = if explicit {
++                challenge_type
++            } else if prefer_c_renew {
++                "ztna-c-renew"
++            } else {
++                "ztna-renew"
++            };
+             let chall = match acme
+                 .fetch_challenge_typed(authz_url, &dir.new_nonce, wanted)
+                 .await
+             {
+                 Ok(c) => c,
++                Err(e) if explicit => {
++                    return Err(e).with_context(|| {
++                        format!("--challenge-type={challenge_type} was not offered")
++                    })
++                }
+                 Err(e) if prefer_c_renew => {
+                     println!("  ztna-c-renew not offered ({}), falling back to ztna-renew", e);
+                     acme.fetch_challenge_typed(authz_url, &dir.new_nonce, "ztna-renew")
+diff --git a/src/main.rs b/src/main.rs
+index c3bf4ea..5773cfb 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -59,6 +59,7 @@ async fn main() -> Result<()> {
+             leaf_cert,
+             intermediate_cert,
+             output_dir,
++            challenge_type,
+         } => {
+             commands::acme::cmd_acme_renew(
+                 &config_mgr,
+@@ -69,6 +70,7 @@ async fn main() -> Result<()> {
+                 leaf_cert.as_deref(),
+                 intermediate_cert.as_deref(),
+                 output_dir.as_deref(),
++                &challenge_type,
+             )
+             .await
+         }
+-- 
+2.55.0.windows.3
+

@@ -43,3 +43,5 @@
 0043-docs-official-client-acme-reverse.patch
 0044-posture-native-payload.patch
 0045-docs-posture-native-payload.patch
+0046-posture-signing-digest-contract.patch
+0047-acme-identifier-drift.patch

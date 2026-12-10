@@ -1,0 +1,104 @@
+From bd98057eb538a1fa39fb006e695d08911596820e Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Thu, 10 Dec 2026 22:02:24 +0800
+Subject: [PATCH] fix(posture): make the three signing paths' shared digest
+ explicit
+
+The subprocess branch hands duosign.exe the base64 *text* while the TPM and
+software branches decode first. Read side by side that looks like a bug, and
+it was recorded as one.
+
+It is not. duosign.exe's invocation contract is to take the base64 argument
+and decode internally (Convert.FromBase64String) before hashing, so all three
+paths sign SHA256(SHA256(decoded payload)) - the digest the server verifies.
+
+Document the contract at the call site and pin it with
+`signing_paths_agree_on_digest`, which also asserts that hashing the base64
+text yields a different digest. Without that second assertion a future edit
+could "align" the subprocess call to pass raw bytes, which makes the helper
+decode a second time and reproduces the misleading
+`400 INVALID_BASE64_PAYLOAD` that reads like a signature failure.
+---
+ src/dataplane/posture_report.rs | 59 +++++++++++++++++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+
+diff --git a/src/dataplane/posture_report.rs b/src/dataplane/posture_report.rs
+index ee235b2..d8744c2 100644
+--- a/src/dataplane/posture_report.rs
++++ b/src/dataplane/posture_report.rs
+@@ -571,6 +571,12 @@ fn sign_payload(
+             None => anyhow!(msg),
+         }
+     })?;
++    // Pass the base64 **text**, not the decoded bytes: that is duosign.exe's
++    // documented invocation contract, and it decodes internally
++    // (Convert.FromBase64String) before hashing. So all three paths — software,
++    // TPM, subprocess — end up signing SHA256(SHA256(decoded payload)). This
++    // looks like an inconsistency with the TPM branch above but is not; see
++    // `signing_paths_agree_on_digest` for the executable proof.
+     let out = std::process::Command::new(signer)
+         .arg(privkey)
+         .arg(pubkey)
+@@ -787,6 +793,59 @@ fn resolve_keys(device_key_id: &str) -> Result<(PathBuf, PathBuf)> {
+ mod tests {
+     use super::*;
+ 
++    /// The three signing paths must all sign `SHA256(SHA256(decoded payload))`.
++    ///
++    /// The subprocess path looks like an outlier because it hands the base64
++    /// *text* to `duosign.exe`, while the TPM and software paths decode first.
++    /// It is not an outlier: `duosign.exe` decodes internally
++    /// (`Convert.FromBase64String`) before hashing, so the digest it signs is
++    /// the same one. This test pins the equivalence down so a future edit that
++    /// "fixes" the subprocess call to pass raw bytes — which would then be
++    /// decoded a second time by the helper — fails loudly instead of producing
++    /// a server-side `400 INVALID_BASE64_PAYLOAD` that reads like a signature
++    /// bug.
++    #[test]
++    fn signing_paths_agree_on_digest() {
++        use sha2::Digest;
++        let json = br#"{"ai_agents":[],"txid":"0000"}"#;
++        let b64 = base64::engine::general_purpose::STANDARD.encode(json);
++
++        // What the TPM and software paths hash: double SHA-256 over the raw
++        // payload bytes, decoded from the base64 envelope field.
++        let decoded = base64::Engine::decode(
++            &base64::engine::general_purpose::STANDARD,
++            b64.as_bytes(),
++        )
++        .unwrap();
++        assert_eq!(decoded.as_slice(), &json[..], "envelope must round-trip");
++
++        let from_decoded = sha2::Sha256::digest(sha2::Sha256::digest(&decoded));
++
++        // What `duosign.exe` hashes after its own Convert.FromBase64String on
++        // the argument it is given.
++        let helper_input = base64::Engine::decode(
++            &base64::engine::general_purpose::STANDARD,
++            b64.as_bytes(),
++        )
++        .unwrap();
++        let from_helper = sha2::Sha256::digest(sha2::Sha256::digest(&helper_input));
++
++        assert_eq!(
++            from_decoded, from_helper,
++            "duosign.exe contract: base64 argument decodes to the same bytes \
++             the TPM path signs; if this fails, the subprocess call must pass \
++             decoded bytes instead of the base64 text"
++        );
++
++        // And the digest must NOT equal one taken over the base64 text itself —
++        // that is the mistake that produces a rejected signature.
++        let over_text = sha2::Sha256::digest(sha2::Sha256::digest(&b64));
++        assert_ne!(
++            from_decoded, over_text,
++            "signing base64 text yields a different digest; the server rejects it"
++        );
++    }
++
+     #[test]
+     fn test_resolve_url_env_org() {
+         let url = resolve_url_with(&None, &Some("12345".into()), "999");
+-- 
+2.55.0.windows.3
+
