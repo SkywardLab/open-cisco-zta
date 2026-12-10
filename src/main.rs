@@ -654,7 +654,6 @@ async fn cmd_enroll(
     use open_cisco_zta::control::enroll::EnrollmentService;
     use open_cisco_zta::crypto::dpop::DpopSigner;
     use std::io::{self, Write};
-    use std::process::Command;
     use uuid::Uuid;
 
     println!("================================================================================");
@@ -691,8 +690,15 @@ async fn cmd_enroll(
                 tok
             }
             _ => {
-                println!("\nAutomatic capture could not detect cookie. Please paste token manually:");
-                print!("Paste 'elb-sso-jwt' here: ");
+                println!("\nAutomatic capture could not detect the cookie.");
+                println!("[*] Re-opening the SSO page in your default browser...");
+                AutoCookieCapture::open_url(&sso_url);
+                println!("Instructions:");
+                println!("  1. Complete SSO login in your browser.");
+                println!("  2. Once the page displays \"You've successfully logged in...\", open DevTools (F12).");
+                println!("  3. Go to Application / Storage -> Cookies (for enroll-ui.ztna.sse.cisco.com).");
+                println!("  4. Copy the value of cookie: 'elb-sso-jwt'");
+                print!("\nPaste the 'elb-sso-jwt' token here: ");
                 io::stdout().flush()?;
                 let mut input = String::new();
                 io::stdin().read_line(&mut input)?;
@@ -700,11 +706,7 @@ async fn cmd_enroll(
             }
         }
     } else {
-        #[cfg(target_os = "windows")]
-        let _ = Command::new("cmd").args(["/C", "start", "", &sso_url]).spawn();
-        #[cfg(not(target_os = "windows"))]
-        let _ = Command::new("xdg-open").arg(&sso_url).spawn();
-
+        AutoCookieCapture::open_url(&sso_url);
         println!("Instructions:");
         println!("  1. Complete SSO login in your browser.");
         println!("  2. Once the page displays \"You've successfully logged in...\", open DevTools (F12).");
@@ -875,7 +877,9 @@ async fn cmd_enroll(
     println!("You can now run:");
     #[cfg(target_os = "windows")]
     println!("  open-cisco-zta.exe run\n");
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    println!("  open-cisco-zta run --proxy-only\n");
+    #[cfg(all(unix, not(target_os = "macos")))]
     println!("  sudo open-cisco-zta run\n");
 
     Ok(())

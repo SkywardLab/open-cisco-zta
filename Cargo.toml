@@ -80,8 +80,10 @@ schannel = "0.1"
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 tun = { version = "0.6", features = ["async"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 foreign-types = "0.3"
 
 [features]

@@ -2,7 +2,7 @@
 
 **open-cisco-zta** is an open-source, high-performance alternative client for **Cisco Secure Access ZTNA (Zero Trust Network Access)** written in **Rust**. It runs as a standalone userspace binary without requiring proprietary background daemons, kernel extensions, or heavy agents.
 
-It natively supports **Linux** and **Windows**, complete with **OS Posture Spoofing** capabilities. On **macOS**, only unprivileged **SOCKS5h proxy** mode (`--proxy-only`) is available. Building on macOS does not establish that standalone enrollment works with your Cisco Secure Access tenant.
+It natively supports **Linux**, **Windows**, and **macOS**. Linux and Windows add full TUN mode with **OS Posture Spoofing**; macOS runs the unprivileged **SOCKS5h proxy** mode (`--proxy-only`), enrolls through the native browser SSO flow, keeps the issued mTLS identity in the login **Keychain**, and reports a genuine macOS posture profile. Whether a macOS device is admitted still depends on your tenant's posture policy.
 
 ---
 
@@ -93,7 +93,7 @@ sudo pacman -S --needed base-devel pkgconf openssl
 - Windows 10 / Windows 11 (64-bit).
 - For TUN mode: Administrator rights and [`wintun.dll`](https://www.wintun.net/) (amd64) placed next to `open-cisco-zta.exe`. Not needed for `--proxy-only`.
 - Microsoft Edge, Google Chrome, or Brave for browser SSO token capture.
-- Python 3 with `websockets` (`pip install websockets`) for automated SSO cookie capture (optional; manual token entry is always available).
+- No Python runtime is needed: the SSO cookie is captured by the client's built-in DevTools (CDP) WebSocket implementation. If a Python 3 with `websockets` happens to be installed it is used only as an extra fallback.
 
 ---
 
@@ -204,7 +204,7 @@ All packages and checksums will be placed in the `dist/` folder. For release tag
 Enroll your machine with your organization's Cisco Secure Access tenant:
 
 ```bash
-# On Linux (run as your regular user, not sudo):
+# On Linux or macOS (run as your regular user, not sudo):
 open-cisco-zta enroll
 
 # On Windows:

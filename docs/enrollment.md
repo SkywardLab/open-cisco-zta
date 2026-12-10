@@ -77,18 +77,18 @@ sequenceDiagram
 ### Phase 2: Browser SSO Authentication & Cookie Capture
 
 To eliminate manual token extraction:
-1. `open-cisco-zta` detects installed Chromium browsers (Edge, Chrome, Brave).
+1. `open-cisco-zta` detects installed Chromium browsers (Edge, Chrome, Brave, Chromium), including the macOS application bundles (`/Applications/Google Chrome.app`, `/Applications/Microsoft Edge.app`, …).
 2. It spawns the browser with an ephemeral profile directory and flags:
-   - `--remote-debugging-port=0`
+   - `--remote-debugging-port=<free port>`
    - `--user-data-dir=<temp_dir>`
    - `--no-first-run --no-default-browser-check`
-3. A local background task connects to the Chrome DevTools Protocol (CDP) WebSocket.
-4. It enables network tracking (`Network.enable`) and listens for cookies targeting `sso-end-url`.
-5. When the user completes authentication in their browser, the `elb-sso-jwt` cookie is captured automatically and the temporary browser process is terminated.
+3. A local background task opens the DevTools Protocol (CDP) WebSocket. The WebSocket client is built into the binary (a minimal RFC 6455 implementation over loopback TCP), so no Python runtime or third-party package is required — which is what makes automated enrollment work on a stock macOS install.
+4. It calls `Network.getCookies` on the active page until the `elb-sso-jwt` cookie appears.
+5. When the user completes authentication in their browser, the cookie is captured automatically and the temporary browser process is terminated.
 6. The JWT payload is parsed to extract user identity (`urn:cisco:sse:userid`), tenant organization ID (`urn:cisco:sse:orgid`), and API endpoints.
 
 > [!NOTE]
-> **Manual Fallback:** If browser automation fails or Python with `websockets` is not installed, the client prints the SSO URL and prompts the user to paste the `elb-sso-jwt` token manually. You can also pass it directly using `open-cisco-zta enroll --token <jwt>`.
+> **Manual Fallback:** If browser automation fails (for example Safari is the only browser installed, or the DevTools endpoint is blocked), the client re-opens the SSO URL in your default browser and prompts you to paste the `elb-sso-jwt` token manually. You can also pass it directly using `open-cisco-zta enroll --token <jwt>`. `open-cisco-zta` uses `open` on macOS, `start` on Windows, and `xdg-open` elsewhere.
 
 ---
 
