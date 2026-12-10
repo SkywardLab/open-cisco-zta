@@ -137,3 +137,8 @@ required-features = ["probes"]
 name = "tpm_probe"
 path = "probes/tpm_probe.rs"
 required-features = ["probes"]
+
+[[test]]
+name = "jkt_probe"
+path = "probes/jkt_probe.rs"
+required-features = ["probes"]

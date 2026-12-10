@@ -577,8 +577,8 @@ pub(crate) async fn cmd_dha_init(mgr: &ConfigManager, pubkey: Option<&std::path:
 
     let dha_reg_url = "https://enroll.ztna.sse.cisco.com/dhaEnrollInit";
     let svc = EnrollmentService::new();
-    let (dha_jwt, dha_claims, dha_dpop) = svc
-        .register_dha_with_pubkey(
+    let (dha_jwt, dha_claims, dha_dpop, jwt_type) = svc
+        .register_dha_init_token(
             dha_reg_url,
             &sso_jwt,
             &dr_jwt,
@@ -597,8 +597,35 @@ pub(crate) async fn cmd_dha_init(mgr: &ConfigManager, pubkey: Option<&std::path:
 
     let init_jwt_path = dir.join("init_jwt.txt");
     fs::write(&init_jwt_path, &dha_jwt)?;
-    println!("  dhaEnrollInit OK (ZTNA Device ID: {})",
-        dha_claims.ztna_device_id.as_deref().unwrap_or("?"));
+    println!(
+        "  dhaEnrollInit OK (ZTNA Device ID: {})",
+        dha_claims.ztna_device_id.as_deref().unwrap_or("?")
+    );
+    println!(
+        "  JWT type            : {}",
+        if jwt_type.is_empty() { "<none>" } else { &jwt_type }
+    );
+    if jwt_type.eq_ignore_ascii_case("dha-enroll-init-jwt") {
+        // The init JWT is legitimate and carries duo_enrollment_token (txid),
+        // which is exactly what `dha-register` needs.
+        println!("  [i] Server returned an INIT jwt, not a done jwt.");
+        println!("      That is expected for the staged flow: it still carries the");
+        println!("      duo_enrollment_token (txid). Continue with `dha-register`.");
+    }
+    // duo_enrollment_token is a top-level claim, not an entry in `identifiers`.
+    {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        if let Some(payload) = dha_jwt.split('.').nth(1) {
+            if let Ok(raw) = URL_SAFE_NO_PAD.decode(payload) {
+                if let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if let Some(txid) = claims["duo_enrollment_token"].as_str() {
+                        println!("  duo_enrollment_token: {txid}");
+                    }
+                }
+            }
+        }
+    }
     println!("  Init JWT saved to {:?}", init_jwt_path);
     Ok(())
 }

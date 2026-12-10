@@ -423,6 +423,90 @@ impl EnrollmentService {
         Ok(result)
     }
 
+    /// `dhaEnrollInit` counterpart that returns the JWT *and* the server's
+    /// `SSE-Enroll-JWT-Type` marker instead of rejecting an `init` reply.
+    ///
+    /// The full `enroll` flow wants a done JWT and must not silently continue
+    /// on an init response, which is what [`register_dha_with_pubkey`] enforces.
+    /// The staged `dha-init` command is the opposite: its whole job is to
+    /// capture whatever `dhaEnrollInit` hands back — including the init JWT,
+    /// which carries the `duo_enrollment_token` (txid) needed by
+    /// `dha-register` — so the caller can decide what to do with it.
+    pub async fn register_dha_init_token(
+        &self,
+        dha_reg_url: &str,
+        sso_jwt: &str,
+        dr_jwt: &str,
+        dpop: &DpopSigner,
+        os_profile: crate::plugins::OsProfile,
+        dha_enroll_pubkey_override: Option<&str>,
+    ) -> Result<(String, SsoClaims, DpopSigner, String)> {
+        let dha_dpop = DpopSigner::new_random();
+        let dha_enroll_pubkey = match dha_enroll_pubkey_override {
+            Some(pem) => pem.to_string(),
+            None => dha_dpop.public_key_pem()?,
+        };
+        let acidex = crate::plugins::acidex::AcidexPayload::with_profile(os_profile).acidex;
+
+        let body_json = serde_json::json!({
+            "acidex": acidex,
+            "dha_enroll_pubkey": dha_enroll_pubkey,
+        });
+        let body_bytes = serde_json::to_vec(&body_json)?;
+
+        let dpop_proof =
+            dpop.generate_dha_proof("POST", dha_reg_url, sso_jwt, dr_jwt, &body_bytes)?;
+        let auth_header = format!("DPOP {}, DPOP {}", sso_jwt, dr_jwt);
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?;
+
+        let request_id = uuid::Uuid::new_v4();
+        let resp = client
+            .post(dha_reg_url)
+            .header(AUTHORIZATION, &auth_header)
+            .header("Dpop", &dpop_proof)
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-request-id", request_id.to_string())
+            .body(body_bytes)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| {
+                format!("DHA registration request failed (x-request-id: {request_id})")
+            })?;
+
+        let status = resp.status();
+        let jwt_type = resp
+            .headers()
+            .get("SSE-Enroll-JWT-Type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let text = resp.text().await.map_err(reqwest::Error::without_url).with_context(|| {
+            format!(
+                "Could not read DHA registration response (HTTP {}, x-request-id: {request_id})",
+                status.as_u16()
+            )
+        })?;
+
+        if !status.is_success() {
+            bail!(
+                "DHA registration rejected (HTTP {}, x-request-id: {request_id})",
+                status.as_u16()
+            );
+        }
+
+        let (dha_jwt, dha_claims) = Self::parse_dha_token(&text).map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid DHA enrollment token response (HTTP {}, x-request-id: {request_id})",
+                status.as_u16()
+            )
+        })?;
+        Ok((dha_jwt, dha_claims, dha_dpop, jwt_type))
+    }
+
     fn process_dha_response(
         status: reqwest::StatusCode,
         request_id: uuid::Uuid,
