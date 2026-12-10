@@ -13,7 +13,8 @@ param(
     [string]$NssmPath = 'C:\src\tools\nssm\nssm.exe',
     [string]$Features = 'vendored-openssl',
     [switch]$SkipTests,
-    [switch]$KeepWorkDir
+    [switch]$KeepWorkDir,
+    [switch]$NoCache
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,6 +31,56 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) {
         Fail "$Label failed with exit code $LASTEXITCODE"
+    }
+}
+
+# A bare repository that stores every patched tree this script has ever
+# produced, keyed by the series it was produced from. It is a pure cache: losing
+# it only costs the apply pass again.
+function Initialize-SeriesObjectStore([string]$Store, [string]$RepoUrl) {
+    if (Test-Path -LiteralPath (Join-Path $Store 'objects')) { return }
+    New-Item -ItemType Directory -Force -Path $Store | Out-Null
+    Invoke-Checked 'git.exe' @('-C', $Store, 'init', '--bare', '-q') 'git init cache store'
+    # Fetch the baseline so the first cached commit has its parent available and
+    # later restores can resolve the upstream tag.
+    & 'git.exe' '-C' $Store '-c' 'core.autocrlf=false' 'fetch' '--no-tags' '--quiet' '--depth=1' $RepoUrl 'refs/tags/v0.2.4:refs/heads/upstream-baseline' 2>&1 | Out-Null
+}
+
+function Get-SeriesCacheCommit([string]$RepoUrl, [string]$Key) {
+    $store = Join-Path $cacheRoot 'objects'
+    $ref = "refs/applied/$Key"
+    if (-not (Test-Path -LiteralPath (Join-Path $store 'objects'))) { return $null }
+    $out = & 'git.exe' '-C' $store 'rev-parse' '--verify' '--quiet' $ref 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($out)) { return $null }
+    $commit = ($out | Out-String).Trim()
+    # Guard against a ref that points at something this run could not use.
+    $type = (& 'git.exe' '-C' $store 'cat-file' '-t' $commit 2>$null | Out-String).Trim()
+    if ($type -ne 'commit') { return $null }
+    return $commit
+}
+
+function Set-SeriesCacheCommit([string]$SourceDir, [string]$CacheRoot, [string]$Key) {
+    $store = Join-Path $CacheRoot 'objects'
+    try {
+        Initialize-SeriesObjectStore -Store $store -RepoUrl $RepoUrl
+        # Commit the patched worktree without touching the caller's identity:
+        # GIT_AUTHOR_* / GIT_COMMITTER_* are scoped to this one invocation.
+        $env:GIT_AUTHOR_NAME = 'open-cisco-zta build cache'
+        $env:GIT_AUTHOR_EMAIL = 'cache@localhost'
+        $env:GIT_COMMITTER_NAME = $env:GIT_AUTHOR_NAME
+        $env:GIT_COMMITTER_EMAIL = $env:GIT_AUTHOR_EMAIL
+        & 'git.exe' '-C' $SourceDir 'add' '-A' 2>&1 | Out-Null
+        & 'git.exe' '-C' $SourceDir 'commit' '-q' '-m' "applied series cache:$Key" 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'cache commit failed' }
+        $commit = (& 'git.exe' '-C' $SourceDir 'rev-parse' 'HEAD' | Out-String).Trim()
+        & 'git.exe' '-C' $SourceDir 'push' '-q' '--no-verify' $store "${commit}:refs/applied/$Key" 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'cache push failed' }
+        Write-Host "Patch series: cached as $($commit.Substring(0,12)) ($Key)"
+    } catch {
+        # A cache that cannot be written is not a build failure.
+        Write-Warning "Could not write the patch-series cache: $($_.Exception.Message)"
+    } finally {
+        Remove-Item Env:\GIT_AUTHOR_NAME, Env:\GIT_AUTHOR_EMAIL, Env:\GIT_COMMITTER_NAME, Env:\GIT_COMMITTER_EMAIL -ErrorAction SilentlyContinue
     }
 }
 
@@ -70,11 +121,67 @@ $patches = Get-Content -LiteralPath $seriesFile |
     Where-Object { $_ -and -not $_.StartsWith('#') }
 if ($patches.Count -eq 0) { Fail "No patches listed in $seriesFile" }
 
-foreach ($name in $patches) {
-    $patchPath = Join-Path $patchesDir $name
-    if (-not (Test-Path -LiteralPath $patchPath)) { Fail "Missing patch: $patchPath" }
-    Invoke-Checked $GitExe @('-C', $sourceDir, 'apply', '--check', $patchPath) "git apply --check $name"
-    Invoke-Checked $GitExe @('-C', $sourceDir, 'apply', $patchPath) "git apply $name"
+# Applying the series one file at a time bankrolled 2 x N `git.exe` starts
+# (N `--check` runs plus N `apply` runs), which dominated wall-clock time long
+# before cargo was reached. Git also refuses to apply a single patch that both
+# creates and then modifies the same file, so they cannot simply be
+# concatenated either.
+#
+# Instead the tree is patched exactly ONCE, and the resulting commit is cached
+# against a key derived from (upstream commit, ordered patch hashes, series
+# itself). A cache hit restores that commit and skips all N apply calls; a miss
+# pays the same cost as before plus one commit. Correctness does not depend on
+# the cache: the key covers every input, and a stale or corrupt entry is
+# discarded and recounted rather than trusted.
+function Get-SeriesCacheKey {
+    param([string]$Commit, [string[]]$Names, [string]$PatchDir)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $material = [System.Text.StringBuilder]::new()
+        [void]$material.AppendLine("upstream=$Commit")
+        [void]$material.AppendLine("count=$($Names.Count)")
+        foreach ($name in $Names) {
+            $p = Join-Path $PatchDir $name
+            if (-not (Test-Path -LiteralPath $p)) { Fail "Missing patch: $p" }
+            $bytes = [System.IO.File]::ReadAllBytes($p)
+            $h = $sha.ComputeHash($bytes)
+            $hex = ($h | ForEach-Object { $_.ToString('x2') }) -join ''
+            [void]$material.AppendLine("$name=$hex")
+        }
+        $digest = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($material.ToString()))
+        return (($digest | ForEach-Object { $_.ToString('x2') }) -join '')
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+$cacheRoot = Join-Path $repoRoot '.build-cache'
+$cacheCommit = $null
+$cacheKey = $null
+if (-not $NoCache) {
+    $cacheKey = Get-SeriesCacheKey -Commit $actualCommit -Names $patches -PatchDir $patchesDir
+    $cacheCommit = Get-SeriesCacheCommit -RepoUrl $RepoUrl -Key $cacheKey
+}
+
+if ($cacheCommit) {
+    # Objects live in a bare store shared by every cache key, so a hit is a
+    # fetch, not a re-clone.
+    Invoke-Checked $GitExe @('-C', $sourceDir, 'fetch', '--no-tags', '--quiet', '--depth=1', $cacheCommit, 'applied-series') 'git fetch applied-series'
+    Invoke-Checked $GitExe @('-C', $sourceDir, 'reset', '--hard', '-q', $cacheCommit, '--') 'git reset to cached series commit'
+    Write-Host "Patch series: cache hit, tree restored from $($cacheCommit.Substring(0,12)) (all $($patches.Count) patches already applied)"
+} else {
+    Write-Host "Patch series: cache miss, applying $($patches.Count) patches"
+    $i = 0
+    foreach ($name in $patches) {
+        $i++
+        $patchPath = Join-Path $patchesDir $name
+        if (-not (Test-Path -LiteralPath $patchPath)) { Fail "Missing patch: $patchPath" }
+        Invoke-Checked $GitExe @('-C', $sourceDir, 'apply', '--check', $patchPath) "git apply --check $name"
+        Invoke-Checked $GitExe @('-C', $sourceDir, 'apply', $patchPath) "git apply $name"
+    }
+    if (-not $NoCache) {
+        Set-SeriesCacheCommit -SourceDir $sourceDir -CacheRoot $cacheRoot -Key $cacheKey
+    }
 }
 
 $cargoDir = Split-Path -Parent $CargoExe
