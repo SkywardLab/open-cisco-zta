@@ -229,10 +229,10 @@ index 6fde0a2..6b3b7b7 100644
  
 diff --git a/src/net/netwatch.rs b/src/net/netwatch.rs
 new file mode 100644
-index 0000000..1cb5b6b
+index 0000000..761fa91
 --- /dev/null
 +++ b/src/net/netwatch.rs
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,365 @@
 +//! OS network-change and system-resume notifications.
 +//!
 +//! The official client rebuilds its steering state on `NetworkChangeService`
@@ -288,7 +288,7 @@ index 0000000..1cb5b6b
 +/// Live registrations plus the channel keep-alive. Drop it to stop watching.
 +pub struct WatchGuard {
 +    _tx: tokio::sync::mpsc::UnboundedSender<NetEvent>,
-+    _clock: tokio::task::JoinHandle<()>,
++    clock: tokio::task::JoinHandle<()>,
 +    #[cfg(target_os = "windows")]
 +    _win: Option<win::WinWatch>,
 +    #[cfg(target_os = "linux")]
@@ -297,6 +297,7 @@ index 0000000..1cb5b6b
 +
 +impl Drop for WatchGuard {
 +    fn drop(&mut self) {
++        self.clock.abort();
 +        #[cfg(target_os = "linux")]
 +        if let Some(mut child) = self.link.take() {
 +            let _ = child.start_kill();
@@ -322,7 +323,7 @@ index 0000000..1cb5b6b
 +
 +    Ok(WatchGuard {
 +        _tx: tx,
-+        _clock: clock,
++        clock,
 +        #[cfg(target_os = "windows")]
 +        _win: win,
 +        #[cfg(target_os = "linux")]
