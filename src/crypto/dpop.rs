@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use p256::ecdsa::signature::Signer;
@@ -110,6 +112,18 @@ impl DpopSigner {
     pub fn from_cng_prov(key_name: &str, provider: &str) -> Result<Self> {
         let (x, y) = crate::crypto::cng_sign::export_pubkey_coords_prov(key_name, provider)?;
         Self::from_cng_parts(key_name, provider, &x, &y)
+    }
+
+    /// Non-Windows stub: official-client renewal signs through CNG, which only
+    /// exists on Windows. Fail at the call site instead of at link time.
+    #[cfg(not(windows))]
+    pub fn from_cng(_key_name: &str) -> Result<Self> {
+        anyhow::bail!("CNG-backed DPoP signing is only available on Windows")
+    }
+
+    #[cfg(not(windows))]
+    pub fn from_cng_prov(_key_name: &str, _provider: &str) -> Result<Self> {
+        anyhow::bail!("CNG-backed DPoP signing is only available on Windows")
     }
 
     #[cfg(windows)]
@@ -432,10 +446,18 @@ impl DpopSigner {
         let signing_input = format!("{}.{}", header_b64, claims_b64);
 
         let raw_sig: Vec<u8> = if let Some(ext) = &self.external {
-            use sha2::Digest as _;
-            let digest = Sha256::digest(signing_input.as_bytes());
-            crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov(&ext.key_name, &digest, &ext.provider)
-                .context("CNG DPoP signature failed")?
+            #[cfg(windows)]
+            {
+                use sha2::Digest as _;
+                let digest = Sha256::digest(signing_input.as_bytes());
+                crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov(&ext.key_name, &digest, &ext.provider)
+                    .context("CNG DPoP signature failed")?
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = ext;
+                anyhow::bail!("CNG DPoP signing is only available on Windows")
+            }
         } else {
             let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
             signature.to_bytes().to_vec()

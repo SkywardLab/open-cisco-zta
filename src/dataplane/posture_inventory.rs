@@ -1030,12 +1030,21 @@ pub fn collect() -> Inventory {
         product_id: system_product_id(),
         os_version: os_version(),
         os_edition: os_edition_label(&os_edition_id()),
-        os_display_version: reg_string(
-            HKLM_WOW64_64KEY,
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            "DisplayVersion",
-        )
-        .unwrap_or_default(),
+        os_display_version: {
+            #[cfg(target_os = "windows")]
+            {
+                reg_string(
+                    HKLM_WOW64_64KEY,
+                    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                    "DisplayVersion",
+                )
+                .unwrap_or_default()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                String::new()
+            }
+        },
         is_windows_server: is_windows_server(),
         is_virtual_machine: is_virtual_machine(),
         is_encryption_enabled: is_encryption_enabled().unwrap_or(false),

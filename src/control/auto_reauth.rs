@@ -618,17 +618,16 @@ mod tests {
         assert!(gate.ready(at(5 * 60)));
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn quoting_matches_commandline_to_argv_rules() {
-        #[cfg(target_os = "windows")]
-        {
-            assert_eq!(win::quote("plain"), "plain");
-            assert_eq!(win::quote("a b"), "\"a b\"");
-            assert_eq!(win::quote(r#"a"b"#), "\"a\\\"b\"");
-            assert_eq!(win::quote(r"C:\path\"), r"C:\path\");
-        }
+        assert_eq!(win::quote("plain"), "plain");
+        assert_eq!(win::quote("a b"), "\"a b\"");
+        assert_eq!(win::quote(r#"a"b"#), "\"a\\\"b\"");
+        assert_eq!(win::quote(r"C:\path\"), r"C:\path\");
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn command_line_starts_with_the_exe() {
         let line = win::build_command_line(

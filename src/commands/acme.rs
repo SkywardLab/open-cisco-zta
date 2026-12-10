@@ -344,9 +344,7 @@ pub(crate) async fn cmd_acme_renew(
                 .to_string();
             let provider = key_provider_override
                 .map(str::to_string)
-                .unwrap_or_else(|| {
-                    open_cisco_zta::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER.to_string()
-                });
+                .unwrap_or_else(|| "Microsoft Platform Crypto Provider".to_string());
             (der, device_id, container, provider)
         }
         None => {
@@ -619,6 +617,7 @@ fn identifier_drift(
     drift
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) async fn cmd_acme_create_key(
     container: &str,
     provider: &str,
@@ -655,6 +654,17 @@ pub(crate) async fn cmd_acme_create_key(
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(crate) async fn cmd_acme_create_key(
+    _container: &str,
+    _provider: &str,
+    _machine: bool,
+    _force: bool,
+) -> Result<()> {
+    anyhow::bail!("creating a persisted CNG key is only available on Windows")
+}
+
+#[cfg(target_os = "windows")]
 fn hex_prefix(bytes: &[u8], n: usize) -> String {
     bytes
         .iter()

@@ -55,6 +55,8 @@ p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
 rcgen = "0.13"
 sha2 = "0.10"
 base64 = "0.22"
+# SHA-1 for the CDP WebSocket handshake (macOS/Windows automated SSO).
+ring = "0.17"
 
 h2 = "0.4"
 http = "1.1"
@@ -76,9 +78,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 [target.'cfg(target_os = "windows")'.dependencies]
 schannel = "0.1"
 tokio-schannel = "0.2"
-# SHA-1 for the CDP WebSocket handshake used by `reauth` (already in the lock
-# file through rustls; declared directly so the module can use it).
-ring = "0.17"
 # rustls + CNG signer: a TLS stack that bypasses the Windows Schannel TLS 1.3
 # post-handshake failure against the Cisco ZPC proxy, while still using the
 # official (TPM-protected, non-exportable) client certificate in place.

@@ -1,7 +1,11 @@
-use anyhow::{Context, Result};
+#[cfg(target_os = "windows")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(target_os = "windows")]
 use std::fs;
 use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
 pub(crate) async fn cmd_tpm_create_key(
     out_dir: PathBuf,
     suffix: Option<String>,
@@ -58,4 +62,14 @@ pub(crate) async fn cmd_tpm_create_key(
     println!("    Note: DHA-accepted; Cisco ACME still decides separately whether to issue a");
     println!("    certificate, and a device that never enrolled officially is normally rejected.");
     Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) async fn cmd_tpm_create_key(
+    _out_dir: PathBuf,
+    _suffix: Option<String>,
+    _force: bool,
+    _sign_test: bool,
+) -> Result<()> {
+    anyhow::bail!("creating a TPM-resident key is only available on Windows")
 }

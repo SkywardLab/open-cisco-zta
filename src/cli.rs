@@ -323,7 +323,7 @@ pub(crate) enum Commands {
         #[arg(long, default_value = "ocz-acme-account", help = "CNG key container name")]
         container: String,
 
-        #[arg(long, default_value = open_cisco_zta::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER, help = "CNG KSP provider name")]
+        #[arg(long, default_value = "Microsoft Platform Crypto Provider", help = "CNG KSP provider name")]
         provider: String,
 
         #[arg(long, help = "Create the key in machine scope (visible to the SYSTEM service)")]

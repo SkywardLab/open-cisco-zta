@@ -350,6 +350,30 @@ fn local_timestamp_string() -> String {
     String::new()
 }
 
+// Native posture signing reads the Duo computer key and CNG/TMP stores, so it
+// is Windows-only. These stubs keep the module compiling on macOS/Linux and
+// make an accidental call fail with a clear message.
+#[cfg(not(target_os = "windows"))]
+fn sign_payload(
+    _signer: Option<&Path>,
+    _privkey: &Path,
+    _pubkey: &Path,
+    _payload_b64: &str,
+    _mode: &str,
+) -> Result<(String, &'static str)> {
+    anyhow::bail!("native posture signing is only implemented on Windows")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_signer(_base_dir: &Path) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_keys(_device_key_id: &str) -> Result<(PathBuf, PathBuf)> {
+    anyhow::bail!("native posture signing is only implemented on Windows")
+}
+
 /// Runs exactly one attestation POST (CLI entry point, `posture-post`).
 ///
 /// This is the direct, dependency-free replacement for the DHA.SSE.Trigger

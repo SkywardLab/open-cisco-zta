@@ -327,7 +327,9 @@ pub async fn exchange_auth_code(
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (&mode, &ua, &content_type, &body_str, &path, &request_id, &enrollment);
-            anyhow::bail!("SSO token exchange requires the Windows CNG identity path")
+            Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
+                "SSO token exchange requires the Windows CNG identity path"
+            ))
         }
     })
     .await
@@ -443,7 +445,9 @@ pub async fn probe_grant(
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (&path_owned, &host_owned, &body_str, &request_id, &enrollment);
-            anyhow::bail!("token grant probe requires the Windows CNG identity path")
+            Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
+                "token grant probe requires the Windows CNG identity path"
+            ))
         }
     })
     .await

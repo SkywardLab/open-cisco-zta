@@ -621,6 +621,7 @@ impl EnrollmentService {
     ///
     /// Without this step `dhaEnrollDone` fails with `500 "404 response from
     /// DUO"` because the txid has no device registered on the Duo side.
+    #[cfg(target_os = "windows")]
     pub async fn register_duo_device(
         &self,
         org_id: &str,
@@ -1099,6 +1100,7 @@ impl EnrollmentService {
     /// header {typ: JWT, alg: ES256, kid: "2019-01-01", x5c: [leaf, ...]},
     /// payload {"token": <challenge token>}, ES256 signature via the client
     /// certificate CNG key.
+    #[cfg(target_os = "windows")]
     pub fn build_renewal_jwt(
         token: &str,
         x5c: &[String],
@@ -1130,6 +1132,7 @@ impl EnrollmentService {
     /// Renewal-mode ACME issuance against an existing (official) enrollment:
     /// same order flow, but answers the `ztna-renew` challenge with the
     /// certificate-key-signed renewal JWT (see respond_challenge_renewal).
+    #[cfg(target_os = "windows")]
     pub async fn issue_certificate_renewal(
         &self,
         acme_dir_url: &str,
@@ -1408,6 +1411,7 @@ fn resolve_computer_key() -> Result<(Vec<u8>, Vec<u8>)> {    const DUO_KEYS_DIR:
 /// (`ExportTpmEcdsaPublicKeyAsCng` → `ExportCngPublicKeyAsAsn1Der` →
 /// `ExportDerKeyAsPem`). The result is what `SseRegistrationData.DevicePublicKey`
 /// carries (a `string`, per the field signature `06 0e`).
+#[cfg(target_os = "windows")]
 fn tpm_pubkey_pem(pub_blob: &[u8]) -> Result<String> {
     let u16_at = |i: usize| -> Result<u16> {
         if i + 2 > pub_blob.len() {
@@ -1499,6 +1503,47 @@ fn tpm_pubkey_pem(pub_blob: &[u8]) -> Result<String> {
     }
     pem.push_str("-----END PUBLIC KEY-----");
     Ok(pem)
+}
+
+/// Non-Windows stubs for the official-client (TPM/CNG) flows. They keep the
+/// command surface compiling everywhere and fail at the call site with an
+/// actionable message instead of a missing-method error.
+#[cfg(not(target_os = "windows"))]
+impl EnrollmentService {
+    pub async fn register_duo_device(
+        &self,
+        _org_id: &str,
+        _init_jwt: &str,
+        _dha_base_url: &str,
+        _base_dir: &Path,
+        _reg_sig_mode: &str,
+        _reg_sig_key: &str,
+    ) -> Result<String> {
+        bail!("Duo device registration (TPM/CNG) is only available on Windows")
+    }
+
+    pub fn build_renewal_jwt(
+        _token: &str,
+        _x5c: &[String],
+        _key_container: &str,
+    ) -> Result<String> {
+        bail!("certificate renewal with the CNG key is only available on Windows")
+    }
+
+    pub async fn issue_certificate_renewal(
+        &self,
+        _acme_dir_url: &str,
+        _device_id: &str,
+        _enrollment_id: &str,
+        _san_map: &HashMap<String, String>,
+        _dpop: &DpopSigner,
+        _key_container: &str,
+        _x5c: &[String],
+        _output_dir: &Path,
+        _challenge_type: &str,
+    ) -> Result<()> {
+        bail!("certificate renewal with the CNG key is only available on Windows")
+    }
 }
 
 #[cfg(test)]
