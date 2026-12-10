@@ -4,6 +4,132 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+/// A `done_jwt.txt` that has been parsed and sanity-checked.
+#[derive(Debug)]
+pub(crate) struct DoneJwt {
+    pub raw: String,
+    pub claims: serde_json::Value,
+    /// `ztna_device_id` from the claims. Never empty — a missing value is an
+    /// error rather than a placeholder, because the device id is what the CA
+    /// binds the certificate to.
+    pub device_id: String,
+    /// Seconds until `exp`. Negative means already expired.
+    #[allow(dead_code)]
+    pub seconds_left: i64,
+}
+
+/// Read, decode and validate `done_jwt.txt`.
+///
+/// Every ACME path used to read this file with a bare `read_to_string` and
+/// then index into the claims with `unwrap_or("")`. When the file was stale,
+/// truncated or empty, the result was a *silently degraded* request: the
+/// client would happily post an order for `device_id = "unknown"`, or sign
+/// with whatever key happened to be on disk, and the operator saw an opaque
+/// protocol error from the server instead of "your token expired two hours
+/// ago". The checks below are the ones whose absence actually bit.
+///
+/// `allow_expired` exists for diagnostics that only need the identity out of
+/// the token; `cmd_acme` must not use it.
+pub(crate) fn load_done_jwt(dir: &Path, allow_expired: bool) -> Result<DoneJwt> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use base64::Engine as _;
+
+    let path = dir.join("done_jwt.txt");
+    let raw = fs::read_to_string(&path).with_context(|| {
+        format!(
+            "Missing {}: run `enroll`, or the staged `dha-init` -> `dha-register` -> `dha-done`",
+            path.display()
+        )
+    })?;
+    let raw = raw.trim().trim_matches('"').to_string();
+
+    // 1. Shape. A body that is not a 3-segment JWS cannot be one, and saying
+    //    so is far more useful than an empty claim set downstream.
+    let segments: Vec<&str> = raw.split('.').collect();
+    if segments.len() != 3 || segments.iter().any(|s| s.is_empty()) {
+        anyhow::bail!(
+            "{} is not a 3-segment JWT (got {} segment(s), {} bytes) - it is truncated or not a JWT at all",
+            path.display(),
+            segments.len(),
+            raw.len()
+        );
+    }
+
+    // 2. Decodability.
+    let claims: serde_json::Value = serde_json::from_slice(
+        &B64.decode(segments[1])
+            .with_context(|| format!("{} has a non-base64url payload segment", path.display()))?,
+    )
+    .with_context(|| format!("{} payload is not valid JSON claims", path.display()))?;
+
+    // 3. Identity. Without a device id there is nothing to order a
+    //    certificate for, and "unknown" must never reach the CA.
+    let device_id = claims["ztna_device_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .with_context(|| {
+            format!(
+                "{} has no ztna_device_id claim - is this a DHA init JWT rather than a done JWT?",
+                path.display()
+            )
+        })?;
+
+    let exp = claims["exp"].as_i64().unwrap_or(0);
+    if exp == 0 {
+        anyhow::bail!(
+            "{} has no exp claim; refusing to use a token of unknown age",
+            path.display()
+        );
+    }
+    let seconds_left = {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        exp - now
+    };
+
+    if seconds_left <= 0 {
+        let msg = format!(
+            "{} expired {} ago (exp {}): run `dha-done` again to mint a fresh one",
+            path.display(),
+            format_secs(-seconds_left),
+            exp
+        );
+        if allow_expired {
+            println!("  [warn] {msg}");
+        } else {
+            anyhow::bail!(msg);
+        }
+    }
+
+    // Knowing which device and how much time is left turns the "wrong token"
+    // class of bug into something visible in the command's own output.
+    println!(
+        "  done-jwt: device {} | {} | exp {}",
+        device_id,
+        if seconds_left > 0 {
+            format!("expires in {}", format_secs(seconds_left))
+        } else {
+            format!("EXPIRED {} ago", format_secs(-seconds_left))
+        },
+        exp
+    );
+
+    Ok(DoneJwt { raw, claims, device_id, seconds_left })
+}
+
+fn format_secs(secs: i64) -> String {
+    if secs < 120 {
+        format!("{secs}s")
+    } else if secs < 7200 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 pub(crate) async fn cmd_acme(mgr: &ConfigManager, reg_sig_key: &str) -> Result<()> {
     use open_cisco_zta::control::enroll::EnrollmentService;
     use open_cisco_zta::crypto::dpop::DpopSigner;
@@ -11,25 +137,14 @@ pub(crate) async fn cmd_acme(mgr: &ConfigManager, reg_sig_key: &str) -> Result<(
     use base64::Engine as _;
 
     let dir = mgr.base_dir();
-    let auth_jwt = fs::read_to_string(dir.join("done_jwt.txt"))
-        .context("Missing done_jwt.txt: run `enroll` + `dha-init --pubkey ...` + injection first")?
-        .trim()
-        .trim_matches('"')
-        .to_string();
+    let done = load_done_jwt(dir, false)?;
+    let auth_jwt = done.raw;
+    let done_claims = done.claims;
+    let device_id = done.device_id;
     let sso_jwt = fs::read_to_string(dir.join("sso_jwt.txt"))
         .context("Missing sso_jwt.txt: run `enroll` first")?
         .trim()
         .trim_matches('"')
-        .to_string();
-
-    let done_claims: serde_json::Value = {
-        let b64 = auth_jwt.split('.').nth(1).unwrap_or("");
-        serde_json::from_slice(&B64.decode(b64).context("invalid done-jwt payload")?)
-            .context("invalid done-jwt claims")?
-    };
-    let device_id = done_claims["ztna_device_id"]
-        .as_str()
-        .unwrap_or("unknown")
         .to_string();
 
     // DPoP signer selection: match dha_pub_key_hash (RFC 7638 jkt) against
@@ -462,4 +577,106 @@ fn hex_prefix(bytes: &[u8], n: usize) -> String {
         .map(|b| format!("{:02x}", b))
         .collect::<Vec<_>>()
         .join("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_done_jwt;
+
+    /// Write `body` to a fresh temp directory as its `done_jwt.txt`.
+    fn fixture(body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("zta-donejwt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("done_jwt.txt"), body).unwrap();
+        dir
+    }
+
+    fn jwt_with(claims: serde_json::Value) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        use base64::Engine as _;
+
+        let payload = B64.encode(serde_json::to_vec(&claims).unwrap());
+        format!("{}.{}.{}", B64.encode(b"{\"alg\":\"RS256\"}"), payload, B64.encode(b"sig"))
+    }
+
+    fn future_exp() -> i64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 3600
+    }
+
+    fn past_exp() -> i64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 7200
+    }
+
+    /// A well-formed done JWT must load and surface its device id.
+    #[test]
+    fn accepts_valid_done_jwt() {
+        let dir = fixture(&jwt_with(serde_json::json!({
+            "exp": future_exp(),
+            "ztna_device_id": "1000000028e96861",
+            "dha_pub_key_hash": "abc",
+        })));
+        let done = load_done_jwt(&dir, false).expect("valid token should load");
+        assert_eq!(done.device_id, "1000000028e96861");
+        assert!(done.seconds_left > 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An expired token must be refused by the ACME path but tolerated by the
+    /// diagnostics path, which only needs the identity out of it.
+    #[test]
+    fn rejects_expired_unless_allowed() {
+        let dir = fixture(&jwt_with(serde_json::json!({
+            "exp": past_exp(),
+            "ztna_device_id": "1000000028e96861",
+        })));
+        let err = load_done_jwt(&dir, false).unwrap_err().to_string();
+        assert!(err.contains("expired"), "unexpected error: {err}");
+
+        let done = load_done_jwt(&dir, true).expect("allow_expired should tolerate it");
+        assert_eq!(done.device_id, "1000000028e96861");
+        assert!(done.seconds_left < 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Empty, truncated and non-JWT bodies used to decode to an empty claim
+    /// set, which then became `device_id = "unknown"` and was sent to the CA.
+    #[test]
+    fn rejects_malformed_bodies() {
+        for body in ["", "   ", "not-a-jwt", "only.two", "a.b.c.d.e"] {
+            let dir = fixture(body);
+            let err = load_done_jwt(&dir, false).unwrap_err().to_string();
+            assert!(
+                err.contains("3-segment"),
+                "body {body:?} should be rejected as malformed, got: {err}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A DHA init JWT has no `ztna_device_id`; using one where a done JWT is
+    /// expected should say so rather than proceeding.
+    #[test]
+    fn rejects_init_jwt_without_device_id() {
+        let dir = fixture(&jwt_with(serde_json::json!({
+            "exp": future_exp(),
+            "scope": "sse.ztna.duo.enroll.init:write",
+        })));
+        let err = load_done_jwt(&dir, false).unwrap_err().to_string();
+        assert!(err.contains("ztna_device_id"), "unexpected error: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Without `exp` there is no way to tell a fresh token from a stale one, so
+    /// refuse rather than guess.
+    #[test]
+    fn rejects_token_without_exp() {
+        let dir = fixture(&jwt_with(serde_json::json!({
+            "ztna_device_id": "1000000028e96861",
+        })));
+        let err = load_done_jwt(&dir, false).unwrap_err().to_string();
+        assert!(err.contains("exp"), "unexpected error: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

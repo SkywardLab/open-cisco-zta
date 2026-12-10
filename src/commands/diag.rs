@@ -303,36 +303,36 @@ fn summarise_flow_log(path: &std::path::Path) -> Option<String> {
 /// The DPoP signer is auto-matched against the done-jwt `dha_pub_key_hash`
 /// (RFC 7638 thumbprint): CNG KSP container, dha_dpop_key.pem, or dpop_key.pem.
 pub(crate) async fn cmd_posture_post(mgr: &ConfigManager, device_id: Option<&str>) -> Result<()> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    use base64::Engine as _;
-
     let dir = mgr.base_dir();
-    // Device + org ids from the done-jwt (identifiers map), falling back to
-    // enrollment.json so the command also works before ACME is attempted.
-    let (auto_device, org_id, duo_device_id) = {
-        let jwt = fs::read_to_string(dir.join("done_jwt.txt")).ok();
-        if let Some(jwt) = jwt {
-            let b64 = jwt.trim().trim_matches('"').split('.').nth(1).unwrap_or("");
-            let v: serde_json::Value =
-                serde_json::from_slice(&B64.decode(b64).unwrap_or_default()).unwrap_or_default();
-            let dev = v["ztna_device_id"].as_str().unwrap_or("").to_string();
-            let org = v["identifiers"]["urn:cisco:sse:orgid"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            let duo = v["duo_device_id"].as_str().unwrap_or("").to_string();
-            (dev, org, duo)
-        } else {
-            let raw = fs::read_to_string(dir.join("enrollment.json"))
-                .context("Neither done_jwt.txt nor enrollment.json found")?;
-            let v: serde_json::Value = serde_json::from_str(&raw)?;
-            (
-                v["ztna_device_id"].as_str().unwrap_or("").to_string(),
-                v["org_id"].as_str().unwrap_or("").to_string(),
-                String::new(),
-            )
-        }
-    };
+    // Device + org ids from the done-jwt, falling back to enrollment.json so
+    // the command also works before ACME is attempted.
+    //
+    // `allow_expired` is on because posture reporting only needs the identity
+    // out of the token, not a live ACME credential. Shape and claims are still
+    // validated: silently defaulting a corrupt token to an empty device id
+    // would report posture under the wrong identity instead of failing.
+    let (auto_device, org_id, duo_device_id) =
+        match crate::commands::acme::load_done_jwt(dir, true) {
+            Ok(done) => {
+                let org = done.claims["identifiers"]["urn:cisco:sse:orgid"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let duo = done.claims["duo_device_id"].as_str().unwrap_or("").to_string();
+                (done.device_id, org, duo)
+            }
+            Err(e) => {
+                let raw = fs::read_to_string(dir.join("enrollment.json")).with_context(|| {
+                    format!("no usable done_jwt.txt ({e}) and no enrollment.json")
+                })?;
+                let v: serde_json::Value = serde_json::from_str(&raw)?;
+                (
+                    v["ztna_device_id"].as_str().unwrap_or("").to_string(),
+                    v["org_id"].as_str().unwrap_or("").to_string(),
+                    String::new(),
+                )
+            }
+        };
     let device_id = device_id.map(|s| s.to_string()).filter(|s| !s.is_empty()).unwrap_or(auto_device);
     if org_id.is_empty() {
         anyhow::bail!("could not determine org id");
