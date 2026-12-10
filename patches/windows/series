@@ -30,3 +30,5 @@
 0030-doh-posture-certpolicy.patch
 0031-macos-identity-posture.patch
 0032-probes-out-of-suite.patch
+0033-mux-test-teardown-noise.patch
+0034-probes-runnable.patch
