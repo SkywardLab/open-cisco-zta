@@ -26,3 +26,4 @@
 0026-network-resume-recovery.patch
 0027-renewal-install.patch
 0028-ipv6-steering-renewal.patch
+0029-flowlog-blockalert-captive.patch
