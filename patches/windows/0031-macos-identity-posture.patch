@@ -1,0 +1,1901 @@
+diff --git a/.github/workflows/macos.yml b/.github/workflows/macos.yml
+new file mode 100644
+index 0000000..47ee805
+--- /dev/null
++++ b/.github/workflows/macos.yml
+@@ -0,0 +1,34 @@
++name: macOS Tests
++
++on:
++  push:
++    branches:
++      - main
++      - feature/macos-identity-posture
++  pull_request:
++    branches:
++      - main
++  workflow_dispatch:
++
++jobs:
++  test:
++    runs-on: macos-latest
++    steps:
++      - uses: actions/checkout@v5
++
++      - name: Install Rust toolchain
++        uses: dtolnay/rust-toolchain@stable
++
++      - name: Cache Cargo dependencies
++        uses: actions/cache@v5
++        with:
++          path: |
++            ~/.cargo/bin/
++            ~/.cargo/registry/index/
++            ~/.cargo/registry/cache/
++            ~/.cargo/git/db/
++            target/
++          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
++
++      - name: Run library tests
++        run: cargo test --lib --locked --features vendored-openssl
+diff --git a/Cargo.toml b/Cargo.toml
+index d561902..4db610f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -109,8 +109,10 @@ windows-sys = { version = "0.61", features = [
+ [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+ tun = { version = "0.6", features = ["async"] }
+ 
+-[target.'cfg(target_os = "linux")'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+ libc = "0.2"
++
++[target.'cfg(target_os = "linux")'.dependencies]
+ foreign-types = "0.3"
+ 
+ [features]
+diff --git a/README.md b/README.md
+index d4a681e..7f53467 100644
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ **open-cisco-zta** is an open-source, high-performance alternative client for **Cisco Secure Access ZTNA (Zero Trust Network Access)** written in **Rust**. It runs as a standalone userspace binary without requiring proprietary background daemons, kernel extensions, or heavy agents.
+ 
+-It natively supports both **Linux** and **Windows**, complete with **OS Posture Spoofing** capabilities.
++It natively supports **Linux**, **Windows**, and **macOS**. Linux and Windows add full TUN mode with **OS Posture Spoofing**; macOS runs the unprivileged **SOCKS5h proxy** mode (`--proxy-only`), enrolls through the native browser SSO flow, keeps the issued mTLS identity in the login **Keychain**, and reports a genuine macOS posture profile. Whether a macOS device is admitted still depends on your tenant's posture policy.
+ 
+ ---
+ 
+@@ -27,7 +27,7 @@ This project is an independent, clean-room open-source implementation and is **n
+      ```powershell
+      open-cisco-zta.exe run
+      ```
+-   - **Unprivileged Windows or Linux (SOCKS5h proxy on `127.0.0.1:1080`):**
++   - **Unprivileged Windows, Linux, or macOS (SOCKS5h proxy on `127.0.0.1:1080`, the only mode on macOS):**
+      ```bash
+      open-cisco-zta run --proxy-only
+      ```
+@@ -36,7 +36,7 @@ This project is an independent, clean-room open-source implementation and is **n
+ 
+ ## 🚀 Key Features
+ 
+-- **Userspace Cross-Platform Data Plane:** Full transparent tunneling via a virtual TUN interface on Linux and Windows (`netstack-smoltcp`, Wintun on Windows), or an unprivileged local SOCKS5h proxy server on Windows and Linux without kernel extensions or root privileges.
++- **Userspace Cross-Platform Data Plane:** Full transparent tunneling via a virtual TUN interface on Linux and Windows (`netstack-smoltcp`, Wintun on Windows), or an unprivileged local SOCKS5h proxy server on Linux, Windows, and macOS.
+ - **High-Performance HTTP/2 & MASQUE Multiplexing:** Multiplexes TCP connections (`CONNECT`) and UDP datagrams (RFC 9298 MASQUE Extended `CONNECT-UDP`) over mTLS directly to Cisco Secure Access cloud proxies.
+ - **End-to-End OS Posture Spoofing:** Emulates authorized Linux or Windows client posture across all protocol stages (device registration, DHA posture, policy sync, and data plane stream headers).
+ - **Embedded Fake-IP DNS Engine:** Instant local resolution of corporate domains in `198.18.0.0/15` with zero internal hostname leakage and automatic IPv6 timeout suppression.
+@@ -93,7 +93,7 @@ sudo pacman -S --needed base-devel pkgconf openssl
+ - Windows 10 / Windows 11 (64-bit).
+ - For TUN mode: Administrator rights and [`wintun.dll`](https://www.wintun.net/) (amd64) placed next to `open-cisco-zta.exe`. Not needed for `--proxy-only`.
+ - Microsoft Edge, Google Chrome, or Brave for browser SSO token capture.
+-- Python 3 with `websockets` (`pip install websockets`) for automated SSO cookie capture (optional; manual token entry is always available).
++- No Python runtime is needed: the SSO cookie is captured by the client's built-in DevTools (CDP) WebSocket implementation. If a Python 3 with `websockets` happens to be installed it is used only as an extra fallback.
+ 
+ ---
+ 
+@@ -174,6 +174,15 @@ cargo build --release --features vendored-openssl
+ ```
+ The compiled executable will be at `.\target\release\open-cisco-zta.exe`.
+ 
++### Building on macOS
++```bash
++brew install openssl pkg-config
++git clone https://github.com/LittleCrabby/open-cisco-zta.git
++cd open-cisco-zta
++cargo build --release
++```
++The compiled binary will be at `./target/release/open-cisco-zta`. macOS builds run in `--proxy-only` mode.
++
+ ### Running Unit Tests
+ ```bash
+ cargo test
+@@ -195,7 +204,7 @@ All packages and checksums will be placed in the `dist/` folder. For release tag
+ Enroll your machine with your organization's Cisco Secure Access tenant:
+ 
+ ```bash
+-# On Linux (run as your regular user, not sudo):
++# On Linux or macOS (run as your regular user, not sudo):
+ open-cisco-zta enroll
+ 
+ # On Windows:
+@@ -207,8 +216,8 @@ open-cisco-zta.exe enroll
+ > Browser-based SSO authentication opens your desktop browser (Edge, Chrome, Brave) to capture the login cookie. Running under `sudo` will cause browser launch failures (sandbox/display permissions) and leave configuration files owned by root.
+ > *(If you need to enroll as root on a headless server, use `sudo open-cisco-zta enroll --allow-root`)*.
+ 
+-#### OS Profile & Posture Spoofing (`--os-profile`)
+-If your organization requires a Linux machine or enforces specific OS posture rules, you can spoof your client OS profile:
++#### OS Profile & Posture (`--os-profile`)
++If your organization requires a specific client OS or enforces OS posture rules, select the profile that matches the device you are enrolling:
+ 
+ ```bash
+ # Spoof as an authorized Linux client (Ubuntu 22.04 LTS, linux-x86_64):
+@@ -216,8 +225,16 @@ open-cisco-zta enroll --os-profile linux
+ 
+ # Or explicitly as Windows:
+ open-cisco-zta enroll --os-profile windows
++
++# Native macOS posture (also the `auto` default when enrolled on macOS):
++open-cisco-zta enroll --os-profile macos
+ ```
+ 
++On macOS the issued mTLS identity is additionally sealed into your login Keychain
++(`open-cisco-zta` items) and `run` prefers it over the PEM files. Set
++`ZTA_MACOS_KEYCHAIN=0` to disable this, or `ZTA_MACOS_KEYCHAIN_LABEL` to keep
++multiple enrollments separate.
++
+ *(If you already have an SSO JWT token, pass it directly: `open-cisco-zta enroll --token <jwt>`)*.
+ 
+ > 📖 **Enrollment Details:** For the complete step-by-step lifecycle breakdown (DPoP, browser DevTools cookie interception, DHA posture exchange, and ACME challenge resolution), see [Client Enrollment & Authentication](docs/enrollment.md).
+@@ -226,17 +243,19 @@ open-cisco-zta enroll --os-profile windows
+ 
+ ### 2. Running the Client (`run`)
+ 
+-#### Option A: Native Windows & Linux Unprivileged Mode (SOCKS5h)
++#### Option A: Native Windows, Linux & macOS Unprivileged Mode (SOCKS5h)
+ 
+-On Windows or Linux without root/Administrator privileges:
++On Windows, Linux, or macOS without root/Administrator privileges:
+ ```bash
+-# On Linux (non-root):
++# On Linux or macOS (non-root):
+ open-cisco-zta run --proxy-only
+ 
+ # On Windows (non-elevated):
+ open-cisco-zta.exe run --proxy-only
+ ```
+ 
++> On macOS, `--proxy-only` is the only supported mode; `run` automatically falls back to it.
++
+ This starts the high-performance local SOCKS5h proxy server on `socks5h://127.0.0.1:1080` (and Fake-IP DNS resolver on `127.0.0.1:1053`).
+ 
+ **How to use the tunnel:**
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 2e65e3d..f50ebba 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -99,7 +99,7 @@ Enrollment initializes trust between the endpoint and the Cisco Secure Access te
+    - Sends the client posture (`AcidexDetail`) and ephemeral public key (`dha_enroll_pubkey`).
+    - Attaches a composite header: `Authorization: DPOP <sso_jwt>, DPOP <dr_jwt>`.
+    - Crafts a dual-proof DPoP header containing `elb_ath` (SHA-256 of `sso_jwt`), `dr_ath` (SHA-256 of `dr_jwt`), and `body_hash`.
+-   - Receives the final `DHA_ENROLL_DONE_JWT`, containing the authoritative ACME identity URIs.
++   - Expects a completed enrollment token containing the authoritative ACME identity URIs. An explicit `dha-enroll-init-jwt` response stops the flow before certificate issuance.
+ 
+ 5. **ACME Certificate Issuance:**
+    - Issues a local P-256 key and generates a CSR containing the SAN URI attributes.
+@@ -135,7 +135,7 @@ The `ConfigSync` service keeps corporate routing rules up-to-date:
+ ### 1.4 System Checks & Pre-Flight Validations (`system_check.rs`)
+ 
+ - **Root Enrollment Prevention (`check_enroll_privileges`):** Prevents running `enroll` as root/sudo on Linux to avoid launching GUI browsers in root context or saving config files with root ownership. Can be explicitly bypassed with `--allow-root`.
+-- **TUN Privilege Check (`check_run_privileges`):** Validates that full TUN mode runs with root/sudo or `CAP_NET_ADMIN` on Linux, or from an elevated shell on Windows, offering helpful instructions to run `sudo open-cisco-zta run` or switch to unprivileged `--proxy-only`.
++- **TUN Privilege Check (`check_run_privileges`):** Validates that full TUN mode runs with root/sudo or `CAP_NET_ADMIN` on Linux, or from an elevated shell on Windows, offering helpful instructions to run `sudo open-cisco-zta run` or switch to unprivileged `--proxy-only`. On macOS the check is a no-op because only proxy mode is available.
+ - **Cisco Daemon Conflict Discovery (`check_conflicting_cisco_agents`):** Inspects the process table for active official Cisco Secure Client daemons (`csc_zta_agent`, `acsockd`, `vpnagentd`) to avoid interface and port collisions. Can be bypassed with `-f` / `--force`.
+ 
+ ### 1.5 Non-Blocking Update Checker (`update_check.rs`)
+@@ -415,7 +415,8 @@ open-cisco-zta/
+ │   │   ├── mod.rs            # ConfigManager (cross-platform path resolution)
+ │   │   └── schema.rs         # EnrollmentState, ZtnaConfig, ResourceConfig
+ │   ├── control/              # Control plane operations
+-│   │   ├── browser.rs        # Automated DevTools SSO token capture
++│   │   ├── browser.rs        # Browser detection/launch and SSO token capture
++│   │   ├── cdp.rs            # Built-in DevTools Protocol WebSocket client
+ │   │   ├── enroll.rs         # Bootstrap, device registration, and DHA posture
+ │   │   ├── cert_install.rs   # Backup + import a renewed pair into LocalMachine\MY
+ │   │   ├── renewal.rs        # Expiry watch, ACME renewal, install, backoff state
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index b375356..bcf5d4f 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -59,7 +59,7 @@ sudo open-cisco-zta enroll --allow-root
+ 
+ ### 2. `run`
+ 
+-Run the ZTNA client daemon. Depending on privileges and flags, this starts a full-system Linux or Windows TUN interface with Split-DNS, or a local userspace SOCKS5h proxy server.
++Run the ZTNA client daemon. Depending on privileges and flags, this starts a full-system Linux or Windows TUN interface with Split-DNS, or a local userspace SOCKS5h proxy server. On macOS only the userspace SOCKS5h proxy server is available; `run` automatically falls back to proxy mode even if `--proxy-only` is omitted.
+ 
+ ```bash
+ open-cisco-zta run [OPTIONS]
+@@ -96,6 +96,9 @@ open-cisco-zta.exe run
+ # Windows unprivileged SOCKS5h proxy mode:
+ open-cisco-zta.exe run --proxy-only
+ 
++# macOS (SOCKS5h proxy only; no root needed):
++open-cisco-zta run --proxy-only
++
+ # Custom SOCKS5 and DNS listen ports:
+ open-cisco-zta run --proxy-only --socks-addr 127.0.0.1:8080 --dns-addr 127.0.0.1:5353
+ 
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 24fc23e..66fd712 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -14,6 +14,7 @@ This document explains the configuration directory layout, file formats, and sta
+ | **Linux (via `sudo`)** | `/home/<SUDO_USER>/.config/open-cisco-zta/` |
+ | **Linux (Root / System Service)** | `/root/.config/open-cisco-zta/` *(unless overridden)* |
+ | **Windows** | `%APPDATA%\open-cisco-zta\` (e.g., `C:\Users\<User>\AppData\Roaming\open-cisco-zta\`) |
++| **macOS (Normal user)** | `~/.config/open-cisco-zta/` (`$HOME/.config/open-cisco-zta/`) |
+ 
+ ---
+ 
+@@ -25,7 +26,7 @@ When resolving the configuration directory path, [`ConfigManager::default_dir()`
+ 2. **Environment Variable (`ZTA_CONFIG_DIR`)**: Checked if no CLI flag is provided. Useful for persistent terminal sessions, automated scripts, and systemd service units.
+ 3. **Windows Environment Variables**: Checks `%APPDATA%\open-cisco-zta`, followed by `%USERPROFILE%\.config\open-cisco-zta`.
+ 4. **Linux `sudo` Invocation (`SUDO_USER`)**: When running under `sudo` on Linux, the daemon inspects the `SUDO_USER` variable and resolves that user's home directory via `libc::getpwnam_r` (`/home/<SUDO_USER>/.config/open-cisco-zta`). This ensures an unprivileged `open-cisco-zta enroll` works seamlessly with `sudo open-cisco-zta run`.
+-5. **Standard User Fallback (`HOME`)**: Resolves `$HOME/.config/open-cisco-zta` (defaulting to `/root/.config/open-cisco-zta` when run directly as root without `SUDO_USER`).
++5. **Standard User Fallback (`HOME`)**: Resolves `$HOME/.config/open-cisco-zta` (defaulting to `/root/.config/open-cisco-zta` when run directly as root without `SUDO_USER`). This is also the path used on macOS.
+ 
+ ---
+ 
+@@ -35,18 +36,18 @@ You can customize or relocate the configuration directory using one of three app
+ 
+ #### 1. Command-Line Option (`-c` / `--config-dir`)
+ 
+-Pass the `-c` or `--config-dir` argument directly to any subcommand (`enroll`, `run`, `status`, `sync`). This option takes the highest precedence:
++Pass `-c` or `--config-dir` before the subcommand (`enroll`, `run`, `status`, `sync`). This option takes the highest precedence:
+ 
+ ```bash
+ # Enroll using a custom path:
+-open-cisco-zta enroll --config-dir /var/lib/open-cisco-zta
++open-cisco-zta --config-dir /var/lib/open-cisco-zta enroll
+ 
+ # Run the tunnel daemon pointing to that directory:
+-sudo open-cisco-zta run -c /var/lib/open-cisco-zta
++sudo open-cisco-zta -c /var/lib/open-cisco-zta run
+ 
+ # Inspect status or trigger a manual policy sync:
+-open-cisco-zta status -c /var/lib/open-cisco-zta
+-open-cisco-zta sync -c /var/lib/open-cisco-zta
++open-cisco-zta -c /var/lib/open-cisco-zta status
++open-cisco-zta -c /var/lib/open-cisco-zta sync
+ ```
+ 
+ #### 2. Environment Variable (`ZTA_CONFIG_DIR`)
+diff --git a/docs/enrollment.md b/docs/enrollment.md
+index 294d7db..42f686b 100644
+--- a/docs/enrollment.md
++++ b/docs/enrollment.md
+@@ -77,18 +77,18 @@ sequenceDiagram
+ ### Phase 2: Browser SSO Authentication & Cookie Capture
+ 
+ To eliminate manual token extraction:
+-1. `open-cisco-zta` detects installed Chromium browsers (Edge, Chrome, Brave).
++1. `open-cisco-zta` detects installed Chromium browsers (Edge, Chrome, Brave, Chromium), including the macOS application bundles (`/Applications/Google Chrome.app`, `/Applications/Microsoft Edge.app`, …).
+ 2. It spawns the browser with an ephemeral profile directory and flags:
+-   - `--remote-debugging-port=0`
++   - `--remote-debugging-port=<free port>`
+    - `--user-data-dir=<temp_dir>`
+    - `--no-first-run --no-default-browser-check`
+-3. A local background task connects to the Chrome DevTools Protocol (CDP) WebSocket.
+-4. It enables network tracking (`Network.enable`) and listens for cookies targeting `sso-end-url`.
+-5. When the user completes authentication in their browser, the `elb-sso-jwt` cookie is captured automatically and the temporary browser process is terminated.
++3. A local background task opens the DevTools Protocol (CDP) WebSocket. The WebSocket client is built into the binary (a minimal RFC 6455 implementation over loopback TCP), so no Python runtime or third-party package is required — which is what makes automated enrollment work on a stock macOS install.
++4. It calls `Network.getCookies` on the active page until the `elb-sso-jwt` cookie appears.
++5. When the user completes authentication in their browser, the cookie is captured automatically and the temporary browser process is terminated.
+ 6. The JWT payload is parsed to extract user identity (`urn:cisco:sse:userid`), tenant organization ID (`urn:cisco:sse:orgid`), and API endpoints.
+ 
+ > [!NOTE]
+-> **Manual Fallback:** If browser automation fails or Python with `websockets` is not installed, the client prints the SSO URL and prompts the user to paste the `elb-sso-jwt` token manually. You can also pass it directly using `open-cisco-zta enroll --token <jwt>`.
++> **Manual Fallback:** If browser automation fails (for example Safari is the only browser installed, or the DevTools endpoint is blocked), the client re-opens the SSO URL in your default browser and prompts you to paste the `elb-sso-jwt` token manually. You can also pass it directly using `open-cisco-zta enroll --token <jwt>`. `open-cisco-zta` uses `open` on macOS, `start` on Windows, and `xdg-open` elsewhere.
+ 
+ ---
+ 
+@@ -133,7 +133,7 @@ The client registers its hardware identity with Cisco Umbrella:
+    ```
+ 5. **Dual-Token DPoP Proof:**
+    The `Dpop` proof embeds `elb_ath` (hash of `sso_jwt`), `dr_ath` (hash of `dr_jwt`), and `body_hash`.
+-6. The server responds with `DHA_ENROLL_DONE_JWT`. This JWT contains the authoritative ACME identity URIs and serves as the bearer token to satisfy the ACME challenge.
++6. A completed enrollment returns `DHA_ENROLL_DONE_JWT`, which contains the authoritative ACME identity URIs and serves as the bearer token for the ACME challenge. If the response explicitly identifies itself as `dha-enroll-init-jwt`, device health enrollment is incomplete. The client stops before ACME; use your organization's supported Cisco Secure Client and Duo workflow.
+ 
+ ---
+ 
+diff --git a/docs/features.md b/docs/features.md
+index 1c33101..7790534 100644
+--- a/docs/features.md
++++ b/docs/features.md
+@@ -17,8 +17,9 @@ This document provides an exhaustive breakdown of the features and capabilities
+ - **Graceful Lifecycle:** Automatically restores all kernel routes, DNS configurations, and interface states on termination (`SIGINT`, `SIGTERM`).
+ - **Windows specifics:** Uses the Wintun driver (`wintun.dll` must sit next to the executable) and requires an elevated shell. Routes are added with `netsh`, and Split-DNS is implemented with NRPT rules (`Add-DnsClientNrptRule`, tagged with comment `open-cisco-zta`) pointing at the TUN IP; the rules are removed on shutdown.
+ 
+-#### Windows & Linux Unprivileged Mode (Local SOCKS5h Proxy)
++#### Windows, Linux & macOS Unprivileged Mode (Local SOCKS5h Proxy)
+ - **Zero-Privilege Execution:** Runs entirely under regular user permissions without requiring root, `sudo`, or Windows Administrator elevation (`--proxy-only`).
++- **macOS Support:** `--proxy-only` is the only supported mode on macOS; `run` falls back to it automatically when TUN mode is unavailable.
+ - **Local Proxy Endpoint:** Starts a high-performance SOCKS5h proxy server on `127.0.0.1:1080` (configurable via `--socks-addr`).
+ - **Remote DNS Resolution:** Supports standard SOCKS5h (RFC 1928), delegating domain resolution to the internal Fake-IP engine.
+ - **Wide Client Support:** Easily consumed by web browsers (Firefox, Chrome, Edge), developer tools (`git`, `curl`), SSH clients (`ProxyCommand nc -X 5`), and system-wide proxifiers (Proxifier, Tun2Socks).
+@@ -76,6 +77,8 @@ Traditional DNS queries for internal enterprise domains often fail or leak when
+ 
+ ### 5. Automated System Route & Split-DNS Management (Linux & Windows)
+ 
++> On macOS this subsystem is a no-op: the client runs in `--proxy-only` mode, so no kernel routes or Split-DNS rules are modified.
++
+ - **System Routing:** Automatically binds routes for `198.18.0.0/15`, `fd00:64::/96` and all policy-defined IPv4/IPv6 corporate CIDRs through the TUN interface (`ip route` / `ip -6 route` on Linux, `netsh interface ipv4|ipv6 add route` on Windows).
+ - **Linux `systemd-resolved` Split-DNS:**
+   - Registers the TUN interface with `systemd-resolved` via `resolvectl dns`.
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index 8b6d77d..a12355f 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -539,7 +539,9 @@ pub(crate) async fn cmd_enroll(
+     println!("You can now run:");
+     #[cfg(target_os = "windows")]
+     println!("  open-cisco-zta.exe run\n");
+-    #[cfg(not(target_os = "windows"))]
++    #[cfg(target_os = "macos")]
++    println!("  open-cisco-zta run --proxy-only\n");
++    #[cfg(all(unix, not(target_os = "macos")))]
+     println!("  sudo open-cisco-zta run\n");
+ 
+     Ok(())
+diff --git a/src/control/browser.rs b/src/control/browser.rs
+index 028433a..4ba38ba 100644
+--- a/src/control/browser.rs
++++ b/src/control/browser.rs
+@@ -1,5 +1,9 @@
+ use anyhow::{Context, Result};
+-use std::process::{Command, Stdio};
++use std::process::{Child, Command, Stdio};
++use std::time::{Duration, Instant};
++
++/// How long the enrollment flow waits for the SSO cookie in the browser.
++const CAPTURE_TIMEOUT: Duration = Duration::from_secs(180);
+ 
+ pub struct AutoCookieCapture;
+ 
+@@ -18,24 +22,40 @@ impl AutoCookieCapture {
+         None
+     }
+ 
++    /// Automated capture needs a Chromium-family browser. The DevTools client is
++    /// built into the binary, so no Python runtime is required.
+     pub fn is_available() -> bool {
+-        let py_cmd = match Self::find_python() {
+-            Some(p) => p,
+-            None => return false,
+-        };
+-
+-        let ws_ok = Command::new(&py_cmd)
+-            .args(["-c", "import websockets"])
+-            .output()
+-            .map(|o| o.status.success())
+-            .unwrap_or(false);
+-
+-        let browser_ok = Self::detect_browser().is_some();
+-        ws_ok && browser_ok
++        Self::detect_browser().is_some()
+     }
+ 
+     pub fn detect_browser() -> Option<(String, Vec<String>)> {
+-        // 1. Windows standard paths & registry/PATH lookups
++        // 1. macOS application bundles
++        #[cfg(target_os = "macos")]
++        {
++            let mut roots = vec![
++                std::path::PathBuf::from("/Applications"),
++                std::path::PathBuf::from("/System/Applications"),
++            ];
++            if let Ok(home) = std::env::var("HOME") {
++                roots.push(std::path::PathBuf::from(home).join("Applications"));
++            }
++            let bundles = [
++                "Google Chrome.app/Contents/MacOS/Google Chrome",
++                "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
++                "Brave Browser.app/Contents/MacOS/Brave Browser",
++                "Chromium.app/Contents/MacOS/Chromium",
++            ];
++            for root in roots {
++                for bundle in bundles {
++                    let path = root.join(bundle);
++                    if path.exists() {
++                        return Some((path.to_string_lossy().into_owned(), vec![]));
++                    }
++                }
++            }
++        }
++
++        // 2. Windows standard paths & registry/PATH lookups
+         #[cfg(target_os = "windows")]
+         {
+             let mut candidates = Vec::new();
+@@ -72,7 +92,7 @@ impl AutoCookieCapture {
+             }
+         }
+ 
+-        // 2. Linux via Flatpak
++        // 3. Linux via Flatpak
+         #[cfg(target_os = "linux")]
+         if Command::new("flatpak")
+             .args(["info", "com.brave.Browser"])
+@@ -86,48 +106,61 @@ impl AutoCookieCapture {
+             ));
+         }
+ 
+-        // 3. Linux native browsers
+-        let candidates = [
+-            "google-chrome-stable",
+-            "google-chrome",
+-            "chromium-browser",
+-            "chromium",
+-            "brave-browser",
+-            "brave",
+-            "microsoft-edge",
+-        ];
+-
+-        for c in candidates {
+-            if Command::new("which")
+-                .arg(c)
+-                .output()
+-                .map(|o| o.status.success())
+-                .unwrap_or(false)
+-            {
+-                return Some((c.to_string(), vec![]));
++        // 4. Unix PATH lookups
++        #[cfg(not(target_os = "windows"))]
++        {
++            let candidates = [
++                "google-chrome-stable",
++                "google-chrome",
++                "chromium-browser",
++                "chromium",
++                "brave-browser",
++                "brave",
++                "microsoft-edge",
++            ];
++
++            for c in candidates {
++                if Command::new("which")
++                    .arg(c)
++                    .output()
++                    .map(|o| o.status.success())
++                    .unwrap_or(false)
++                {
++                    return Some((c.to_string(), vec![]));
++                }
+             }
+         }
+ 
+         None
+     }
+ 
++    /// Opens `url` in the user's default browser without cookie automation.
++    pub fn open_url(url: &str) {
++        #[cfg(target_os = "macos")]
++        let launched = Command::new("open").arg(url).spawn();
++        #[cfg(target_os = "windows")]
++        let launched = Command::new("cmd").args(["/C", "start", "", url]).spawn();
++        #[cfg(all(unix, not(target_os = "macos")))]
++        let launched = Command::new("xdg-open").arg(url).spawn();
++
++        if let Err(error) = launched {
++            tracing::debug!("Could not launch a browser for {url}: {error}");
++        }
++    }
++
++    /// Launches a throwaway browser profile and waits for the SSO cookie.
+     pub async fn capture(url: &str) -> Result<Option<String>> {
+         let (prog, base_args) = match Self::detect_browser() {
+             Some(b) => b,
+             None => return Ok(None),
+         };
+ 
+-        let py_cmd = match Self::find_python() {
+-            Some(p) => p,
+-            None => return Ok(None),
+-        };
+-
+         let port = std::net::TcpListener::bind("127.0.0.1:0")
+             .and_then(|l| l.local_addr())
+             .map(|a| a.port())
+             .unwrap_or(9338);
+-        let temp_dir = std::env::temp_dir();
+-        let user_data_dir = temp_dir.join(format!("open_cisco_zta_enroll_{}", std::process::id()));
++        let user_data_dir = std::env::temp_dir()
++            .join(format!("open_cisco_zta_enroll_{}", std::process::id()));
+ 
+         let mut browser_cmd = Command::new(&prog);
+         for a in &base_args {
+@@ -136,6 +169,8 @@ impl AutoCookieCapture {
+         browser_cmd
+             .arg(format!("--user-data-dir={}", user_data_dir.display()))
+             .arg(format!("--remote-debugging-port={}", port))
++            .arg("--no-first-run")
++            .arg("--no-default-browser-check")
+             .arg(url)
+             .stdout(Stdio::null())
+             .stderr(Stdio::null());
+@@ -144,14 +179,36 @@ impl AutoCookieCapture {
+             .spawn()
+             .with_context(|| format!("Failed to spawn browser {:?}", prog))?;
+ 
++        let deadline = Instant::now() + CAPTURE_TIMEOUT;
++        let mut token = match crate::control::cdp::capture_cookie(port, "elb-sso-jwt", deadline).await
++        {
++            Ok(token) => token,
++            Err(error) => {
++                tracing::debug!("Built-in DevTools capture failed: {error:#}");
++                None
++            }
++        };
++
++        // Fallback for environments where the DevTools endpoint is unreachable
++        // but a Python runtime with `websockets` happens to be installed.
++        let remaining = deadline.saturating_duration_since(Instant::now());
++        if token.is_none() && remaining > Duration::from_secs(5) && Self::find_python().is_some() {
++            token = Self::capture_with_python(port, remaining).await;
++        }
++
++        terminate(&mut child);
++        let _ = std::fs::remove_dir_all(&user_data_dir);
++
++        Ok(token)
++    }
++
++    async fn capture_with_python(port: u16, budget: Duration) -> Option<String> {
++        let py_cmd = Self::find_python()?;
++        let timeout_secs = budget.as_secs().to_string();
++
+         let helper_script = r#"
+ import sys, json, time, urllib.request, asyncio, websockets
+ 
+-DIAG = open(r"C:\\tmp\\capture_diag.log", "a", encoding="utf-8")
+-def diag(msg):
+-    DIAG.write(time.strftime("[%H:%M:%S] ") + str(msg) + "\n")
+-    DIAG.flush()
+-
+ async def grab_cookie(port, timeout=600):
+     start = time.time()
+     while time.time() - start < timeout:
+@@ -180,44 +237,39 @@ async def grab_cookie(port, timeout=600):
+                             msg = json.loads(await ws.recv())
+                             if msg.get("id") == 77:
+                                 cookies = msg.get("result", {}).get("cookies", [])
+-                                diag(f"tab {tab.get('url','')[:60]}: {len(cookies)} cookies: {[c['name'] for c in cookies][:20]}")
+                                 for c in cookies:
+                                     if c.get("name") == "elb-sso-jwt" and c.get("value"):
+                                         print(c["value"])
+                                         return
+                                 break
+-                except Exception as e:
+-                    diag(f"tab {tab.get('url','')[:60]}: ws error {e}")
+-        except Exception as e:
+-            diag(f"/json error {e}")
++                except Exception:
++                    pass
++        except Exception:
++            pass
+         await asyncio.sleep(1)
+-    diag("TIMEOUT: no elb-sso-jwt cookie seen")
+ 
+-asyncio.run(grab_cookie(int(sys.argv[1])))
++asyncio.run(grab_cookie(int(sys.argv[1]), float(sys.argv[2])))
+ "#;
+ 
+-        let py_cmd_clone = py_cmd.clone();
+-        let py_join = tokio::task::spawn_blocking(move || {
+-            Command::new(&py_cmd_clone)
+-                .args(["-c", helper_script, &port.to_string()])
++        let output = tokio::task::spawn_blocking(move || {
++            Command::new(&py_cmd)
++                .args(["-c", helper_script, &port.to_string(), &timeout_secs])
+                 .output()
+         })
+         .await;
+ 
+-        // Cleanup browser & profile dir regardless of join result
+-        let _ = child.kill();
+-        let _ = child.wait();
+-        let _ = std::fs::remove_dir_all(&user_data_dir);
+-
+-        let py_output = py_join?;
+-
+-        if let Ok(out) = py_output {
+-            let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+-            if !token.is_empty() {
+-                return Ok(Some(token));
+-            }
++        let token = String::from_utf8_lossy(&output.ok()?.ok()?.stdout)
++            .trim()
++            .to_string();
++        if token.is_empty() {
++            None
++        } else {
++            Some(token)
+         }
+-
+-        Ok(None)
+     }
+ }
++
++fn terminate(child: &mut Child) {
++    let _ = child.kill();
++    let _ = child.wait();
++}
+diff --git a/src/control/cdp.rs b/src/control/cdp.rs
+index c9572e6..f5ebce9 100644
+--- a/src/control/cdp.rs
++++ b/src/control/cdp.rs
+@@ -1,13 +1,22 @@
+-//! Minimal Chrome DevTools Protocol client used by `reauth`.
++//! Minimal Chrome DevTools Protocol client used by enrollment and `reauth`.
+ //!
+-//! The enrollment flow captures the SSO cookie with a Python helper, which
+-//! costs `python` + `websockets` on every target machine. Re-authentication is
+-//! an interactive, per-user operation, so this module speaks the small subset
+-//! of CDP we need (HTTP `/json` discovery plus one WebSocket command) directly
+-//! and works on a clean Windows box with only a Chromium-family browser.
++//! The SSO page drops an `elb-sso-jwt` cookie in the browser that is launched
++//! for enrollment. Reading it needs a single `Network.getCookies` call over the
++//! DevTools WebSocket, and re-authentication needs a persistent profile so the
++//! IdP session survives.
++//!
++//! Neither path may depend on `python` + the `websockets` package: a stock
++//! macOS install ships no guaranteed Python 3 runtime, and Windows machines
++//! behind an enterprise image often lack both. This module therefore speaks
++//! the small subset of CDP we need (HTTP `/json` discovery plus one WebSocket
++//! command) and the small subset of the WebSocket protocol that endpoint needs,
++//! directly over loopback TCP.
+ 
+ use anyhow::{bail, Context, Result};
+-use base64::Engine as _;
++use base64::engine::general_purpose::STANDARD;
++use base64::Engine;
++use rand::RngCore;
++use serde_json::Value;
+ use std::process::{Child, Command, Stdio};
+ use std::time::{Duration, Instant};
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+@@ -215,6 +224,241 @@ async fn read_cookie_from_target(ws_url: &str, cookie: &str) -> Result<Option<St
+     Ok(None)
+ }
+ 
++const OP_CONTINUATION: u8 = 0x0;
++const OP_TEXT: u8 = 0x1;
++const OP_BINARY: u8 = 0x2;
++const OP_CLOSE: u8 = 0x8;
++const OP_PING: u8 = 0x9;
++const OP_PONG: u8 = 0xa;
++
++const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
++const MAX_FRAME_BYTES: u64 = 8 * 1024 * 1024;
++
++pub struct DevToolsSocket {
++    stream: TcpStream,
++}
++
++impl DevToolsSocket {
++    /// Opens a WebSocket connection to a `ws://host:port/path` DevTools target.
++    pub async fn connect(ws_url: &str) -> Result<Self> {
++        let (host, port, path) = split_ws_url(ws_url)?;
++        let mut stream = tokio::time::timeout(
++            HANDSHAKE_TIMEOUT,
++            TcpStream::connect((host.as_str(), port)),
++        )
++        .await
++        .context("DevTools connection timed out")?
++        .context("Could not reach the DevTools endpoint")?;
++
++        let mut nonce = [0u8; 16];
++        rand::thread_rng().fill_bytes(&mut nonce);
++        let key = STANDARD.encode(nonce);
++        let request = format!(
++            "GET {path} HTTP/1.1\r\n\
++             Host: {host}:{port}\r\n\
++             Upgrade: websocket\r\n\
++             Connection: Upgrade\r\n\
++             Sec-WebSocket-Key: {key}\r\n\
++             Sec-WebSocket-Version: 13\r\n\r\n"
++        );
++        stream.write_all(request.as_bytes()).await?;
++
++        let head = read_handshake(&mut stream).await?;
++        if !head.starts_with("HTTP/1.1 101") {
++            let status = head.lines().next().unwrap_or("no status line");
++            bail!("DevTools rejected the WebSocket handshake ({status})");
++        }
++
++        Ok(Self { stream })
++    }
++
++    /// Issues `Network.getCookies` and returns the matching response payload.
++    pub async fn request_cookies(&mut self, id: u64) -> Result<Value> {
++        let request = format!(r#"{{"id":{id},"method":"Network.getCookies"}}"#);
++        self.send_frame(OP_TEXT, request.as_bytes()).await?;
++
++        loop {
++            let text = self.read_text().await?;
++            let value: Value = match serde_json::from_str(&text) {
++                Ok(value) => value,
++                Err(_) => continue,
++            };
++            if value.get("id").and_then(Value::as_u64) != Some(id) {
++                continue;
++            }
++            if let Some(error) = value.get("error") {
++                bail!("DevTools getCookies failed: {error}");
++            }
++            return Ok(value);
++        }
++    }
++
++    async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
++        let mut frame = Vec::with_capacity(payload.len() + 14);
++        frame.push(0x80 | opcode);
++        match payload.len() {
++            len @ 0..=125 => frame.push(0x80 | len as u8),
++            len @ 126..=65535 => {
++                frame.push(0x80 | 126);
++                frame.extend_from_slice(&(len as u16).to_be_bytes());
++            }
++            len => {
++                frame.push(0x80 | 127);
++                frame.extend_from_slice(&(len as u64).to_be_bytes());
++            }
++        }
++
++        let mut mask = [0u8; 4];
++        rand::thread_rng().fill_bytes(&mut mask);
++        frame.extend_from_slice(&mask);
++        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
++
++        self.stream.write_all(&frame).await?;
++        Ok(())
++    }
++
++    /// Reads frames until a complete text message is assembled, answering pings.
++    async fn read_text(&mut self) -> Result<String> {
++        let mut message: Option<Vec<u8>> = None;
++        loop {
++            let (fin, opcode, payload) = self.read_frame().await?;
++            match opcode {
++                OP_PING => {
++                    self.send_frame(OP_PONG, &payload).await?;
++                    continue;
++                }
++                OP_PONG => continue,
++                OP_CLOSE => bail!("DevTools closed the WebSocket"),
++                OP_TEXT | OP_BINARY => message = Some(payload),
++                OP_CONTINUATION => match message.as_mut() {
++                    Some(buffer) => buffer.extend_from_slice(&payload),
++                    None => bail!("DevTools sent a continuation frame without a message"),
++                },
++                other => bail!("Unexpected WebSocket opcode {other} from DevTools"),
++            }
++
++            if fin {
++                if let Some(buffer) = message.take() {
++                    return Ok(String::from_utf8_lossy(&buffer).into_owned());
++                }
++            }
++        }
++    }
++
++    async fn read_frame(&mut self) -> Result<(bool, u8, Vec<u8>)> {
++        let mut header = [0u8; 2];
++        self.stream.read_exact(&mut header).await?;
++
++        let fin = header[0] & 0x80 != 0;
++        let opcode = header[0] & 0x0f;
++        let masked = header[1] & 0x80 != 0;
++        let mut length = u64::from(header[1] & 0x7f);
++
++        if length == 126 {
++            let mut extended = [0u8; 2];
++            self.stream.read_exact(&mut extended).await?;
++            length = u64::from(u16::from_be_bytes(extended));
++        } else if length == 127 {
++            let mut extended = [0u8; 8];
++            self.stream.read_exact(&mut extended).await?;
++            length = u64::from_be_bytes(extended);
++        }
++
++        if length > MAX_FRAME_BYTES {
++            bail!("DevTools frame too large ({length} bytes)");
++        }
++
++        let mut mask = [0u8; 4];
++        if masked {
++            self.stream.read_exact(&mut mask).await?;
++        }
++
++        let mut payload = vec![0u8; length as usize];
++        self.stream.read_exact(&mut payload).await?;
++        if masked {
++            for (i, byte) in payload.iter_mut().enumerate() {
++                *byte ^= mask[i % 4];
++            }
++        }
++
++        Ok((fin, opcode, payload))
++    }
++}
++
++async fn read_handshake(stream: &mut TcpStream) -> Result<String> {
++    let mut response = Vec::new();
++    let mut byte = [0u8; 1];
++    while !response.ends_with(b"\r\n\r\n") {
++        if response.len() > 8192 {
++            bail!("DevTools handshake response is too large");
++        }
++        let read = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read(&mut byte))
++            .await
++            .context("DevTools handshake timed out")??;
++        if read == 0 {
++            bail!("DevTools closed the connection during the handshake");
++        }
++        response.push(byte[0]);
++    }
++    Ok(String::from_utf8_lossy(&response).into_owned())
++}
++
++fn split_ws_url(ws_url: &str) -> Result<(String, u16, String)> {
++    let rest = ws_url
++        .strip_prefix("ws://")
++        .with_context(|| format!("Unsupported DevTools URL '{ws_url}'"))?;
++    let (authority, path) = match rest.find('/') {
++        Some(index) => (&rest[..index], &rest[index..]),
++        None => (rest, "/"),
++    };
++    let (host, port) = match authority.rsplit_once(':') {
++        Some((host, port)) => (
++            host,
++            port.parse::<u16>()
++                .with_context(|| format!("Invalid DevTools port in '{ws_url}'"))?,
++        ),
++        None => bail!("DevTools URL '{ws_url}' has no port"),
++    };
++    Ok((host.trim_matches(['[', ']']).to_string(), port, path.to_string()))
++}
++
++fn cookie_value(response: &Value, name: &str) -> Option<String> {
++    response
++        .get("result")?
++        .get("cookies")?
++        .as_array()?
++        .iter()
++        .find(|cookie| cookie.get("name").and_then(Value::as_str) == Some(name))
++        .and_then(|cookie| cookie.get("value").and_then(Value::as_str))
++        .filter(|value| !value.is_empty())
++        .map(String::from)
++}
++
++/// Polls the DevTools endpoint of a freshly launched browser until `name`
++/// shows up as a cookie, or `deadline` passes.
++pub async fn capture_cookie(port: u16, name: &str, deadline: Instant) -> Result<Option<String>> {
++    let client = reqwest::Client::builder()
++        .timeout(Duration::from_secs(2))
++        .build()?;
++    let list_url = format!("http://127.0.0.1:{port}/json/list");
++    let mut last_error: Option<anyhow::Error> = None;
++
++    while Instant::now() < deadline {
++        match query_once(&client, &list_url, name).await {
++            Ok(Some(token)) => return Ok(Some(token)),
++            Ok(None) => {}
++            Err(error) => last_error = Some(error),
++        }
++        tokio::time::sleep(Duration::from_millis(500)).await;
++    }
++
++    if let Some(error) = last_error {
++        tracing::debug!("SSO cookie capture finished without a token: {error:#}");
++
++    }
++    Ok(None)
++}
++
+ /// Open a WebSocket to a DevTools target (`ws://host:port/path`) and verify
+ /// the `Sec-WebSocket-Accept` value.
+ async fn ws_connect(ws_url: &str) -> Result<TcpStream> {
+@@ -417,6 +661,31 @@ fn profile_dir() -> std::path::PathBuf {
+     std::env::temp_dir().join("open-cisco-zta-browser")
+ }
+ 
++async fn query_once(
++    client: &reqwest::Client,
++    list_url: &str,
++    name: &str,
++) -> Result<Option<String>> {
++    let targets: Vec<Value> = client.get(list_url).send().await?.json().await?;
++    let ws_url = targets
++        .iter()
++        .filter(|target| target.get("type").and_then(Value::as_str) == Some("page"))
++        .find_map(|target| {
++            target
++                .get("webSocketDebuggerUrl")
++                .and_then(Value::as_str)
++                .map(String::from)
++        });
++    let Some(ws_url) = ws_url else {
++        return Ok(None);
++    };
++
++    let mut socket = DevToolsSocket::connect(&ws_url).await?;
++    let response = socket.request_cookies(1).await?;
++    Ok(cookie_value(&response, name))
++
++}
++
+ #[cfg(test)]
+ mod tests {
+     #[test]
+@@ -444,4 +713,140 @@ mod tests {
+             .and_then(|p| p.get("authorization_code").map(|_| ()))
+             .is_none());
+     }
++
++    use super::*;
++    use tokio::net::TcpListener;
++
++    const TOKEN: &str = "synthetic-elb-sso-jwt-value";
++
++    fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
++        let mut frame = vec![0x80 | opcode];
++        assert!(payload.len() <= 125, "test fixture keeps frames short");
++        frame.push(payload.len() as u8);
++        frame.extend_from_slice(payload);
++        frame
++    }
++
++    /// Reads one masked client frame and returns `opcode` followed by payload.
++    async fn read_client_frame(
++        stream: &mut TcpStream,
++        buffer: &mut Vec<u8>,
++    ) -> anyhow::Result<Vec<u8>> {
++        loop {
++            if buffer.len() >= 2 {
++                let opcode = buffer[0] & 0x0f;
++                let masked = buffer[1] & 0x80 != 0;
++                let length = usize::from(buffer[1] & 0x7f);
++                anyhow::ensure!(length < 126, "test fixture expects short frames");
++                let total = 2 + 4 * usize::from(masked) + length;
++                if buffer.len() >= total {
++                    anyhow::ensure!(masked, "the client must mask its frames");
++                    let mask = buffer[2..6].to_vec();
++                    let mut frame = Vec::with_capacity(length + 1);
++                    frame.push(opcode);
++                    frame.extend(
++                        buffer[6..total]
++                            .iter()
++                            .enumerate()
++                            .map(|(i, byte)| byte ^ mask[i % 4]),
++                    );
++                    buffer.drain(..total);
++                    return Ok(frame);
++                }
++            }
++            let mut chunk = [0u8; 1024];
++            let read = stream.read(&mut chunk).await?;
++            anyhow::ensure!(read > 0, "client closed the socket");
++            buffer.extend_from_slice(&chunk[..read]);
++        }
++    }
++
++    #[test]
++    fn splits_devtools_urls() {
++        let (host, port, path) =
++            split_ws_url("ws://127.0.0.1:9222/devtools/page/ABC").expect("valid url");
++        assert_eq!(host, "127.0.0.1");
++        assert_eq!(port, 9222);
++        assert_eq!(path, "/devtools/page/ABC");
++
++        let (host, port, path) = split_ws_url("ws://localhost:9338").expect("valid url");
++        assert_eq!((host.as_str(), port, path.as_str()), ("localhost", 9338, "/"));
++    }
++
++    #[test]
++    fn extracts_only_the_named_cookie() {
++        let response = serde_json::json!({
++            "id": 1,
++            "result": {
++                "cookies": [
++                    { "name": "session", "value": "ignore-me" },
++                    { "name": "elb-sso-jwt", "value": TOKEN }
++                ]
++            }
++        });
++        assert_eq!(cookie_value(&response, "elb-sso-jwt").as_deref(), Some(TOKEN));
++        assert_eq!(cookie_value(&response, "missing"), None);
++    }
++
++    #[tokio::test]
++    async fn captures_a_cookie_and_answers_pings() -> anyhow::Result<()> {
++        let listener = TcpListener::bind("127.0.0.1:0").await?;
++        let port = listener.local_addr()?.port();
++
++        let fixture = async move {
++            let (mut stream, _) = listener.accept().await?;
++            let mut buffer = Vec::new();
++            let mut request = Vec::new();
++            let mut byte = [0u8; 1];
++            while !request.ends_with(b"\r\n\r\n") {
++                let read = stream.read(&mut byte).await?;
++                anyhow::ensure!(read > 0, "client closed during handshake");
++                request.push(byte[0]);
++            }
++            stream
++                .write_all(
++                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: fixture\r\n\r\n",
++                )
++                .await?;
++
++            let request_frame = read_client_frame(&mut stream, &mut buffer).await?;
++            anyhow::ensure!(request_frame[0] == OP_TEXT, "expected a text frame");
++            let request_json = String::from_utf8_lossy(&request_frame[1..]).into_owned();
++            anyhow::ensure!(
++                request_json.contains("Network.getCookies"),
++                "unexpected CDP request: {request_json}"
++            );
++
++            stream.write_all(&server_frame(OP_PING, b"keepalive")).await?;
++            let pong = read_client_frame(&mut stream, &mut buffer).await?;
++            anyhow::ensure!(pong[0] == OP_PONG, "client did not answer the ping");
++
++            let payload = serde_json::json!({
++                "id": 1,
++                "result": { "cookies": [{ "name": "elb-sso-jwt", "value": TOKEN }] }
++            })
++            .to_string();
++            stream
++                .write_all(&server_frame(OP_TEXT, payload.as_bytes()))
++                .await?;
++            Ok::<_, anyhow::Error>(())
++        };
++
++        let client = async move {
++            let url = format!("ws://127.0.0.1:{port}/devtools/page/TEST");
++            let mut socket = DevToolsSocket::connect(&url).await?;
++            let response = socket.request_cookies(1).await?;
++            Ok::<_, anyhow::Error>(cookie_value(&response, "elb-sso-jwt"))
++        };
++
++        let (server, token) = tokio::time::timeout(Duration::from_secs(10), async {
++            tokio::join!(fixture, client)
++        })
++        .await?;
++
++        server?;
++        assert_eq!(token?, Some(TOKEN.to_string()));
++        Ok(())
++
++    }
+ }
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index 0dd53c7..be362f5 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -97,7 +97,9 @@ impl EnrollmentService {
+             "raw",
+         )?;
+ 
+-        let client = reqwest::Client::new();
++        let client = reqwest::Client::builder()
++            .timeout(std::time::Duration::from_secs(20))
++            .build()?;
+         let resp = client
+             .post(&self.bootstrap_url)
+             .header(CONTENT_TYPE, "application/json")
+@@ -259,13 +261,11 @@ impl EnrollmentService {
+             .await?;
+ 
+         let status = resp.status();
+-        let text = resp.text().await?;
+-
+         if !status.is_success() {
+-            tracing::error!("Device registration failed with status {}: {}", status, text);
+-            bail!("Device registration rejected with HTTP {}: {}", status, text);
++            bail!("Device registration rejected (HTTP {})", status.as_u16());
+         }
+ 
++        let text = resp.text().await?;
+         // NOTE: a 201 Created with an EMPTY body is a legal success path in the
+         // official agent (parseDeviceRegResponse 0x53be00 logs
+         // "received 201 Created with empty body in device registration
+@@ -277,7 +277,6 @@ impl EnrollmentService {
+             );
+             return Ok((sso_jwt.to_string(), client_generated_id.to_string()));
+         }
+-
+         let body: serde_json::Value = serde_json::from_str(&text)
+             .unwrap_or(serde_json::Value::Null);
+ 
+@@ -362,15 +361,18 @@ impl EnrollmentService {
+             .timeout(std::time::Duration::from_secs(20))
+             .build()?;
+ 
++        let request_id = uuid::Uuid::new_v4();
+         let resp = client
+             .post(dha_reg_url)
+             .header(AUTHORIZATION, &auth_header)
+             .header("Dpop", &dpop_proof)
+             .header(CONTENT_TYPE, "application/json")
+-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
++            .header("x-request-id", request_id.to_string())
+             .body(body_bytes)
+             .send()
+-            .await?;
++            .await
++            .map_err(reqwest::Error::without_url)
++            .with_context(|| format!("DHA registration request failed (x-request-id: {request_id})"))?;
+ 
+         let status = resp.status();
+         let content_type = resp
+@@ -398,7 +400,9 @@ impl EnrollmentService {
+         } else {
+             Vec::new()
+         };
+-        let text = resp.text().await?;
++        let text = resp.text().await.map_err(reqwest::Error::without_url).with_context(|| {
++            format!("Could not read DHA registration response (HTTP {}, x-request-id: {request_id})", status.as_u16())
++        })?;
+         if dump_enabled {
+             let debug_dir = crate::config::ConfigManager::default_dir().join("debug");
+             if fs::create_dir_all(&debug_dir).is_ok() {
+@@ -407,22 +411,50 @@ impl EnrollmentService {
+             }
+         }
+ 
++        let result = Self::process_dha_response(
++            status,
++            request_id,
++            &jwt_type,
++            &content_type,
++            &text,
++            dha_dpop,
++        )?;
++        tracing::info!("DHA registration succeeded");
++        Ok(result)
++    }
++
++    fn process_dha_response(
++        status: reqwest::StatusCode,
++        request_id: uuid::Uuid,
++        jwt_type: &str,
++        content_type: &str,
++        text: &str,
++        dha_dpop: DpopSigner,
++    ) -> Result<(String, SsoClaims, DpopSigner)> {
++        let http = status.as_u16();
+         if !status.is_success() {
++            // Report the known rejection category without echoing the reply.
++            // The body is deliberately not logged: it can carry tenant
++            // identifiers and is attacker-influenced.
++            let category = if text.contains("unsupported OS") { ": unsupported OS" } else { "" };
+             tracing::error!(
+-                "DHA registration failed with status {} (content-type {}, {} bytes)",
+-                status,
+-                if content_type.is_empty() {
+-                    "<none>"
+-                } else {
+-                    content_type.as_str()
+-                },
+-                text.len()
++                "DHA registration failed (HTTP {http}, {}, {} bytes, jwt_type {})",
++                if content_type.is_empty() { "<none>" } else { content_type },
++                text.len(),
++                if jwt_type.is_empty() { "<none>" } else { jwt_type }
+             );
+-            bail!("DHA registration rejected with HTTP {}", status);
++            bail!("DHA registration rejected (HTTP {http}, x-request-id: {request_id}){category}");
+         }
++        if jwt_type.trim().eq_ignore_ascii_case("dha-enroll-init-jwt") {
++            bail!("DHA enrollment is not complete (HTTP {http}, x-request-id: {request_id}; initialization response). Use your organization's supported device health enrollment workflow.");
++        }
++        let (dha_jwt, dha_claims) = Self::parse_dha_token(text).map_err(|_| {
++            anyhow::anyhow!("Invalid DHA enrollment token response (HTTP {http}, x-request-id: {request_id})")
++        })?;
++        Ok((dha_jwt, dha_claims, dha_dpop))
++    }
+ 
+-        tracing::info!("DHA registration succeeded (SSE-Enroll-JWT-Type: {})", jwt_type);
+-
++    fn parse_dha_token(text: &str) -> Result<(String, SsoClaims)> {
+         let trimmed = text.trim().trim_matches('"');
+         let dha_jwt = if trimmed.starts_with("eyJ") {
+             trimmed.to_string()
+@@ -444,7 +476,7 @@ impl EnrollmentService {
+         let dha_claims = Self::parse_sso_jwt(&dha_jwt)
+             .context("Failed to parse DHA_ENROLL_DONE_JWT claims")?;
+ 
+-        Ok((dha_jwt, dha_claims, dha_dpop))
++        Ok((dha_jwt, dha_claims))
+     }
+ 
+     /// Exchanges the DHA init JWT for DHA_ENROLL_DONE_JWT via `dhaEnrollDone`.
+@@ -962,6 +994,16 @@ impl EnrollmentService {
+         fs::write(&cert_file, cert_chain_pem.as_bytes())
+             .with_context(|| format!("Failed to write certificate chain to {:?}", cert_file))?;
+ 
++        #[cfg(target_os = "macos")]
++        {
++            if crate::crypto::keychain::enabled() {
++                match crate::crypto::keychain::store(&cert_chain_pem, &priv_key_pem) {
++                    Ok(()) => tracing::info!("Stored client identity in macOS Keychain"),
++                    Err(e) => tracing::warn!("Could not store identity in macOS Keychain: {:?}", e),
++                }
++            }
++        }
++
+         println!("  [+] Successfully issued genuine Cisco client mTLS certificate!");
+         tracing::info!("Saved genuine client certificate chain to {:?}", cert_file);
+         tracing::info!("Saved client private key to {:?}", key_file);
+@@ -1354,4 +1396,152 @@ mod tests {
+         assert!(dump.contains("<redacted-jwt>"), "{dump}");
+         assert!(dump.contains("Bearer <redacted>"), "{dump}");
+     }
++
++    #[test]
++    fn dha_rejections_include_request_id_and_category_without_the_body() {
++        let request_id = uuid::Uuid::new_v4();
++        for (body, category) in [
++            (
++                r#"{"message":"unsupported OS from client","detail":"private-fixture"}"#,
++                ": unsupported OS",
++            ),
++            ("private-fixture", ""),
++        ] {
++            let error = match EnrollmentService::process_dha_response(
++                reqwest::StatusCode::BAD_REQUEST,
++                request_id,
++                "",
++                "application/json",
++                body,
++                DpopSigner::new_random(),
++            ) {
++                Ok(_) => panic!("HTTP 400 must not advance to certificate issuance"),
++                Err(e) => e,
++            };
++            assert_eq!(error.to_string(), format!(
++                "DHA registration rejected (HTTP 400, x-request-id: {request_id}){category}"
++            ));
++            assert!(!format!("{error:?}").contains("private-fixture"));
++        }
++    }
++
++    #[tokio::test]
++    async fn dha_http_initialization_error_reports_the_sent_request_id() -> Result<()> {
++        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
++        use tokio::net::TcpListener;
++
++        const TOKEN: &str = "eyJ0eXAiOiJKV1QifQ.e30.synthetic-test-fixture";
++        let listener = TcpListener::bind("127.0.0.1:0").await?;
++        let url = format!("http://{}/dha", listener.local_addr()?);
++        let fixture = async {
++            let (stream, _) = listener.accept().await?;
++            let mut stream = BufReader::new(stream);
++            let mut request_id = None;
++            let mut content_length = None;
++            loop {
++                let mut line = String::new();
++                anyhow::ensure!(stream.read_line(&mut line).await? > 0, "truncated HTTP request");
++                if line == "\r\n" {
++                    break;
++                }
++                if let Some((name, value)) = line.split_once(':') {
++                    if name.eq_ignore_ascii_case("x-request-id") {
++                        request_id = Some(uuid::Uuid::parse_str(value.trim())?);
++                    } else if name.eq_ignore_ascii_case("content-length") {
++                        content_length = Some(value.trim().parse::<usize>()?);
++                    }
++                }
++            }
++            let request_id = request_id.context("missing x-request-id")?;
++            let mut body = vec![0; content_length.context("missing Content-Length")?];
++            stream.read_exact(&mut body).await?;
++            let response = format!(
++                "HTTP/1.1 200 OK\r\nSSE-Enroll-JWT-Type: dha-enroll-init-jwt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TOKEN}",
++                TOKEN.len()
++            );
++            stream.write_all(response.as_bytes()).await?;
++            Ok::<_, anyhow::Error>(request_id)
++        };
++
++        let service = EnrollmentService::new();
++        let dpop = DpopSigner::new_random();
++        let registration = service.register_dha(
++            &url,
++            "synthetic-sso-token",
++            "synthetic-dr-token",
++            &dpop,
++            crate::plugins::OsProfile::Auto,
++        );
++        let (sent_id, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
++            tokio::join!(fixture, registration)
++        })
++        .await?;
++        let sent_id = sent_id?;
++        let error = match result {
++            Ok(_) => panic!("initialization must not yield an ACME token"),
++            Err(e) => e,
++        };
++        let message = format!("{error:#}");
++        assert!(message.contains("DHA enrollment is not complete"));
++        assert!(message.contains(&format!("HTTP 200, x-request-id: {sent_id}")));
++        assert!(!message.contains(TOKEN));
++        Ok(())
++    }
++
++    #[test]
++    fn incomplete_dha_registration_does_not_produce_an_acme_token() {
++        let token = concat!("eyJhbGciOiJub25lIn0", ".e30.", "synthetic-test-fixture");
++        let request_id = uuid::Uuid::new_v4();
++        let err = match EnrollmentService::process_dha_response(
++            reqwest::StatusCode::OK,
++            request_id,
++            "dha-enroll-init-jwt",
++            "text/plain",
++            token,
++            DpopSigner::new_random(),
++        ) {
++            Ok(_) => panic!("an init response must not advance to certificate issuance"),
++            Err(e) => e,
++        };
++        let message = format!("{err:?}");
++        assert!(message.contains("DHA enrollment is not complete"));
++        assert!(message.contains(&format!("HTTP 200, x-request-id: {request_id}")));
++        assert!(!message.contains(token));
++    }
++
++    #[test]
++    fn malformed_dha_response_does_not_echo_token_content() {
++        let request_id = uuid::Uuid::new_v4();
++        let err = match EnrollmentService::process_dha_response(
++            reqwest::StatusCode::OK,
++            request_id,
++            "dha-enroll-done-jwt",
++            "text/plain",
++            "private-fixture",
++            DpopSigner::new_random(),
++        ) {
++            Ok(_) => panic!("malformed token must not advance to certificate issuance"),
++            Err(e) => e,
++        };
++        let message = format!("{err:?}");
++        assert!(message.contains(&format!("Invalid DHA enrollment token response (HTTP 200, x-request-id: {request_id})")));
++        assert!(!message.contains("private-fixture"));
++    }
++
++    #[test]
++    fn completed_and_unlabeled_dha_responses_still_parse() -> Result<()> {
++        let token = concat!("eyJhbGciOiJub25lIn0", ".e30.", "synthetic-test-fixture");
++        for jwt_type in ["dha-enroll-done-jwt", ""] {
++            let (parsed, _, _) = EnrollmentService::process_dha_response(
++                reqwest::StatusCode::OK,
++                uuid::Uuid::new_v4(),
++                jwt_type,
++                "text/plain",
++                token,
++                DpopSigner::new_random(),
++            )?;
++            assert_eq!(parsed, token);
++        }
++        Ok(())
++    }
+ }
+diff --git a/src/control/mod.rs b/src/control/mod.rs
+index d03978d..45b656a 100644
+--- a/src/control/mod.rs
++++ b/src/control/mod.rs
+@@ -1,6 +1,5 @@
+ pub mod auto_reauth;
+ pub mod browser;
+-#[cfg(target_os = "windows")]
+ pub mod cdp;
+ pub mod cert_install;
+ pub mod enroll;
+diff --git a/src/control/system_check.rs b/src/control/system_check.rs
+index 233c023..efd7609 100644
+--- a/src/control/system_check.rs
++++ b/src/control/system_check.rs
+@@ -4,6 +4,9 @@ use std::collections::BTreeSet;
+ /// Checks if `enroll` is mistakenly being run with root/sudo privileges.
+ #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+ pub fn check_enroll_privileges(allow_root: bool) -> Result<()> {
++    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
++    let _ = allow_root;
++
+     #[cfg(target_os = "linux")]
+     {
+         let is_root = unsafe { libc::geteuid() == 0 };
+@@ -24,6 +27,30 @@ pub fn check_enroll_privileges(allow_root: bool) -> Result<()> {
+             );
+         }
+     }
++
++    #[cfg(target_os = "macos")]
++    {
++        let is_root = unsafe { libc::geteuid() == 0 };
++        let is_sudo = std::env::var("SUDO_USER").is_ok();
++
++        if (is_root || is_sudo) && !allow_root {
++            bail!(
++                "Running 'open-cisco-zta enroll' as root/sudo is not supported on macOS!\n\n\
++                 The issued mTLS identity is sealed in the *login* Keychain of the user who\n\
++                 runs the enrollment, and the SSO flow needs that user's browser session.\n\
++                 Enrolling as root would place the identity in the root Keychain, where the\n\
++                 client cannot unlock it later.\n\n\
++                 Recommended action:\n\
++                   Run enrollment as your regular user:\n\
++                     open-cisco-zta enroll\n\n\
++                 Then start the proxy without any privileges:\n\
++                     open-cisco-zta run --proxy-only\n\n\
++                 If you really need a root-owned enrollment, pass `--allow-root` and set\n\
++                 ZTA_MACOS_KEYCHAIN=0 so the identity stays in the PEM files instead:\n\
++                     sudo open-cisco-zta enroll --allow-root\n"
++            );
++        }
++    }
+     Ok(())
+ }
+ 
+@@ -87,7 +114,7 @@ pub fn check_conflicting_cisco_agents(force: bool) -> Result<()> {
+         return Ok(());
+     }
+ 
+-    let mut detected = BTreeSet::new();
++    let mut detected: BTreeSet<String> = BTreeSet::new();
+ 
+     // 1. Linux service & process checks
+     #[cfg(target_os = "linux")]
+diff --git a/src/crypto/keychain.rs b/src/crypto/keychain.rs
+new file mode 100644
+index 0000000..5f60155
+--- /dev/null
++++ b/src/crypto/keychain.rs
+@@ -0,0 +1,122 @@
++#![cfg(target_os = "macos")]
++
++//! macOS Keychain identity storage.
++//!
++//! The upstream enrollment flow writes `client_key.pem` as a plain file (0600).
++//! On macOS we additionally seal the certificate chain and private key into the
++//! user Keychain as generic-password items, restricted to the current binary.
++//! The TLS layer prefers the Keychain copy and falls back to the PEM files so a
++//! failed/unlockable Keychain never breaks an already working enrollment.
++
++use anyhow::{Context, Result};
++use base64::engine::general_purpose::STANDARD;
++use base64::Engine;
++use std::path::PathBuf;
++use std::process::Command;
++
++const SERVICE: &str = "open-cisco-zta";
++const CERT_KIND: &str = "client-cert";
++const KEY_KIND: &str = "client-key";
++
++/// `ZTA_MACOS_KEYCHAIN=0|false|off` disables Keychain integration.
++pub fn enabled() -> bool {
++    !matches!(
++        std::env::var("ZTA_MACOS_KEYCHAIN")
++            .unwrap_or_default()
++            .to_ascii_lowercase()
++            .as_str(),
++        "0" | "false" | "off"
++    )
++}
++
++/// Multiple enrollments can be separated with `ZTA_MACOS_KEYCHAIN_LABEL`.
++fn label() -> String {
++    std::env::var("ZTA_MACOS_KEYCHAIN_LABEL")
++        .ok()
++        .filter(|s| !s.trim().is_empty())
++        .unwrap_or_else(|| "default".to_string())
++}
++
++fn account(label: &str, kind: &str) -> String {
++    format!("{label}:{kind}")
++}
++
++fn trusted_app() -> PathBuf {
++    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/security"))
++}
++
++fn add_item(account_name: &str, pem: &str) -> Result<()> {
++    // Base64 keeps the argv value from starting with '-' (PEM starts with
++    // "-----BEGIN"), which the `security` option parser would reject.
++    let encoded = STANDARD.encode(pem.as_bytes());
++    let output = Command::new("security")
++        .arg("add-generic-password")
++        .args(["-U", "-s", SERVICE, "-a", account_name, "-w", encoded.as_str(), "-T"])
++        .arg(trusted_app())
++        .output()
++        .context("Failed to run security add-generic-password")?;
++    if !output.status.success() {
++        anyhow::bail!(
++            "security add-generic-password failed for {} (exit {:?})",
++            account_name,
++            output.status.code()
++        );
++    }
++    Ok(())
++}
++
++fn find_item(account_name: &str) -> Result<Option<String>> {
++    let output = Command::new("security")
++        .arg("find-generic-password")
++        .args(["-s", SERVICE, "-a", account_name, "-w"])
++        .output()
++        .context("Failed to run security find-generic-password")?;
++    if !output.status.success() {
++        return Ok(None);
++    }
++    let encoded = String::from_utf8_lossy(&output.stdout).trim().to_string();
++    if encoded.is_empty() {
++        return Ok(None);
++    }
++    let pem = STANDARD
++        .decode(encoded.as_bytes())
++        .context("Keychain identity item is not valid base64")?;
++    Ok(Some(String::from_utf8(pem).context("Keychain identity item is not UTF-8")?))
++}
++
++/// Store the issued identity in the user Keychain. Called after enrollment
++/// writes the PEM files; failures are logged but do not fail enrollment.
++pub fn store(cert_pem: &str, key_pem: &str) -> Result<()> {
++    let label = label();
++    add_item(&account(&label, CERT_KIND), cert_pem)?;
++    add_item(&account(&label, KEY_KIND), key_pem)?;
++    Ok(())
++}
++
++/// Load the Keychain identity as `(certificate_chain_pem, private_key_pem)`.
++pub fn load() -> Result<Option<(String, String)>> {
++    if !enabled() {
++        return Ok(None);
++    }
++    let label = label();
++    let Some(cert) = find_item(&account(&label, CERT_KIND))? else {
++        return Ok(None);
++    };
++    let Some(key) = find_item(&account(&label, KEY_KIND))? else {
++        return Ok(None);
++    };
++    Ok(Some((cert, key)))
++}
++
++/// Delete both Keychain items for the current label (used by uninstall/reset).
++pub fn delete() -> Result<()> {
++    let label = label();
++    for kind in [CERT_KIND, KEY_KIND] {
++        let item = account(&label, kind);
++        let _ = Command::new("security")
++            .arg("delete-generic-password")
++            .args(["-s", SERVICE, "-a", item.as_str()])
++            .output();
++    }
++    Ok(())
++}
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index 5419c9c..bcb1fca 100644
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -4,6 +4,8 @@ pub mod dpop;
+ pub mod schannel_identity;
+ #[cfg(target_os = "windows")]
+ pub mod rustls_cng;
++#[cfg(target_os = "macos")]
++pub mod keychain;
+ pub mod server_policy;
+ #[cfg(target_os = "windows")]
+ pub mod tpm_sign;
+@@ -484,22 +486,65 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
+     #[cfg(target_os = "windows")]
+     load_windows_root_certs(&mut builder);
+ 
++    // macOS: prefer the identity sealed in the Keychain. Any failure is
++    // non-fatal and falls back to the PEM files written by enrollment.
++    #[cfg(target_os = "macos")]
++    #[allow(unused_assignments)]
++    let mut key_loaded = match crate::crypto::keychain::load() {
++        Ok(Some((cert_pem, key_pem))) => {
++            let result = (|| -> Result<()> {
++                let certs = openssl::x509::X509::stack_from_pem(cert_pem.as_bytes())
++                    .context("Failed to parse Keychain certificate chain")?;
++                if let Some(leaf) = certs.first() {
++                    builder.set_certificate(leaf)?;
++                    for ca in certs.iter().skip(1) {
++                        builder.add_extra_chain_cert(ca.clone())?;
++                    }
++                }
++                let pkey = openssl::pkey::PKey::private_key_from_pem(key_pem.as_bytes())
++                    .context("Failed to parse Keychain private key")?;
++                builder.set_private_key(&pkey)?;
++                Ok(())
++            })();
++            match result {
++                Ok(()) => {
++                    tracing::info!("Loaded client identity from macOS Keychain");
++                    true
++                }
++                Err(e) => {
++                    tracing::warn!("Could not use Keychain identity ({:?}); falling back to PEM files", e);
++                    false
++                }
++            }
++        }
++        Ok(None) => false,
++        Err(e) => {
++            tracing::warn!("Could not read Keychain identity ({:?}); falling back to PEM files", e);
++            false
++        }
++    };
++    #[cfg(not(target_os = "macos"))]
++    #[allow(unused_mut, unused_assignments)]
++    let mut key_loaded = false;
++
+     // Load Client Certificate Chain (Leaf + Intermediate CA)
+-    if let Some(ref cert_path) = config.cert_path {
+-        if cert_path.exists() {
+-            builder
+-                .set_certificate_chain_file(cert_path)
+-                .with_context(|| {
+-                    format!("Failed to load client certificate chain from {:?}", cert_path)
+-                })?;
+-            tracing::info!("Loaded client certificate chain from {:?}", cert_path);
++    if !key_loaded {
++        if let Some(ref cert_path) = config.cert_path {
++            if cert_path.exists() {
++                builder
++                    .set_certificate_chain_file(cert_path)
++                    .with_context(|| {
++                        format!("Failed to load client certificate chain from {:?}", cert_path)
++                    })?;
++                tracing::info!("Loaded client certificate chain from {:?}", cert_path);
++            }
+         }
+     }
+ 
+     // Load Client Key
+-    // `key_loaded` is only read by the Linux TPM/PKCS#11 fallback below; keep it
+-    // cfg-gated so Windows builds have no dead variable.
+-    #[cfg(target_os = "linux")]
++    // `key_loaded` is only read by the Linux TPM/PKCS#11 and macOS Keychain
++    // fallbacks below; keep it cfg-gated so Windows has no dead variable.
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
+     let mut key_loaded = false;
+     if let Some(ref key_path) = config.key_path {
+         if key_path.exists() {
+@@ -507,7 +552,7 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
+                 .set_private_key_file(key_path, SslFiletype::PEM)
+                 .with_context(|| format!("Failed to load client private key from {:?}", key_path))?;
+             tracing::info!("Loaded client private key from {:?}", key_path);
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "macos"))]
+             {
+                 key_loaded = true;
+             }
+diff --git a/src/plugins/acidex.rs b/src/plugins/acidex.rs
+index 2176bab..baeee58 100644
+--- a/src/plugins/acidex.rs
++++ b/src/plugins/acidex.rs
+@@ -7,6 +7,7 @@ pub enum OsProfile {
+     Auto,
+     Linux,
+     Windows,
++    MacOS,
+ }
+ 
+ impl std::fmt::Display for OsProfile {
+@@ -15,6 +16,7 @@ impl std::fmt::Display for OsProfile {
+             OsProfile::Auto => write!(f, "auto"),
+             OsProfile::Linux => write!(f, "linux"),
+             OsProfile::Windows => write!(f, "windows"),
++            OsProfile::MacOS => write!(f, "macos"),
+         }
+     }
+ }
+@@ -27,7 +29,8 @@ impl std::str::FromStr for OsProfile {
+             "auto" => Ok(OsProfile::Auto),
+             "linux" => Ok(OsProfile::Linux),
+             "windows" | "win" => Ok(OsProfile::Windows),
+-            other => anyhow::bail!("Unknown OS profile: '{}'. Supported: auto, linux, windows", other),
++            "macos" | "mac" | "darwin" => Ok(OsProfile::MacOS),
++            other => anyhow::bail!("Unknown OS profile: '{}'. Supported: auto, linux, windows, macos", other),
+         }
+     }
+ }
+@@ -100,6 +103,15 @@ fn detect_hostname() -> String {
+             return h;
+         }
+     }
++    #[cfg(target_os = "macos")]
++    {
++        if let Some(h) = command_output("scutil", &["--get", "ComputerName"]) {
++            return h;
++        }
++        if let Some(h) = command_output("hostname", &[]) {
++            return h;
++        }
++    }
+     "ZTA-Client".to_string()
+ }
+ 
+@@ -148,6 +160,87 @@ fn detect_os_info() -> (String, String) {
+     ("Linux".to_string(), "Generic".to_string())
+ }
+ 
++#[allow(dead_code)]
++fn command_output(program: &str, args: &[&str]) -> Option<String> {
++    let out = std::process::Command::new(program).args(args).output().ok()?;
++    if !out.status.success() {
++        return None;
++    }
++    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
++    if text.is_empty() { None } else { Some(text) }
++}
++
++fn detect_macos_arch() -> &'static str {
++    #[cfg(target_arch = "aarch64")]
++    {
++        "aarch64"
++    }
++    #[cfg(target_arch = "x86_64")]
++    {
++        "x86_64"
++    }
++    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
++    {
++        "universal"
++    }
++}
++
++fn detect_macos_version() -> String {
++    #[cfg(target_os = "macos")]
++    {
++        if let Some(v) = command_output("sw_vers", &["-productVersion"]) {
++            return v;
++        }
++    }
++    "14.0".to_string()
++}
++
++fn detect_macos_model() -> String {
++    #[cfg(target_os = "macos")]
++    {
++        if let Some(m) = command_output("sysctl", &["-n", "hw.model"]) {
++            return m;
++        }
++    }
++    "Mac".to_string()
++}
++
++#[allow(dead_code)]
++fn detect_ioreg_value(key: &str) -> Option<String> {
++    let out = command_output("ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"])?;
++    for line in out.lines() {
++        if let Some((k, v)) = line.split_once('=') {
++            if k.trim().trim_matches('"') == key {
++                let value = v.trim().trim_matches('"').trim().to_string();
++                if !value.is_empty() {
++                    return Some(value);
++                }
++            }
++        }
++    }
++    None
++}
++
++fn detect_macos_serial() -> String {
++    #[cfg(target_os = "macos")]
++    {
++        if let Some(s) = detect_ioreg_value("IOPlatformSerialNumber") {
++            return s;
++        }
++    }
++    "0123456789".to_string()
++}
++
++fn detect_macos_udid(fallback: &str) -> String {
++    #[cfg(target_os = "macos")]
++    {
++        if let Some(u) = detect_ioreg_value("IOPlatformUUID") {
++            return u;
++        }
++    }
++    fallback.to_string()
++}
++
+ impl AcidexPayload {
+     pub fn with_profile(profile: OsProfile) -> Self {
+         let effective_profile = match profile {
+@@ -156,7 +249,11 @@ impl AcidexPayload {
+                 {
+                     OsProfile::Windows
+                 }
+-                #[cfg(not(target_os = "windows"))]
++                #[cfg(target_os = "macos")]
++                {
++                    OsProfile::MacOS
++                }
++                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                 {
+                     OsProfile::Linux
+                 }
+@@ -238,6 +335,37 @@ impl AcidexPayload {
+                     },
+                 }
+             }
++            OsProfile::MacOS => {
++                let udid = detect_macos_udid(&udid);
++                let global_udid = udid.replace('-', "").to_uppercase();
++                let arch = detect_macos_arch();
++                Self {
++                    status: OriginStatus {
++                        origin_type_name: "ztna_client".to_string(),
++                    },
++                    acidex: AcidexDetail {
++                        client: ClientDetail {
++                            name: "Zero Trust Access".to_string(),
++                            version: "5.1.17.5300".to_string(),
++                            platform: format!("mac-{arch}"),
++                            global_udid,
++                        },
++                        os: OsDetail {
++                            name: "macOS".to_string(),
++                            version: detect_macos_version(),
++                            arch: arch.to_string(),
++                            platform: "mac".to_string(),
++                        },
++                        system: SystemDetail {
++                            hostname,
++                            hardware_vendor: "Apple Inc.".to_string(),
++                            hardware_model: detect_macos_model(),
++                            hardware_serial: detect_macos_serial(),
++                            udid,
++                        },
++                    },
++                }
++            }
+             OsProfile::Auto => unreachable!(),
+         }
+     }
+@@ -259,6 +387,9 @@ mod tests {
+         assert_eq!("linux".parse::<OsProfile>().unwrap(), OsProfile::Linux);
+         assert_eq!("windows".parse::<OsProfile>().unwrap(), OsProfile::Windows);
+         assert_eq!("win".parse::<OsProfile>().unwrap(), OsProfile::Windows);
++        assert_eq!("macos".parse::<OsProfile>().unwrap(), OsProfile::MacOS);
++        assert_eq!("mac".parse::<OsProfile>().unwrap(), OsProfile::MacOS);
++        assert_eq!("darwin".parse::<OsProfile>().unwrap(), OsProfile::MacOS);
+     }
+ 
+     #[test]
+@@ -283,5 +414,20 @@ mod tests {
+         assert_eq!(payload.acidex.os.arch, "x86_64");
+         assert!(!payload.acidex.system.udid.is_empty());
+     }
++
++    #[test]
++    fn test_macos_profile_payload() {
++        let payload = AcidexPayload::with_profile(OsProfile::MacOS);
++        assert_eq!(payload.acidex.client.platform, format!("mac-{}", detect_macos_arch()));
++        assert_eq!(payload.acidex.os.name, "macOS");
++        assert_eq!(payload.acidex.os.platform, "mac");
++        assert_eq!(payload.acidex.os.arch, detect_macos_arch());
++        assert_eq!(payload.acidex.system.hardware_vendor, "Apple Inc.");
++        assert!(!payload.acidex.system.udid.is_empty());
++        assert_eq!(
++            payload.acidex.client.global_udid,
++            payload.acidex.system.udid.replace('-', "").to_uppercase()
++        );
++    }
+ }
+ 
