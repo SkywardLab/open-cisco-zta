@@ -126,7 +126,7 @@ Traditional DNS queries for internal enterprise domains often fail or leak when 
 
 - **Flow log (`flows.jsonl`):** One JSON object per flow with `verdict`, `dest_fqdn`/`dest_ip`, `synthetic_ip_address`, `match_rule_type`, `process_name`/`process_pid`, byte counts, `duration_ms` and a `traceparent`, written through a bounded channel so a slow disk never stalls the data plane.
 - **Block alerts:** A proxy `403` carries `alert_category` / `alert_code` / messages; these are parsed (plain or base64 JSON), de-duplicated and listed by `status`.
-- **Counters & posture freshness:** `status` reports flow counters, dropped flow-log entries, and whether device posture is stale (with the actionability of the last failure).
+- **Counters:** `status` reports flow counters and dropped flow-log entries.
 - **`diag-export`:** Bundles all of the above plus a policy summary and log tails into one JSON file for support tickets — with no keys, tokens or cookies.
 
 ### 11. Non-Blocking Update Notifications

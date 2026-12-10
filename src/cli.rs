@@ -385,4 +385,26 @@ pub(crate) enum Commands {
         #[arg(long, help = "Show what would be removed without changing anything")]
         dry_run: bool,
     },
+
+    #[command(
+        about = "Bundle diagnostics (status, flow log tail, block alerts, pause state) into one JSON file for a support ticket"
+    )]
+    DiagExport {
+        #[arg(long, help = "Output path (default: <config-dir>/diag-export-<unix>.json)")]
+        output: Option<PathBuf>,
+
+        #[arg(
+            long,
+            default_value_t = 2 * 1024 * 1024,
+            help = "How many bytes of the flow log tail to include"
+        )]
+        flowlog_bytes: u64,
+
+        #[arg(
+            long,
+            default_value_t = 200,
+            help = "Lines of each recent .log file to include (0 disables)"
+        )]
+        log_tail_lines: usize,
+    },
 }

@@ -179,8 +179,103 @@ pub(crate) async fn cmd_status(mgr: &ConfigManager) -> Result<()> {
         println!("         (Run `open-cisco-zta enroll` to generate client credentials)");
     }
 
+    print_flow_counts(mgr.base_dir());
+
     println!("\n======================================");
     Ok(())
+}
+
+/// Flow counters and block alerts.
+///
+/// The counters are process-lifetime (in-memory), so `status` is run from a
+/// *separate* process and will normally report zeros. The on-disk flow log is
+/// therefore summarised too — that is the number a support engineer actually
+/// wants when asking "was this flow tunnelled?".
+fn print_flow_counts(base_dir: &std::path::Path) {
+    use open_cisco_zta::dataplane::{block_alert, flowlog};
+
+    println!("\n[Flow Statistics]");
+    let counters = flowlog::counters_snapshot();
+    let live = counters.tunnelled_tcp
+        + counters.tunnelled_udp
+        + counters.direct_tcp
+        + counters.blocked_tcp
+        + counters.blocked_udp
+        + counters.failed;
+    if live > 0 {
+        println!("  Tunnelled TCP    : {}", counters.tunnelled_tcp);
+        println!("  Tunnelled UDP    : {}", counters.tunnelled_udp);
+        println!("  Direct TCP       : {}", counters.direct_tcp);
+        println!("  Blocked TCP      : {}", counters.blocked_tcp);
+        println!("  Blocked UDP      : {}", counters.blocked_udp);
+        println!("  Failed           : {}", counters.failed);
+    } else {
+        println!("  In-process counters: (none — `status` runs in its own process)");
+    }
+    println!("  Dropped entries  : {}", flowlog::dropped_entries());
+
+    let dir = std::env::var(flowlog::DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| base_dir.join("flowlog"));
+    let active = dir.join(flowlog::FILE_NAME);
+    if active.exists() {
+        match fs::metadata(&active) {
+            Ok(m) => println!("  Flow log         : {:?} ({} bytes)", active, m.len()),
+            Err(_) => println!("  Flow log         : {:?}", active),
+        }
+        println!(
+            "  Recent verdicts  : {}",
+            summarise_flow_log(&active).unwrap_or_else(|| "(unreadable)".to_string())
+        );
+    } else {
+        println!("  Flow log         : (not created yet — starts with `run`)");
+    }
+
+    let alerts = block_alert::snapshot();
+    println!("\n[Block Alerts]");
+    if alerts.is_empty() {
+        println!("  (none)");
+    } else {
+        for a in alerts.iter().take(10) {
+            println!("  - {}", a.summary());
+        }
+        if alerts.len() > 10 {
+            println!("  ... and {} more", alerts.len() - 10);
+        }
+    }
+}
+
+/// Tails the active flow log (bounded) and counts verdicts.
+fn summarise_flow_log(path: &std::path::Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut reader = BufReader::new(file);
+    // Only the tail matters; the head of a 32 MiB file is stale.
+    let window: u64 = 512 * 1024;
+    if len > window {
+        reader.seek(SeekFrom::Start(len - window)).ok()?;
+    }
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for line in reader.lines().map_while(Result::ok) {
+        // A partial first line after seeking is simply skipped by the parse.
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if let Some(verdict) = v.get("verdict").and_then(|x| x.as_str()) {
+            *counts.entry(verdict.to_string()).or_default() += 1;
+        }
+    }
+    if counts.is_empty() {
+        return Some("(empty)".to_string());
+    }
+    Some(
+        counts
+            .iter()
+            .map(|(k, v)| format!("{} {}", k, v))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 /// Run the ACME certificate issuance from persisted state (done_jwt.txt).
@@ -361,4 +456,187 @@ pub(crate) async fn cmd_token_grant(
         println!("    => this grant is not a usable browser-free renewal path.");
     }
     Ok(())
+}
+
+/// Bundles diagnostics into a single JSON file for a support ticket.
+///
+/// Deliberately a plain JSON document rather than a tar.gz: no new dependency
+/// (the build has no C toolchain), it diffs readably in a ticket, and `jq` can
+/// slice it. Everything included is either already local or derived from it.
+/// Secret material (private keys, tokens, the enrollment cookie) is excluded —
+/// the bundle is meant to be attachable to a ticket as-is.
+pub(crate) async fn cmd_diag_export(
+    mgr: &ConfigManager,
+    output: Option<PathBuf>,
+    flowlog_bytes: u64,
+    log_tail_lines: usize,
+) -> Result<()> {
+    use open_cisco_zta::dataplane::{block_alert, flowlog};
+
+    let base = mgr.base_dir();
+    let out_path = output.unwrap_or_else(|| {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        base.join(format!("diag-export-{}.json", ts))
+    });
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).ok();
+    }
+
+    let mut bundle = serde_json::Map::new();
+    bundle.insert(
+        "environment".into(),
+        serde_json::json!({
+            "client_version": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "config_dir": base.display().to_string(),
+            "flowlog_enabled": std::env::var(flowlog::ENABLE_ENV).ok(),
+            "exported_unix": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        }),
+    );
+    bundle.insert("status".into(), render_status_json(mgr));
+    bundle.insert(
+        "block_alerts".into(),
+        serde_json::to_value(block_alert::snapshot()).unwrap_or_default(),
+    );
+    bundle.insert(
+        "flow_counters".into(),
+        serde_json::json!({
+            "in_process": flowlog::counters_snapshot(),
+            "dropped_entries": flowlog::dropped_entries(),
+        }),
+    );
+    bundle.insert("pause_state".into(), render_pause_state(base));
+
+    // Flow-log tail, parsed where possible so the consumer gets objects.
+    let dir = std::env::var(flowlog::DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| base.join("flowlog"));
+    let active = dir.join(flowlog::FILE_NAME);
+    let flow_entries: Vec<serde_json::Value> = tail_bytes(&active, flowlog_bytes)
+        .map(|tail| {
+            String::from_utf8_lossy(&tail)
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .take(5000)
+                .collect()
+        })
+        .unwrap_or_default();
+    bundle.insert("flow_log".into(), serde_json::json!(flow_entries));
+
+    if log_tail_lines > 0 {
+        let logs: serde_json::Map<String, serde_json::Value> =
+            recent_log_tails(base, log_tail_lines)
+                .into_iter()
+                .map(|(name, data)| {
+                    (
+                        name,
+                        serde_json::Value::String(String::from_utf8_lossy(&data).to_string()),
+                    )
+                })
+                .collect();
+        bundle.insert("logs".into(), serde_json::Value::Object(logs));
+    }
+
+    let json = serde_json::to_vec_pretty(&serde_json::Value::Object(bundle))?;
+    fs::write(&out_path, &json).with_context(|| format!("write {:?}", out_path))?;
+
+    println!("=== Diagnostic export ===");
+    println!("  Bundle  : {:?}", out_path);
+    println!("  Size    : {} bytes", json.len());
+    println!("  Sections: environment, status, block_alerts, flow_counters,");
+    println!("            pause_state, flow_log, logs");
+    println!();
+    println!("No private keys, tokens or enrollment cookies are included.");
+    Ok(())
+}
+
+/// Last `n` bytes of a file, starting at a line boundary when possible.
+fn tail_bytes(path: &std::path::Path, n: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(n);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    if start > 0 {
+        // Drop the partial first line.
+        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            buf.drain(..=pos);
+        }
+    }
+    Some(buf)
+}
+
+/// Tails the two most recently modified `.log` files in the config directory.
+fn recent_log_tails(base: &std::path::Path, lines: usize) -> Vec<(String, Vec<u8>)> {
+    use std::io::{BufRead, BufReader};
+    let mut logs: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().map(|x| x == "log").unwrap_or(false))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, e.path()))
+        })
+        .collect();
+    logs.sort_by(|a, b| b.0.cmp(&a.0));
+
+    logs.into_iter()
+        .take(2)
+        .filter_map(|(_, path)| {
+            let f = fs::File::open(&path).ok()?;
+            let all: Vec<String> = BufReader::new(f).lines().map_while(Result::ok).collect();
+            let start = all.len().saturating_sub(lines);
+            let name = path.file_name()?.to_string_lossy().to_string();
+            Some((name, all[start..].join("\n").into_bytes()))
+        })
+        .collect()
+}
+
+/// Pause state as data, without the internal file layout.
+fn render_pause_state(base: &std::path::Path) -> serde_json::Value {
+    let path = base.join("pause_state.json");
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::json!({ "entries": {} }))
+}
+
+/// Structured version of the `status` report.
+fn render_status_json(mgr: &ConfigManager) -> serde_json::Value {
+    let enrollment = match mgr.load_enrollment() {
+        Ok(e) => serde_json::json!({
+            "ok": true,
+            "org_id": e.org_id,
+            "user_id": e.user_id,
+            "ztna_device_id": e.ztna_device_id,
+            "config_sync_url": e.config_sync_url,
+            "identity_source": e.cert_source.clone().unwrap_or_else(|| "local-pem".into()),
+            "cert_thumbprint": e.cert_thumbprint,
+            "os_profile": e.os_profile,
+        }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:?}") }),
+    };
+    let policy = match mgr.load_ztna_config() {
+        Ok(cfg) => {
+            let matcher = RouteMatcher::from_resource_configs(&cfg.resource_configs);
+            serde_json::json!({
+                "ok": true,
+                "resources": cfg.resource_configs.len(),
+                "cidr_includes": matcher.cidr_includes_count(),
+                "fqdn_includes": matcher.fqdn_includes_count(),
+                "proxy_configs": cfg.proxy_configs.as_ref().map(|v| v.len()).unwrap_or(0),
+                "proxy_servers": cfg.proxy_servers.as_ref().map(|v| v.len()).unwrap_or(0),
+            })
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:?}") }),
+    };
+    serde_json::json!({ "enrollment": enrollment, "policy": policy })
 }

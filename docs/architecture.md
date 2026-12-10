@@ -313,7 +313,14 @@ Process attribution is `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_ALL`) +
 `/proc/*/fd` on Linux. **Captive portals** (`captive_portal.rs`) are detected with
 the Windows `connecttest.txt` probes; while one is active, every config is paused
 with source `captive-portal` so the login page is reachable, and the pause lifts
-automatically once the probe answers correctly again.
+automatically once the probe answers correctly again. **Block alerts**
+(`block_alert.rs`) recover the structured reason a proxy `403` carries
+(`alert_category`, `alert_code`, `short_message`, `long_message`, `url_label`,
+`show_to_user`, destinations). The value is either plain JSON in one header or a
+base64 JSON blob per header — `decode_payload` tries the four base64 engines
+rather than stripping `=`, which would corrupt the final quantum. Alerts are
+de-duplicated by `(category, code)` with a `count` and `MAX_ALERTS = 32`
+least-recently-seen eviction, and `status` lists them.
 
 ### 4.2 Local SOCKS5h Proxy Server (`socks5.rs`)
 

@@ -173,6 +173,13 @@ async fn main() -> Result<()> {
         } => {
             commands::policy::cmd_reenroll(&config_mgr, token, os_profile, allow_root, dry_run).await
         }
+        Commands::DiagExport {
+            output,
+            flowlog_bytes,
+            log_tail_lines,
+        } => {
+            commands::diag::cmd_diag_export(&config_mgr, output, flowlog_bytes, log_tail_lines).await
+        }
     };
 
     // Allow a brief window (up to 400ms) for background update task to finish saving cache if pending

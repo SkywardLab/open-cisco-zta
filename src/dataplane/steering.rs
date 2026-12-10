@@ -13,6 +13,7 @@
 //! 407 realm are per headend.
 
 use crate::config::schema::{ProxyConfig, ProxyServer, ResourceConfig, ZtnaConfig};
+use crate::dataplane::flowlog::{self, Entry, Verdict};
 use crate::dataplane::masque::H2UdpStream;
 use crate::dataplane::mux::Http2MuxTransport;
 use crate::dataplane::router::DomainPattern;
@@ -23,7 +24,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::RwLock;
 
@@ -544,14 +545,30 @@ impl MuxSet {
         authority: &str,
         src_addr: Option<SocketAddr>,
     ) -> Result<H2TunnelStream> {
-        let (mux, choice) = self.resolve(authority).await?;
-        tracing::debug!(
-            "CONNECT {} -> headend {} ({})",
-            authority,
-            choice.endpoint.authority(),
-            choice.reason
-        );
-        mux.open_tcp_tunnel(authority, src_addr).await
+        match self.resolve(authority).await {
+            Ok((mux, choice)) => {
+                tracing::debug!(
+                    "CONNECT {} -> headend {} ({})",
+                    authority,
+                    choice.endpoint.authority(),
+                    choice.reason
+                );
+                let result = mux.open_tcp_tunnel(authority, src_addr).await;
+                self.log_open_result(
+                    "tcp",
+                    "h2-connect",
+                    authority,
+                    src_addr,
+                    &choice,
+                    result.as_ref().err().map(|e| format!("{:#}", e)),
+                );
+                result
+            }
+            Err(e) => {
+                self.log_refused("tcp", "h2-connect", authority, src_addr, &e);
+                Err(e)
+            }
+        }
     }
 
     pub async fn relay_tcp_stream<A>(
@@ -564,17 +581,30 @@ impl MuxSet {
     where
         A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     {
-        let mux = self
-            .select(
-                authority
-                    .rsplit_once(':')
-                    .map(|(h, _)| h)
-                    .unwrap_or(authority),
-            )
+        let choice = self.select(flow_host(authority)).await;
+        let mux = self.mux_for(&choice.endpoint.id);
+        let started = Instant::now();
+        let result = mux
+            .relay_tcp_stream(local, initial_tunnel, authority, src_addr)
             .await;
-        let mux = self.mux_for(&mux.endpoint.id);
-        mux.relay_tcp_stream(local, initial_tunnel, authority, src_addr)
-            .await
+        let (up, down) = result.as_ref().copied().unwrap_or((0, 0));
+        let (dest_fqdn, dest_ip) = split_authority(authority);
+        let mut entry = self
+            .entry("tcp", "h2-connect", &choice, src_addr)
+            .bytes(up, down)
+            .dest(dest_ip, dest_port(authority))
+            .process(flowlog::lookup_process_opt(src_addr));
+        entry.dest_fqdn = dest_fqdn;
+        entry.duration_ms = started.elapsed().as_millis() as u64;
+        if let Err(ref e) = result {
+            entry = entry.verdict(Verdict::Failed).error(e);
+            flowlog::bump("tcp", Verdict::Failed);
+        } else {
+            entry = entry.verdict(Verdict::Tunnelled);
+            flowlog::bump("tcp", Verdict::Tunnelled);
+        }
+        flowlog::record(entry);
+        result
     }
 
     pub async fn open_udp_tunnel(
@@ -582,20 +612,141 @@ impl MuxSet {
         authority: &str,
         src_addr: Option<SocketAddr>,
     ) -> Result<H2UdpStream> {
-        let (mux, choice) = self.resolve(authority).await?;
-        tracing::debug!(
-            "CONNECT-UDP {} -> headend {} ({})",
-            authority,
-            choice.endpoint.authority(),
-            choice.reason
-        );
-        mux.open_udp_tunnel(authority, src_addr).await
+        match self.resolve(authority).await {
+            Ok((mux, choice)) => {
+                tracing::debug!(
+                    "CONNECT-UDP {} -> headend {} ({})",
+                    authority,
+                    choice.endpoint.authority(),
+                    choice.reason
+                );
+                let result = mux.open_udp_tunnel(authority, src_addr).await;
+                self.log_open_result(
+                    "udp",
+                    "connect-udp",
+                    authority,
+                    src_addr,
+                    &choice,
+                    result.as_ref().err().map(|e| format!("{:#}", e)),
+                );
+                result
+            }
+            Err(e) => {
+                self.log_refused("udp", "connect-udp", authority, src_addr, &e);
+                Err(e)
+            }
+        }
     }
 
     pub async fn reset_connections(&self, reason: &str) {
         for mux in self.muxes.values() {
             mux.reset_connections(reason).await;
         }
+    }
+
+    // -- flow log helpers ---------------------------------------------------
+
+    fn entry(
+        &self,
+        protocol: &'static str,
+        tunnel_type: &'static str,
+        choice: &HeadendChoice,
+        src_addr: Option<SocketAddr>,
+    ) -> Entry {
+        let mut e = Entry::new(protocol, tunnel_type).match_rule(choice.match_rule_type);
+        if let Some(src) = src_addr {
+            e = e.src(src);
+        }
+        e
+    }
+
+    fn log_open_result(
+        &self,
+        protocol: &'static str,
+        tunnel_type: &'static str,
+        authority: &str,
+        src_addr: Option<SocketAddr>,
+        choice: &HeadendChoice,
+        err: Option<String>,
+    ) {
+        let (dest_fqdn, dest_ip) = split_authority(authority);
+        let mut entry = self
+            .entry(protocol, tunnel_type, choice, src_addr)
+            .dest(dest_ip, dest_port(authority))
+            .process(flowlog::lookup_process_opt(src_addr));
+        entry.dest_fqdn = dest_fqdn;
+        match err {
+            Some(e) => {
+                entry = entry.verdict(Verdict::Failed).error(e);
+                flowlog::bump(protocol, Verdict::Failed);
+            }
+            None => {
+                entry = entry.verdict(Verdict::Tunnelled);
+                flowlog::bump(protocol, Verdict::Tunnelled);
+            }
+        }
+        flowlog::record(entry);
+    }
+
+    fn log_refused(
+        &self,
+        protocol: &'static str,
+        tunnel_type: &'static str,
+        authority: &str,
+        src_addr: Option<SocketAddr>,
+        err: &anyhow::Error,
+    ) {
+        let choice = HeadendChoice {
+            endpoint: self.selector.fallback().clone(),
+            proxy_config_id: None,
+            reason: String::new(),
+            paused_reason: None,
+            match_rule_type: "default",
+        };
+        let (dest_fqdn, dest_ip) = split_authority(authority);
+        let mut entry = self
+            .entry(protocol, tunnel_type, &choice, src_addr)
+            .verdict(Verdict::Blocked)
+            .dest(dest_ip, dest_port(authority))
+            .error(err)
+            .process(flowlog::lookup_process_opt(src_addr));
+        entry.dest_fqdn = dest_fqdn;
+        flowlog::record(entry);
+        flowlog::bump(protocol, Verdict::Blocked);
+    }
+}
+
+/// Host portion of an `authority`, tolerating bare and bracketed IPv6.
+fn flow_host(authority: &str) -> &str {
+    let trimmed = authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split_once(']').map(|(h, _)| h).unwrap_or(rest);
+    }
+    match trimmed.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => trimmed,
+    }
+}
+
+fn dest_port(authority: &str) -> u16 {
+    let trimmed = authority.trim();
+    let tail = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']').map(|(_, p)| p.trim_start_matches(':')).unwrap_or("")
+    } else if trimmed.matches(':').count() > 1 && trimmed.parse::<IpAddr>().is_ok() {
+        ""
+    } else {
+        trimmed.rsplit_once(':').map(|(_, p)| p).unwrap_or("")
+    };
+    tail.parse().unwrap_or(0)
+}
+
+/// Splits `authority` into `(fqdn, ip)`.
+fn split_authority(authority: &str) -> (Option<String>, Option<IpAddr>) {
+    let host = flow_host(authority);
+    match host.parse::<IpAddr>() {
+        Ok(ip) => (None, Some(ip)),
+        Err(_) if host.is_empty() => (None, None),
+        Err(_) => (Some(host.to_string()), None),
     }
 }
 

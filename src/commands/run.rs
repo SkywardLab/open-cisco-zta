@@ -130,6 +130,10 @@ pub(crate) async fn cmd_run(
     // replaces the live windows-store identity silently.
     open_cisco_zta::control::renewal::spawn_renewal_watch(mgr.base_dir().to_path_buf());
 
+    // Flow log: one JSON line per flow with process attribution. Writes go
+    // through a bounded channel and never block the data plane.
+    open_cisco_zta::dataplane::flowlog::init(mgr.base_dir());
+
     // Spawn periodic 24-hour update checker task for long-running daemon
     let update_base_dir = mgr.base_dir().to_path_buf();
     tokio::spawn(async move {
@@ -278,6 +282,18 @@ pub(crate) async fn cmd_run(
     // official Duo Desktop agent is stopped. See docs/posture-keepalive.md.
     open_cisco_zta::dataplane::posture_report::spawn(mgr.base_dir().to_path_buf(), &enrollment.org_id);
 
+    // Captive-portal watchdog. On a hotel/airport network the portal intercepts
+    // everything, so keeping the TUN takeover active makes the login page
+    // unreachable (it resolves to a fake IP). The official agent
+    // ("captive portal detected, will disable interception") suspends the
+    // dataplane until the portal is cleared; we express that as a
+    // `captive-portal`-sourced pause on every proxy config, which `MuxSet`
+    // already honours per flow, and re-probe so it lifts automatically.
+    let captive_probe_url = ztna_config
+        .global_settings
+        .as_ref()
+        .and_then(|g| g.captive_probe_url.clone());
+    spawn_captive_portal_watch(Arc::clone(&mux), captive_probe_url);
 
     // Start SOCKS5h server
     let socks_server = Socks5Server::new(socks_addr, Arc::clone(&router), Arc::clone(&mux));
@@ -475,3 +491,68 @@ pub(crate) async fn cmd_run(
     Ok(())
 }
 
+/// Re-probes the Windows connectivity endpoint and pauses/resumes every proxy
+/// config accordingly.
+///
+/// Runs independently of `Run`'s signal handling so a portal appearing mid-session
+/// is noticed even when no config sync happens.
+fn spawn_captive_portal_watch(
+    mux: Arc<open_cisco_zta::dataplane::steering::MuxSet>,
+    probe_url: Option<String>,
+) {
+    tokio::spawn(async move {
+        use open_cisco_zta::dataplane::captive_portal::{self, PortalState};
+
+        let config_ids = mux.selector().config_ids();
+        let mut paused: Vec<String> = Vec::new();
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        interval.tick().await; // first tick is immediate
+
+        loop {
+            interval.tick().await;
+            let state = captive_portal::default_probes(probe_url.as_deref()).await;
+
+            match state {
+                PortalState::Active {
+                    ref probe_url,
+                    ref detail,
+                } => {
+                    if paused.is_empty() {
+                        tracing::warn!(
+                            "Captive portal detected via {} ({}); suspending ZTNA interception until it clears",
+                            probe_url,
+                            detail
+                        );
+                    }
+                    paused.clear();
+                    for id in &config_ids {
+                        // A generous window: we re-probe every 30 s and refresh
+                        // the pause, so the exact expiry only matters if this
+                        // task dies while a portal is still up.
+                        match mux
+                            .pause_book()
+                            .pause(id, "captive portal detected", state.as_source(), 600)
+                            .await
+                        {
+                            Ok(_) => paused.push(id.clone()),
+                            Err(e) => tracing::debug!("portal pause for {} skipped: {}", id, e),
+                        }
+                    }
+                }
+                PortalState::Inactive => {
+                    if !paused.is_empty() {
+                        tracing::info!("Captive portal cleared; resuming ZTNA interception");
+                        for id in paused.drain(..) {
+                            let _ = mux.pause_book().unpause(&id).await;
+                        }
+                        mux.reset_connections("captive portal cleared").await;
+                    }
+                }
+                PortalState::Unknown { detail } => {
+                    // No connectivity at all: leave the current state alone.
+                    tracing::debug!("captive portal probe inconclusive: {}", detail);
+                }
+            }
+        }
+    });
+}

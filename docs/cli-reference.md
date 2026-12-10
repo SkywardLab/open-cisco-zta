@@ -413,6 +413,34 @@ open-cisco-zta reenroll
 
 ---
 
+### `diag-export`
+
+Bundles everything a support engineer asks for into a single JSON file:
+`environment`, `status` (structured), `block_alerts`, `flow_counters`,
+`pause_state`, the tail of the flow log, and the tails of the two most recent
+`.log` files.
+
+```bash
+open-cisco-zta diag-export [OPTIONS]
+```
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--output <PATH>` | Path | `<config-dir>/diag-export-<unix>.json` | Where to write the bundle. |
+| `--flowlog-bytes <N>` | u64 | `2097152` | How many bytes of the flow-log tail to include. |
+| `--log-tail-lines <N>` | usize | `200` | Lines of each recent `.log` file (`0` disables). |
+
+The bundle contains **no private keys, tokens or enrollment cookies**, so it
+can be attached to a ticket as-is. It is deliberately plain JSON rather than a
+tar.gz: no new dependency, and it diffs readably.
+
+```bash
+open-cisco-zta diag-export --output /tmp/ztna-diag.json
+jq '.flow_log | group_by(.verdict) | map({v: .[0].verdict, n: length})' /tmp/ztna-diag.json
+```
+
+---
+
 ## 🌐 Environment Variables
 
 > **Naming (r1+)**: every runtime knob is `ZTA_*`. The earlier
@@ -431,6 +459,8 @@ open-cisco-zta reenroll
 | `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
 | `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the token's JWT `exp` at which a refresh fires (default `5`). After each successful auth the next refresh is scheduled from that token's own `exp` minus this margin — no fixed interval. Cisco tokens carry `exp` ~1 year out but are revoked early via `reauth-trigger: policy-based`, so in practice most renewals are still driven by a `407`; the exp timer mainly covers long-lived tokens. A token without a readable `exp` stays strictly reactive. |
 | `ZTA_REPLAY_HOLD_SECS` | How long a request that hit a proxy `407` is held while the auto-reauth supervisor fetches a fresh token, after which the same request is replayed transparently (default `90`, covering the observed full browser re-auth). `0` disables holding — the request fails immediately as in older builds. Only effective when `ZTA_AUTO_REAUTH` is on. |
+| `ZTA_FLOWLOG` | Set to `1`/`true` to enable the JSONL flow log. Default off: it is a debugging aid, not something to leave on for every user. `status` reports counters and the log path either way. |
+| `ZTA_FLOWLOG_DIR` | Override the flow-log directory (default `<config-dir>/flowlog`). Rotates at 32 MiB, three generations. |
 | `CI` | When set to `1` or `true`, automatically disables release update checks. |
 | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
 | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |

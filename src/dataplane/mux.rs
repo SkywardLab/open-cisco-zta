@@ -814,10 +814,31 @@ impl Http2MuxTransport {
                 );
                 continue;
             } else if status == http::StatusCode::FORBIDDEN {
+                // The 403 carries a structured alert (category/code) that the
+                // official agent surfaces in the UI and the flow log; keep it
+                // instead of collapsing the block to a bare status code.
+                let alert = crate::dataplane::block_alert::parse_headers(response.headers());
+                if let Some(ref a) = alert {
+                    crate::dataplane::block_alert::record(a.clone());
+                    tracing::warn!(
+                        "ZTNA policy blocked {} ({}): {}",
+                        authority,
+                        a.code,
+                        a.short_message
+                            .as_deref()
+                            .or(a.title.as_deref())
+                            .unwrap_or("(no message)")
+                    );
+                }
+                let detail = alert
+                    .as_ref()
+                    .map(|a| format!(": {} ({} / {})", a.summary(), a.category, a.code))
+                    .unwrap_or_default();
                 bail!(
-                    "HTTP/2 {} forbidden (403) by Cisco ZTNA policy for {}",
+                    "HTTP/2 {} forbidden (403) by Cisco ZTNA policy for {}{}",
                     proto_label,
-                    authority
+                    authority,
+                    detail
                 );
             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
                 // Capture the token the proxy just rejected before the

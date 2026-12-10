@@ -1,3 +1,6 @@
+pub mod block_alert;
+pub mod captive_portal;
+pub mod flowlog;
 pub mod masque;
 pub mod mux;
 
