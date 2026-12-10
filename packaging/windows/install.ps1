@@ -78,9 +78,24 @@ function Test-PathOverlap([string]$A, [string]$B) {
 }
 
 function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
-    $output = & $Exe @Arguments 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-        Fail ("$Label failed with exit code $LASTEXITCODE. Output: " + $output.Trim())
+    # `2>&1` under `$ErrorActionPreference = 'Stop'` turns every native stderr
+    # line into a NativeCommandError record, and PowerShell treats the first one
+    # as a terminating error. nssm writes its ordinary progress text
+    # ("ZTNA-Client: STOP: ") to stderr, so the previous form aborted the
+    # install at the very first service operation — before any file changed —
+    # and reported a failure that had not happened. Merge the streams with the
+    # preference relaxed for exactly this call, then judge the outcome solely by
+    # the exit code, which is what the label and the caller already reason about.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = (& $Exe @Arguments 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($code -ne 0) {
+        Fail ("$Label failed with exit code $code. Output: " + $output.Trim())
     }
     return $output
 }
@@ -104,7 +119,13 @@ function Get-Sha256Hex([string]$Path) {
 }
 
 function Get-NssmValue([string]$NssmExe, [string]$Key) {
-    $raw = & $NssmExe get $ServiceName $Key 2>&1 | Out-String
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = (& $NssmExe get $ServiceName $Key 2>&1 | Out-String)
+    } finally {
+        $ErrorActionPreference = $previous
+    }
     return ($raw -replace "`0", '').Trim()
 }
 

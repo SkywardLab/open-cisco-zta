@@ -35,7 +35,16 @@ $logFile = Join-Path $logDir 'service.log'
 
 function Get-NssmValue([string]$Key, [string[]]$Extra = @()) {
     $arguments = @('get', $ServiceName, $Key) + $Extra
-    $raw = & $nssm @arguments 2>&1 | Out-String
+    # A native command's stderr must not become a terminating error here; see
+    # install.ps1 for the same pattern. `nssm get` on an unset key writes its
+    # complaint to stderr while still returning a usable (empty) value.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = (& $nssm @arguments 2>&1 | Out-String)
+    } finally {
+        $ErrorActionPreference = $previous
+    }
     return ($raw -replace "`0", '').Trim()
 }
 

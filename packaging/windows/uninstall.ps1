@@ -71,9 +71,20 @@ function Test-PathOverlap([string]$A, [string]$B) {
 }
 
 function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
-    $output = & $Exe @Arguments 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-        Fail ("$Label failed with exit code $LASTEXITCODE. Output: " + $output.Trim())
+    # See install.ps1: `2>&1` under `$ErrorActionPreference = 'Stop'` promotes a
+    # native command's ordinary stderr text into a terminating
+    # NativeCommandError. nssm writes normal progress there, so an uninstall
+    # would abort part-way through tearing the service down.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = (& $Exe @Arguments 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($code -ne 0) {
+        Fail ("$Label failed with exit code $code. Output: " + $output.Trim())
     }
     return $output
 }
