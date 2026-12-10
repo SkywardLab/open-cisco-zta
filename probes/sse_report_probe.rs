@@ -1,117 +1,180 @@
-//! SSE 报告复刻探针（实验）：
-//! 1. 读 Duo 内存刮出的 HealthCheckData（posture_payload.json）
-//! 2. 注入 trigger 的 txid + reporting_identifiers（ Duo 反编译确认的归因字段）
-//! 3. tpm_sign（= SignAsSSEComputer：LoadKey + SignData，double-SHA256）
-//! 4. POST {"secure_payload": {...}} 到 trigger.reportUrl
+//! Manual probe: build and sign an SSE posture report, optionally delivering it.
 //!
-//! 用法: cargo test --test sse_report_probe -- --nocapture [txid] [reportUrl]
-//! 缺省参数时用最近一次 mem_poll2 捕获的 trigger。
+//! Not part of the test suite — it needs real posture state and, to deliver,
+//! network access to the Cisco SSE endpoint. Gated behind the `probes` feature.
+//!
+//! Two modes:
+//!
+//! * **Local (default).** Assemble the report, sign it with the TPM, and check
+//!   the signature against the embedded public key. No network traffic. This is
+//!   what `cargo test --features probes --test sse_report_probe` does.
+//! * **Delivery.** Set `ZTA_PROBE_DELIVER=1` *and* `ZTA_PROBE_URL`, plus
+//!   `ZTA_PROBE_TXID` (otherwise the txid is synthesised). This POSTs to a live
+//!   endpoint, which mutates server-side posture state, so it is opt-in.
+//!
+//! ```text
+//! ZTA_PROBE_DELIVER=1 ZTA_PROBE_URL=<reportUrl> ZTA_PROBE_TXID=<txid> \
+//!   cargo test --features probes,vendored-openssl --test sse_report_probe -- --nocapture
+//! ```
 use open_cisco_zta::crypto::tpm_sign::tpm_sign;
 
-const PRIV: &str = r"C:\ProgramData\Duo\Keys\privatekey-zo-1000000028d817dd-8431660";
-const PUB: &str = r"C:\ProgramData\Duo\Keys\publickey-zo-1000000028d817dd-8431660";
-const PAYLOAD: &str = r"C:\Users\Administrator\AppData\Roaming\open-cisco-zta\posture_payload.json";
+const DEFAULT_KEY_DIR: &str = r"C:\ProgramData\Duo\Keys";
+const PAYLOAD_ENV: &str = "ZTA_POSTURE_PAYLOAD";
 
-struct Trig {
-    txid: String,
-    url: String,
+/// Locate `(private_blob, public_blob)` for the first enrolled key pair.
+fn load_key_pair() -> (Vec<u8>, Vec<u8>) {
+    if let (Ok(priv_path), Ok(pub_path)) = (
+        std::env::var("ZTA_TPM_KEY"),
+        std::env::var("ZTA_TPM_KEY_PUB"),
+    ) {
+        if !priv_path.is_empty() && !pub_path.is_empty() {
+            return (
+                std::fs::read(&priv_path).expect("read ZTA_TPM_KEY"),
+                std::fs::read(&pub_path).expect("read ZTA_TPM_KEY_PUB"),
+            );
+        }
+    }
+    let dir = std::env::var("ZTA_DUO_KEY_DIR").unwrap_or_else(|_| DEFAULT_KEY_DIR.to_string());
+    let mut privs: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot read key dir {dir}: {e}"))
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("privatekey-"))
+        .collect();
+    privs.sort_by_key(|e| e.file_name());
+    let entry = privs.first().expect("no privatekey-* under key dir");
+    let suffix = entry
+        .file_name()
+        .to_string_lossy()
+        .trim_start_matches("privatekey-")
+        .to_string();
+    let pub_path = std::path::Path::new(&dir).join(format!("publickey-{suffix}"));
+    (std::fs::read(entry.path()).unwrap(), std::fs::read(&pub_path).unwrap())
 }
 
-#[test]
-fn probe_sse_report() {
-    // 命令行传入优先：cargo test -- -- txid url
-    let args: Vec<String> = std::env::args().collect();
-    // args: [bin, --nocapture, txid?, url?] 或 [bin, txid?, url?]
-    let pos: Vec<&String> = args
-        .iter()
-        .filter(|a| !a.starts_with('-') && !a.starts_with("C:") && !a.starts_with("target"))
-        .collect();
+/// Verify a DER ECDSA signature over `SHA256(SHA256(data))` using the public key
+/// embedded in a TPM2B_PUBLIC blob.
+fn verify_against_pub_blob(pub_blob: &[u8], data: &[u8], sig: &[u8]) -> Result<(), String> {
+    use p256::ecdsa::signature::hazmat::PrehashVerifier;
+    use p256::ecdsa::{Signature, VerifyingKey};
+    use p256::EncodedPoint;
 
-    // Env vars take priority (avoids libtest consuming positional args as filters).
-    let env_tx = std::env::var("ZTA_PROBE_TXID").ok();
-    let env_url = std::env::var("ZTA_PROBE_URL").ok();
-    let trig = if let (Some(tx), Some(url)) = (env_tx.filter(|s| !s.is_empty()), env_url.filter(|s| !s.is_empty())) {
-        Trig { txid: tx, url }
-    } else if pos.len() >= 2 {
-        Trig { txid: pos[0].clone(), url: pos[1].clone() }
-    } else {
-        // 从 mem_poll2_out.txt 取最新 trigger（文件中出现顺序即时间序）
-        let data = std::fs::read(r"C:\tmp\mitm\mem_poll2_out.txt").unwrap();
-        let s = String::from_utf8_lossy(&data);
-        let mut last: Option<(String, String)> = None;
-        for part in s.split("{\"requestId\"") {
-            if let Some(ti) = part.find("\"txid\":\"") {
-                let rest = &part[ti + 8..];
-                if let Some(te) = rest.find('"') {
-                    let tx = rest[..te].to_string();
-                    let mut url = "https://sseposture-routing-commercial.k8s.5c10.org/v1/dha/8431660/update".to_string();
-                    if let Some(ui) = part.find("\"reportUrl\":\"") {
-                        let u = &part[ui + 13..];
-                        if let Some(ue) = u.find('"') {
-                            url = u[..ue].replace("\\/", "/");
-                        }
-                    }
-                    last = Some((tx, url));
-                }
-            }
+    let mut corners: Vec<&[u8]> = Vec::new();
+    let mut i = 0usize;
+    while i + 2 + 32 <= pub_blob.len() {
+        if pub_blob[i] == 0x00 && pub_blob[i + 1] == 0x20 {
+            corners.push(&pub_blob[i + 2..i + 2 + 32]);
+            i += 2 + 32;
+        } else {
+            i += 1;
         }
-        let (tx, url) = last.expect("no trigger found in mem_poll2_out.txt");
-        Trig { txid: tx, url }
-    };
-    println!("trigger txid={} url={}", trig.txid, trig.url);
+    }
+    if corners.len() < 2 {
+        return Err(format!("no coordinates in {} B pub blob", pub_blob.len()));
+    }
+    let point =
+        EncodedPoint::from_affine_coordinates(corners[0].into(), corners[1].into(), false);
+    let vk = VerifyingKey::from_encoded_point(&point)
+        .map_err(|e| format!("bad public key point: {e}"))?;
+    let signature = Signature::from_der(sig).map_err(|e| format!("bad DER sig: {e}"))?;
 
-    // 1. 注入归因字段
-    let mut payload: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(PAYLOAD).unwrap()).unwrap();
-    let obj = payload.as_object_mut().unwrap();
-    obj.insert("txid".into(), trig.txid.as_str().into());
-    obj.insert(
-        "reporting_identifiers".into(),
-        serde_json::json!({
-            "org_id": 8431660,
-            "user_id": 1441651178,
-            "duo_device_id": "c14b1bea9e5e456491556049ddb7c036",
-            "ztna_device_id": "1000000028d817dd"
-        }),
-    );
-    let body_json = serde_json::to_string(&payload).unwrap();
-    let body_bytes = body_json.as_bytes();
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(Sha256::digest(data));
+    vk.verify_prehash(&digest, &signature)
+        .map_err(|e| format!("signature does not verify: {e}"))
+}
 
-    // 2. 签名（= DuoCryptoService SignAsSSEComputer）
-    let priv_blob = std::fs::read(PRIV).unwrap();
-    let pub_blob = std::fs::read(PUB).unwrap();
-    let sig = tpm_sign(&priv_blob, &pub_blob, body_bytes).expect("tpm sign");
-    let sig_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sig);
-    let payload_b64 =
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body_bytes);
+/// Resolve the posture payload path: `ZTA_POSTURE_PAYLOAD` wins, else the
+/// client's own harvested copy.
+fn payload_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var(PAYLOAD_ENV) {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    let appdata = std::env::var("APPDATA").unwrap_or_else(|_| r"C:\Users\Public".to_string());
+    std::path::PathBuf::from(appdata)
+        .join("open-cisco-zta")
+        .join("posture_payload.json")
+}
 
-    // 3. 组装 secure_payload
+/// Assemble `{secure_payload:{base64_payload_data, signatures}}` for `body`.
+fn build_wire(pub_blob_needed: (Vec<u8>, Vec<u8>), body: &[u8]) -> (serde_json::Value, Vec<u8>) {
+    let (priv_blob, pub_blob) = pub_blob_needed;
+    let sig = tpm_sign(&priv_blob, &pub_blob, body).expect("tpm sign");
+    let engine = base64::engine::general_purpose::STANDARD;
     let wire = serde_json::json!({
         "secure_payload": {
-            "base64_payload_data": payload_b64,
+            "base64_payload_data": base64::Engine::encode(&engine, body),
             "signatures": {
-                "device_signature": sig_b64,
+                "device_signature": base64::Engine::encode(&engine, &sig),
                 "registration_signature": serde_json::Value::Null
             }
         }
     });
+    (wire, sig)
+}
 
-    // 4. POST
-    let rt = tokio::runtime::Runtime::new().unwrap();
+#[test]
+fn probe_sse_report() {
+    let (priv_blob, pub_blob) = load_key_pair();
+    let path = payload_path();
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read posture payload {}: {e}", path.display()));
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&raw).expect("posture payload is not valid JSON");
+
+    // The txid is the report's identity. Synthesise one when not supplied so the
+    // local mode needs no captured trigger.
+    let txid = std::env::var("ZTA_PROBE_TXID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let obj = payload.as_object_mut().expect("payload is not an object");
+    obj.insert("txid".into(), txid.as_str().into());
+    // Preserve whatever reporting_identifiers the harvested payload already
+    // carries; only synthesise the block when it is absent.
+    if !obj.contains_key("reporting_identifiers") {
+        println!("payload had no reporting_identifiers; leaving it out rather than inventing one");
+    }
+    let body = serde_json::to_vec(&payload).expect("serialise payload");
+
+    println!("payload : {}", path.display());
+    println!("txid    : {txid}");
+    println!("body    : {} bytes", body.len());
+
+    // Sign, then verify locally. This part is always exercised.
+    let (wire, sig) = build_wire((priv_blob, pub_blob.clone()), &body);
+    println!("signature: {} bytes DER", sig.len());
+    verify_against_pub_blob(&pub_blob, &body, &sig)
+        .expect("signature does not validate against the embedded public key");
+    println!("VERIFIED: signature validates against pub blob");
+
+    // Delivery is opt-in: it mutates server-side posture state.
+    if std::env::var("ZTA_PROBE_DELIVER").as_deref() != Ok("1") {
+        println!("local mode only; set ZTA_PROBE_DELIVER=1 and ZTA_PROBE_URL to POST");
+        return;
+    }
+    let url = std::env::var("ZTA_PROBE_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .expect("ZTA_PROBE_DELIVER=1 requires ZTA_PROBE_URL");
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let status = rt.block_on(async {
         let client = reqwest::Client::new();
         let resp = client
-            .post(trig.url.as_str())
+            .post(&url)
             .json(&wire)
             .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
             .expect("post");
         let st = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        println!("POST {} -> {}", trig.url, st);
-        println!("body: {}", body);
+        let text = resp.text().await.unwrap_or_default();
+        println!("POST {url} -> {st}");
+        println!("body: {text}");
         st
     });
-    assert!(status.is_success(), "server rejected: {}", status);
+    assert!(status.is_success(), "server rejected: {status}");
 }
