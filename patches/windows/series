@@ -23,3 +23,5 @@
 0023-drop-dead-code.patch
 0024-exp-based-refresh.patch
 0025-407-hold-replay.patch
+0026-network-resume-recovery.patch
+0027-renewal-install.patch

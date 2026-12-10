@@ -1,0 +1,1182 @@
+diff --git a/README.md b/README.md
+index 3e2268a..580f1f0 100644
+--- a/README.md
++++ b/README.md
+@@ -301,6 +301,7 @@ open-cisco-zta sync
+ | `run` | Run the ZTNA client daemon (TUN interface and/or local SOCKS5h proxy). | `sudo` / Administrator (TUN) or Regular user (`--proxy-only`) |
+ | `status` | Display current enrollment, active routing rules, and certificate expiration. | Any user |
+ | `renewal-status` | Dry-run check of certificate days-to-expiry and renewal window. | Any user |
++| `acme-install` | (Windows) Install a renewed pair into `LocalMachine\MY` with backup, store verification and automatic rollback. | Administrator |
+ | `sync` | Fetch updated routing rules and policies from Cisco ZTNA cloud proxy. | Any user |
+ | `import-official` | Import enrollment/config from an installed official Cisco Secure Client, reusing its TPM mTLS identity. | Administrator |
+ | `reauth` | (Windows) Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange. | Regular user (desktop session) |
+@@ -314,6 +315,15 @@ Additional low-level **protocol-analysis / debug subcommands** (`dev-reg`, `dha-
+ 
+ ---
+ 
++## 🔁 Resilience: Network Changes, Sleep, and Certificate Renewal
++
++Two failure modes account for most "it stopped working" reports, and each now has a dedicated recovery loop:
++
++- **Network changes and resume from sleep.** The daemon subscribes to interface-change notifications (`NotifyIpInterfaceChange` on Windows, `ip monitor link` on Linux), to Windows suspend/resume notifications, and to a wall-clock jump watchdog that covers hypervisors which never deliver a power event. After a three-second debounce it rebuilds the TUN routes and Split-DNS rules, drops the cached HTTP/2 mux connection bound to the dead address, and re-runs the keepalive and posture report so the new connection carries a fresh `posture-cookie`.
++- **Certificate expiry.** `renewal-status` stays a dry run. With `ZTA_AUTO_RENEW=1` the daemon renews inside the window, backs up every ZTNA leaf in `LocalMachine\MY`, imports the renewed pair as a non-exportable PKCS#12, verifies that the store now resolves to it through the same lookup the data plane uses, and deletes it again if it does not. Failures back off from 30 minutes to 12 hours and are persisted across restarts. `ZTA_AUTO_INSTALL_RENEWED=0` keeps generating candidates without touching the live identity.
++
++---
++
+ ## 🚫 Non-Goals & Scope Limitations (What This Tool Does NOT Do)
+ 
+ The official **Cisco Secure Client** (formerly Cisco AnyConnect) is a heavyweight, multi-component enterprise endpoint security suite. **`open-cisco-zta` is intentionally designed as a lean, specialized alternative specifically focused on Cisco Secure Access ZTNA (Private Applications over HTTP/2 mTLS)**.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 7cb8c64..5ae09ea 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -353,7 +353,7 @@ open-cisco-zta/
+ │   ├── main.rs               # Binary entry point: parse args, init shared state, dispatch
+ │   ├── cli.rs                # clap definition of the command surface (`--help` lives here)
+ │   ├── commands/             # One module per workflow; every dispatch target lives here
+-│   │   ├── acme.rs           # acme / acme-renew / acme-create-key
++│   │   ├── acme.rs           # acme / acme-renew / acme-install / acme-create-key
+ │   │   ├── auth.rs           # auth / reauth + the background SSO token watcher
+ │   │   ├── diag.rs           # status / renewal-status / sync / posture-post / import-official
+ │   │   ├── enrollment.rs     # enroll / dev-reg / dha-init / dha-register / dha-done
+@@ -366,6 +366,8 @@ open-cisco-zta/
+ │   ├── control/              # Control plane operations
+ │   │   ├── browser.rs        # Automated DevTools SSO token capture
+ │   │   ├── enroll.rs         # Bootstrap, device registration, and DHA posture
++│   │   ├── cert_install.rs   # Backup + import a renewed pair into LocalMachine\MY
++│   │   ├── renewal.rs        # Expiry watch, ACME renewal, install, backoff state
+ │   │   ├── sync.rs           # ConfigSync client with ETag validation
+ │   │   ├── system_check.rs   # Pre-flight privilege and daemon conflict checks
+ │   │   └── update_check.rs   # Background release check & caching
+@@ -382,6 +384,7 @@ open-cisco-zta/
+ │   │   └── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
+ │   ├── net/                  # Network stack and routing
+ │   │   ├── fakeip.rs         # Fake-IP pool (198.18.0.0/15) & micro-DNS server
++│   │   ├── netwatch.rs       # Interface-change, suspend/resume and clock-jump notifications
+ │   │   ├── sys_route.rs      # System route & Split-DNS manager (Linux systemd-resolved/ip, Windows NRPT/netsh)
+ │   │   └── tun_device.rs     # Virtual TUN interface (Linux TUN / Windows Wintun) & netstack-smoltcp bridge
+ │   └── plugins/              # Posture and metadata plugins
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 9992cb4..1e859a4 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -177,9 +177,60 @@ open-cisco-zta renewal-status [OPTIONS]
+ | Variable | Meaning | Default |
+ | :--- | :--- | :--- |
+ | `ZTA_RENEW_WINDOW_DAYS` | Days before expiry the window opens | `30` |
+-| `ZTA_AUTO_RENEW` | `1` = daemon auto-generates a renewal candidate (never replaces the live identity) | off |
++| `ZTA_AUTO_RENEW` | `1` = daemon renews automatically inside the window | off |
++| `ZTA_AUTO_INSTALL_RENEWED` | `1`/`0` = install the renewed pair into `LocalMachine\MY` | follows `ZTA_AUTO_RENEW` |
+ 
+-The daemon checks expiry every 6 hours (and once at startup). Inside the window it logs a warning; with `ZTA_AUTO_RENEW=1` it spawns `acme-renew` to write `client_cert_renewed.pem` + `client_key_renewed.pem` — installing those back into the store is a manual step (see `docs/uninstall-identity-sop.md`).
++The daemon checks expiry every hour (and once at startup). Inside the window, with `ZTA_AUTO_RENEW=1`, it:
++
++1. spawns `acme-renew` to write `client_cert_renewed.pem` + `client_key_renewed.pem`;
++2. backs up every ZTNA leaf in `LocalMachine\MY` to `<config>/identity-backup/<unix-time>/`;
++3. imports the pair with `certutil -importpfx My ... NoExport`;
++4. re-resolves the store through the data plane's own lookup and deletes the new certificate again if it does not win.
++
++Failures back off exponentially (30 min → 12 h) and are recorded in `<config>/renewal_state.json`, so a restart does not immediately retry a failing renewal. The previous identity stays active throughout: the import is additive, and the newest certificate wins the lookup by `notBefore`.
++
++Installing is the step that makes renewal useful — an uninstalled pair is invisible to the data plane — but it does change which key signs mTLS. Set `ZTA_AUTO_INSTALL_RENEWED=0` to keep generating candidates only, then install one deliberately with `acme-install`.
++
++---
++
++### 3c. `acme-install`
++
++Install a renewed pair into `LocalMachine\MY` and verify it wins the identity lookup. This is the manual/semi-automatic counterpart of the supervisor above.
++
++```bash
++open-cisco-zta acme-install [OPTIONS]
++```
++
++#### Options & Flags
++
++| Flag / Option | Type | Default | Description |
++| :--- | :--- | :--- | :--- |
++| `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
++| `--cert <PATH>` | Path | `<config>/client_cert_renewed.pem` | Renewed leaf certificate. |
++| `--key <PATH>` | Path | `<config>/client_key_renewed.pem` | Renewed private key. |
++| `--dry-run` | Flag | off | Validate the pair (ZTNA CN, expiry, key match) and stop. |
++
++#### Behaviour
++
++1. Validates the pair without touching the store: the subject CN must carry `urn:cisco:sse:ztna:deviceid:`, the certificate must not be expired, and the private key must match the certificate.
++2. Backs up every ZTNA leaf in `LocalMachine\MY` (public certificates only — TPM keys are not exportable).
++3. Imports the pair as a non-exportable PKCS#12 into `LocalMachine\MY`.
++4. Re-resolves the store the way the data plane does; if the new certificate does not come out on top, it is removed again and the command fails.
++
++The printed rollback command is `certutil -delstore My <thumbprint>`. A running daemon picks the new identity up when the mux connection is re-established: a successful install signals the data plane to drop the cached connection.
++
++#### Example
++
++```text
++  certificate : C:\ProgramData\open-cisco-zta\config\client_cert_renewed.pem
++  private key : C:\ProgramData\open-cisco-zta\config\client_key_renewed.pem
++  device id   : 1000000028d817dd
++  thumbprint  : 3F9A...C41D
++  valid for   : 365 day(s)
++  backup      : C:\ProgramData\open-cisco-zta\config\identity-backup\1765000000
++
++[+] Installed 3F9A...C41D into LocalMachine\MY
++```
+ 
+ ---
+ 
+diff --git a/docs/uninstall-identity-sop.md b/docs/uninstall-identity-sop.md
+index 65a6e3f..f16f735 100644
+--- a/docs/uninstall-identity-sop.md
++++ b/docs/uninstall-identity-sop.md
+@@ -188,19 +188,22 @@ r1 起有两层自动机制：
+ 
+ 技术边界（已实测，勿重复踩坑）：token 交换无 `refresh_token`（无法标准静默续期）；服务端锁定 `redirect_uri` 为 `login.ztna.sse.cisco.com/callback`（本地回调 400 拒绝）；Edge 158 cookie 库被进程独占锁死、无 CDP 端口（读不到浏览器 cookie）。因此"全自动无人值守"不可行，但写入 inbox 后无需再发 token 或敲命令。
+ 
+-## 证书到期续期（2026-12-09 固化）
+-
+-证书 `2027-01-11` 到期。客户端新增到期监控（守护进程每 6 小时检查一次，启动即检；默认到期前 30 天开窗口）：
++## 证书到期续期（2026-12-10 更新为自动装回 store）
+ 
+ ```powershell
+ # 只读检查（dry-run）
+ & 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' renewal-status
+ # 手动生成候选证书（写入 client_cert_renewed.pem + client_key_renewed.pem）
+ & 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' acme-renew
++# 把候选装回 LocalMachine\MY 并校验（--dry-run 只校验不动 store）
++& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' acme-install --dry-run
++& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' acme-install
+ ```
+ 
+ **设计边界（勿越界）**：
+ 1. 续期由 Cisco CA 策略决定，全新设备 `rejectedIdentifier`，只有已有官方证书的 device 有机会。续期是 best-effort，验证前不要替换生产身份。
+-2. `acme-renew` 产出的是软件 PEM key/cert，**不是** windows-store 的 CNG/TPM 身份。要让它成为新的 mTLS 身份，须人工把 cer 导入 `LocalMachine\My`、把 PCPKEY blob 放回 `C:\ProgramData\Microsoft\Crypto\PCPKSP\<guid>\`、`certutil -repairstore <指纹>` 看到"通过了签名测试"、再重启服务——即本 SOP「卸载后恢复身份」的逆过程。
+-3. 守护进程默认只检测+告警；设 `ZTA_AUTO_RENEW=1` 才自动生成候选（每天最多一次），**永不静默替换在用身份**。`ZTA_RENEW_WINDOW_DAYS` 可调窗口（默认 30）。
+-4. 新机器仍需官方登记一次拿证书——`tpm-create-key` 只解决 DHA 注册，不解决 ACME 签发（`docs/tpm-computer-key.md`）。此边界已固化，不再反复攻 ACME。
++2. `acme-renew` 产出的是软件 PEM key/cert，**不是** TPM 身份。`acme-install` 会把这一对以**不可导出**的 PFX 方式导入 `LocalMachine\MY`（`certutil -importpfx My ... NoExport`），私钥落在 Software KSP 里，因此新身份的私钥不再受 TPM 保护——这是拿"自动续期"换来的取舍，安全策略不接受时请设 `ZTA_AUTO_INSTALL_RENEWED=0` 只生成候选。
++3. 安装前会把 store 里所有 ZTNA 叶子证书导出到 `<config>\identity-backup\<unix-time>\`（只有公钥证书可导出）。安装后按数据面同一查找路径校验；新证书没胜出就自动 `certutil -delstore` 回滚，旧身份不受影响。
++4. 守护进程默认只检测+告警；设 `ZTA_AUTO_RENEW=1` 才在窗口内自动续期（退避 30min→12h，状态存 `renewal_state.json`）。`ZTA_AUTO_INSTALL_RENEWED` 默认跟随 `ZTA_AUTO_RENEW`，显式设 `0` 可只生成候选。`ZTA_RENEW_WINDOW_DAYS` 可调窗口（默认 30）。
++5. 新证书在**下一次重建隧道**时生效；守护进程安装成功后会主动丢弃缓存连接，因此不必重启服务。
++6. 新机器仍需官方登记一次拿证书——`tpm-create-key` 只解决 DHA 注册，不解决 ACME 签发（`docs/tpm-computer-key.md`）。此边界已固化，不再反复攻 ACME。
+diff --git a/src/cli.rs b/src/cli.rs
+index 7db1f91..41b36a0 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -138,6 +138,21 @@ pub(crate) enum Commands {
+         output_dir: Option<PathBuf>,
+     },
+ 
++    #[command(about = "Install a renewed certificate pair into LocalMachine\\MY (backs up the current ZTNA leaves first; rolls back if the store does not resolve to the new certificate)")]
++    AcmeInstall {
++        /// Renewed leaf certificate PEM (default: <config>/client_cert_renewed.pem)
++        #[arg(long, default_value = None)]
++        cert: Option<PathBuf>,
++
++        /// Renewed private key PEM (default: <config>/client_key_renewed.pem)
++        #[arg(long, default_value = None)]
++        key: Option<PathBuf>,
++
++        /// Validate the pair and show what would be installed, without touching the store
++        #[arg(long)]
++        dry_run: bool,
++    },
++
+     #[command(about = "Send a single DHA posture attestation POST directly (replaces the DHA.SSE.Trigger pipe round-trip; no Duo Desktop needed at runtime)")]
+     PosturePost {
+         /// ztnaDeviceId whose Duo computer key signs the payload (default: auto-discover)
+diff --git a/src/commands/acme.rs b/src/commands/acme.rs
+index fc4b4e2..89f6801 100644
+--- a/src/commands/acme.rs
++++ b/src/commands/acme.rs
+@@ -320,6 +320,52 @@ pub(crate) async fn cmd_acme_renew(
+     Ok(())
+ }
+ 
++/// Install `client_cert_renewed.pem` + `client_key_renewed.pem` into
++/// `LocalMachine\MY` so the running data plane picks the renewed identity up.
++pub(crate) async fn cmd_acme_install(
++    mgr: &ConfigManager,
++    cert: Option<&Path>,
++    key: Option<&Path>,
++    dry_run: bool,
++) -> Result<()> {
++    let dir = mgr.base_dir();
++    let cert_path = cert
++        .map(Path::to_path_buf)
++        .unwrap_or_else(|| dir.join("client_cert_renewed.pem"));
++    let key_path = key
++        .map(Path::to_path_buf)
++        .unwrap_or_else(|| dir.join("client_key_renewed.pem"));
++
++    let info = open_cisco_zta::control::cert_install::inspect_renewed_pair(&cert_path, &key_path)
++        .context("renewed pair failed validation")?;
++
++    println!("  certificate : {}", cert_path.display());
++    println!("  private key : {}", key_path.display());
++    println!("  device id   : {}", info.device_id);
++    println!("  thumbprint  : {}", info.thumbprint);
++    println!("  valid for   : {} day(s)", info.days_remaining);
++
++    if dry_run {
++        println!("\n[=] Dry run: the pair is valid and would be installed into LocalMachine\\MY.");
++        return Ok(());
++    }
++
++    let backup = open_cisco_zta::control::cert_install::backup_store_identities(dir)
++        .context("failed to back up the current certificate-store identities")?;
++    println!("  backup      : {}", backup.display());
++
++    let thumbprint = open_cisco_zta::control::cert_install::install_renewed_pair(
++        &cert_path, &key_path, dir,
++    )
++    .context("failed to install the renewed identity")?;
++
++    println!("\n[+] Installed {} into LocalMachine\\MY", thumbprint);
++    println!("    Roll back with: certutil -delstore My {}", thumbprint);
++    println!("    The new identity is used the next time the tunnel is re-established");
++    println!("    (a running `run` picks it up automatically; otherwise restart it).");
++    Ok(())
++}
++
+ /// Cisco's ACME server binds orders to the `module_device_key` GUID from the
+ /// DR JWT (`x-zta-enrollment-id`), while the certificate CN/SANs use the
+ /// numeric ztna device id. Passing the numeric id yields rejectedIdentifier.
+diff --git a/src/control/cert_install.rs b/src/control/cert_install.rs
+new file mode 100644
+index 0000000..a6bef9b
+--- /dev/null
++++ b/src/control/cert_install.rs
+@@ -0,0 +1,335 @@
++//! Installing a renewed mTLS identity back into `LocalMachine\MY`.
++//!
++//! `acme-renew` writes a software PEM pair (`client_cert_renewed.pem` +
++//! `client_key_renewed.pem`). The data plane only ever picks identities up from
++//! the certificate store (`crypto::schannel_identity`), so that pair is inert
++//! until it is imported. Doing the import by hand is the one step that turns a
++//! renewal window into a full outage when it is forgotten, which is why the
++//! renewal supervisor drives this module.
++//!
++//! The import is deliberately conservative:
++//!
++//! 1. Every ZTNA leaf currently in the store is exported to
++//!    `<config>/identity-backup/<stamp>/` with a JSON manifest, so a bad import
++//!    can be recognised and unwound later. The TPM-backed private key cannot be
++//!    exported, but the certificate itself is the part that gets shadowed.
++//! 2. The new pair is sanity-checked (ZTNA CN, not expired, key matches cert)
++//!    before anything touches the store.
++//! 3. The PKCS#12 is imported with `certutil ... NoExport`, so the software key
++//!    is usable but not exportable.
++//! 4. The store is re-resolved through the exact path the data plane uses
++//!    (`locate_ztna_cng_identity`). If it does not land on the new certificate,
++//!    the import is rolled back rather than left shadowing the live identity.
++
++use anyhow::{bail, Context, Result};
++use std::path::{Path, PathBuf};
++
++/// CN prefix identifying a Cisco ZTNA device certificate.
++const ZTNA_CN_PREFIX: &str = "urn:cisco:sse:ztna:deviceid:";
++
++/// One certificate backed up from the store.
++#[derive(Debug, Clone, serde::Serialize)]
++pub struct StoredLeaf {
++    pub thumbprint: String,
++    pub subject_cn: String,
++    pub days_remaining: i64,
++    pub file: String,
++}
++
++/// Manifest written next to a backup, so a rollback has something to read.
++#[derive(Debug, Clone, serde::Serialize)]
++pub struct BackupManifest {
++    pub created_at: String,
++    pub store: &'static str,
++    /// Only public certificates are exportable; TPM-backed private keys are not.
++    pub note: &'static str,
++    pub leaves: Vec<StoredLeaf>,
++}
++
++#[cfg(windows)]
++fn common_name(x: &openssl::x509::X509) -> Option<String> {
++    x.subject_name()
++        .entries()
++        .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
++        .and_then(|e| e.data().to_string().ok())
++}
++
++#[cfg(windows)]
++fn sha1_hex(der: &[u8]) -> String {
++    openssl::sha::sha1(der)
++        .iter()
++        .map(|b| format!("{:02X}", b))
++        .collect()
++}
++
++#[cfg(windows)]
++fn random_password() -> Result<String> {
++    let mut buf = [0u8; 24];
++    openssl::rand::rand_bytes(&mut buf).context("failed to draw a PKCS#12 password")?;
++    Ok(buf.iter().map(|b| format!("{:02x}", b)).collect())
++}
++
++fn backup_stamp() -> String {
++    let secs = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0);
++    format!("{}", secs)
++}
++
++/// Removes a temporary file even when an earlier step bails out.
++struct TempFile(PathBuf);
++
++impl Drop for TempFile {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_file(&self.0);
++    }
++}
++
++/// Facts about a renewed pair, computed without touching the store.
++#[derive(Debug, Clone)]
++pub struct RenewedPair {
++    pub device_id: String,
++    pub days_remaining: i64,
++    pub thumbprint: String,
++}
++
++/// Validates a renewed PEM pair: ZTNA CN, not expired, key matches cert.
++#[cfg(windows)]
++pub fn inspect_renewed_pair(cert_pem: &Path, key_pem: &Path) -> Result<RenewedPair> {
++    let cert_bytes = std::fs::read(cert_pem)
++        .with_context(|| format!("missing renewed certificate {:?}", cert_pem))?;
++    let cert_der = crate::crypto::cert_pem_to_der(&cert_bytes)
++        .with_context(|| format!("{:?} is not a PEM certificate", cert_pem))?;
++    let leaf = openssl::x509::X509::from_der(&cert_der)
++        .context("renewed certificate is not valid DER")?;
++
++    let cn = leaf
++        .subject_name()
++        .entries()
++        .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
++        .and_then(|e| e.data().to_string().ok())
++        .context("renewed certificate has no subject CN")?;
++    if !cn.starts_with(ZTNA_CN_PREFIX) {
++        bail!(
++            "refusing to install: subject CN {:?} is not a Cisco ZTNA device id",
++            cn
++        );
++    }
++    let device_id = cn[ZTNA_CN_PREFIX.len()..].to_string();
++
++    let days = crate::crypto::days_until_expiry(&cert_der)?;
++    if days <= 0 {
++        bail!("refusing to install an already expired certificate ({days} day(s))");
++    }
++
++    let key_bytes = std::fs::read(key_pem)
++        .with_context(|| format!("missing renewed private key {:?}", key_pem))?;
++    let key = openssl::pkey::PKey::private_key_from_pem(&key_bytes)
++        .context("renewed key is not a PEM private key")?;
++    if !leaf.public_key()?.public_eq(&key) {
++        bail!("renewed certificate and private key do not belong together");
++    }
++
++    Ok(RenewedPair {
++        device_id,
++        days_remaining: days,
++        thumbprint: sha1_hex(&cert_der),
++    })
++}
++
++#[cfg(not(windows))]
++pub fn inspect_renewed_pair(cert_pem: &Path, key_pem: &Path) -> Result<RenewedPair> {
++    let _ = (cert_pem, key_pem);
++    bail!("certificate-store installation requires Windows")
++}
++
++/// Exports every ZTNA leaf in `LocalMachine\MY` to a timestamped directory.
++#[cfg(windows)]
++pub fn backup_store_identities(base_dir: &Path) -> Result<PathBuf> {
++    use schannel::cert_store::CertStore;
++
++    let store =
++        CertStore::open_local_machine("MY").context("Failed to open LocalMachine\\MY store")?;
++    let stamp = backup_stamp();
++    let dir = base_dir.join("identity-backup").join(&stamp);
++    std::fs::create_dir_all(&dir)
++        .with_context(|| format!("failed to create backup directory {:?}", dir))?;
++
++    let mut leaves = Vec::new();
++    for cert in store.certs() {
++        let der = cert.to_der();
++        let x = match openssl::x509::X509::from_der(&der) {
++            Ok(x) => x,
++            Err(_) => continue,
++        };
++        let Some(cn) = common_name(&x) else { continue };
++        if !cn.starts_with(ZTNA_CN_PREFIX) {
++            continue;
++        }
++        let thumbprint = sha1_hex(&der);
++        let file = format!("{}-{}.der", leaves.len(), &thumbprint[..16.min(thumbprint.len())]);
++        std::fs::write(dir.join(&file), &der)
++            .with_context(|| format!("failed to write backup leaf {:?}", file))?;
++        leaves.push(StoredLeaf {
++            thumbprint,
++            subject_cn: cn,
++            days_remaining: crate::crypto::days_until_expiry(&der).unwrap_or(i64::MIN),
++            file,
++        });
++    }
++
++    let manifest = BackupManifest {
++        created_at: stamp,
++        store: "LocalMachine\\MY",
++        note: "public certificates only; TPM-backed private keys are not exportable",
++        leaves,
++    };
++    std::fs::write(
++        dir.join("manifest.json"),
++        serde_json::to_vec_pretty(&manifest)?,
++    )
++    .context("failed to write backup manifest")?;
++
++    tracing::info!(
++        "identity backup: {} ZTNA leaf/leaves saved to {:?}",
++        manifest.leaves.len(),
++        dir
++    );
++    Ok(dir)
++}
++
++#[cfg(not(windows))]
++pub fn backup_store_identities(base_dir: &Path) -> Result<PathBuf> {
++    let _ = base_dir;
++    bail!("the Windows certificate store is only available on Windows")
++}
++
++/// Deletes a certificate from `LocalMachine\MY` by SHA-1 thumbprint.
++#[cfg(windows)]
++pub fn remove_from_store(thumbprint: &str) -> Result<()> {
++    let out = std::process::Command::new("certutil")
++        .args(["-delstore", "My", thumbprint])
++        .output()
++        .context("failed to run certutil -delstore")?;
++    if !out.status.success() {
++        bail!(
++            "certutil -delstore {} failed (exit {:?}): {}",
++            thumbprint,
++            out.status.code(),
++            String::from_utf8_lossy(&out.stderr).trim()
++        );
++    }
++    tracing::warn!("identity: removed certificate {} from LocalMachine\\MY", thumbprint);
++    Ok(())
++}
++
++#[cfg(not(windows))]
++pub fn remove_from_store(thumbprint: &str) -> Result<()> {
++    let _ = thumbprint;
++    bail!("the Windows certificate store is only available on Windows")
++}
++
++/// Imports the renewed PEM pair into `LocalMachine\MY` and verifies that the
++/// data plane's identity lookup now resolves to it. Returns the new thumbprint.
++///
++/// On any verification failure the certificate is deleted again, leaving the
++/// previously active identity untouched.
++#[cfg(windows)]
++pub fn install_renewed_pair(cert_pem: &Path, key_pem: &Path, base_dir: &Path) -> Result<String> {
++    let cert_bytes = std::fs::read(cert_pem)
++        .with_context(|| format!("missing renewed certificate {:?}", cert_pem))?;
++    let cert_der = crate::crypto::cert_pem_to_der(&cert_bytes)
++        .with_context(|| format!("{:?} is not a PEM certificate", cert_pem))?;
++    let leaf = openssl::x509::X509::from_der(&cert_der)
++        .context("renewed certificate is not valid DER")?;
++
++    let cn = common_name(&leaf).context("renewed certificate has no subject CN")?;
++    if !cn.starts_with(ZTNA_CN_PREFIX) {
++        bail!(
++            "refusing to install: subject CN {:?} is not a Cisco ZTNA device id",
++            cn
++        );
++    }
++    let days = crate::crypto::days_until_expiry(&cert_der)?;
++    if days <= 0 {
++        bail!("refusing to install an already expired certificate ({days} day(s))");
++    }
++
++    let key_bytes = std::fs::read(key_pem)
++        .with_context(|| format!("missing renewed private key {:?}", key_pem))?;
++    let key = openssl::pkey::PKey::private_key_from_pem(&key_bytes)
++        .context("renewed key is not a PEM private key")?;
++    if !leaf.public_key()?.public_eq(&key) {
++        bail!("renewed certificate and private key do not belong together");
++    }
++
++    let backup = backup_store_identities(base_dir)?;
++
++    let password = random_password()?;
++    let mut builder = openssl::pkcs12::Pkcs12::builder();
++    builder.name(&cn);
++    builder.pkey(&key);
++    builder.cert(&leaf);
++    let pfx_der = builder
++        .build2(&password)
++        .context("failed to build a PKCS#12 bundle from the renewed pair")?
++        .to_der()
++        .context("failed to encode the PKCS#12 bundle")?;
++
++    let pfx_path = base_dir.join(format!("client_renewed-{}.pfx", backup_stamp()));
++    std::fs::write(&pfx_path, &pfx_der)
++        .with_context(|| format!("failed to stage {:?}", pfx_path))?;
++    let _staged = TempFile(pfx_path.clone());
++
++    let out = std::process::Command::new("certutil")
++        .args(["-f", "-p", &password, "-importpfx", "My"])
++        .arg(&pfx_path)
++        .arg("NoExport")
++        .output()
++        .context("failed to run certutil -importpfx (is certutil.exe on PATH?)")?;
++    if !out.status.success() {
++        bail!(
++            "certutil -importpfx failed (exit {:?}): {}{}",
++            out.status.code(),
++            String::from_utf8_lossy(&out.stdout).trim(),
++            String::from_utf8_lossy(&out.stderr).trim()
++        );
++    }
++
++    let thumbprint = sha1_hex(&cert_der);
++    match crate::crypto::schannel_identity::locate_ztna_cng_identity(None) {
++        Ok(id) if id.leaf_der == cert_der => {
++            tracing::info!(
++                "identity: installed renewed certificate {} (CN {}, key provider {:?}); \
++                 backup at {:?}",
++                thumbprint,
++                id.device_id,
++                id.key_provider,
++                backup
++            );
++            Ok(thumbprint)
++        }
++        Ok(id) => {
++            let _ = remove_from_store(&thumbprint);
++            bail!(
++                "store still resolves to a different ZTNA certificate (device id {}); \
++                 rolled the import back",
++                id.device_id
++            );
++        }
++        Err(e) => {
++            let _ = remove_from_store(&thumbprint);
++            Err(e).context(
++                "imported certificate has no usable CNG key, so the data plane cannot use it; \
++                 rolled the import back",
++            )
++        }
++    }
++}
++
++#[cfg(not(windows))]
++pub fn install_renewed_pair(cert_pem: &Path, key_pem: &Path, base_dir: &Path) -> Result<String> {
++    let _ = (cert_pem, key_pem, base_dir);
++    bail!("installing an identity into LocalMachine\\MY requires Windows")
++}
+diff --git a/src/control/mod.rs b/src/control/mod.rs
+index 5c482e4..d03978d 100644
+--- a/src/control/mod.rs
++++ b/src/control/mod.rs
+@@ -2,6 +2,7 @@ pub mod auto_reauth;
+ pub mod browser;
+ #[cfg(target_os = "windows")]
+ pub mod cdp;
++pub mod cert_install;
+ pub mod enroll;
+ pub mod import_official;
+ pub mod renewal;
+diff --git a/src/control/renewal.rs b/src/control/renewal.rs
+index f321468..b4ab306 100644
+--- a/src/control/renewal.rs
++++ b/src/control/renewal.rs
+@@ -1,21 +1,30 @@
+-//! Certificate expiry monitoring and ACME renewal scheduling.
++//! Certificate expiry monitoring, ACME renewal and re-installation.
+ //!
+-//! Two hard constraints shape this module (verified 2026-12, see
+-//! `docs/tpm-computer-key.md` and `docs/uninstall-identity-sop.md`):
++//! The active mTLS identity lives in `LocalMachine\MY` as a non-exportable
++//! CNG/TPM key (`cert_source: windows-store`). Renewal therefore has two very
++//! different halves:
+ //!
+-//! 1. The CA's issuance policy is not controllable from the client. A brand
+-//!    new device id is still answered with `rejectedIdentifier`; only renewal
+-//!    against an *existing, officially-issued* certificate stands a chance.
+-//!    So renewal is best-effort, never assumed to succeed.
+-//! 2. The active mTLS identity lives in `LocalMachine\MY` as a non-exportable
+-//!    CNG/TPM key (`cert_source: windows-store`). `issue_certificate_renewal`
+-//!    writes a software PEM key/cert pair. Installing that pair back into the
+-//!    store (and rebuilding the CNG association) is a destructive, not-yet-
+-//!    validated step — this module deliberately does NOT do it silently. It
+-//!    generates a *candidate* pair and prints the exact install guidance.
++//! * **Issuing** a new certificate. `acme-renew` replays the ACME
++//!   `ztna-c-renew` flow, signing the renewal JWT with the current identity's
++//!   CNG key, and writes `client_cert_renewed.pem` + `client_key_renewed.pem`.
++//! * **Installing** it. The data plane only reads identities from the store, so
++//!   the PEM pair is inert until imported. That import is the step people
++//!   forget, and forgetting it turns the renewal window into an outage.
+ //!
+-//! The automatic part is therefore: detect days-to-expiry, warn inside the
+-//! window, and (opt-in) run `acme-renew` to produce the candidate pair.
++//! This supervisor does both, with the safety rails that matter:
++//!
++//! * Nothing is attempted outside the renewal window, and only when
++//!   `ZTA_AUTO_RENEW=1` is set (the default remains observe-and-warn, because
++//!   the CA's issuance policy is not ours to control — a fresh device id is
++//!   still answered with `rejectedIdentifier`).
++//! * Failures back off exponentially (30 min → 12 h) instead of hammering the
++//!   CA every tick.
++//! * Before installing, every ZTNA leaf in the store is backed up.
++//! * The install is verified through the same lookup path the data plane uses;
++//!   on any mismatch the new certificate is deleted again, leaving the previous
++//!   identity in place.
++//! * Installing is on by default once `ZTA_AUTO_RENEW=1`, and can be disabled
++//!   with `ZTA_AUTO_INSTALL_RENEWED=0` to keep generating candidates only.
+ 
+ use anyhow::{Context, Result};
+ use std::path::{Path, PathBuf};
+@@ -23,14 +32,27 @@ use std::time::Duration;
+ 
+ /// How many days before expiry the renewal window opens.
+ pub const DEFAULT_WINDOW_DAYS: i64 = 30;
+-/// How often the daemon re-checks expiry (6 hours).
+-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+-/// Env switch: opt-in to actually spawning `acme-renew`. Detection + warning
+-/// always run regardless of this switch.
++/// How often the supervisor re-checks expiry.
++const CHECK_INTERVAL: Duration = Duration::from_secs(3600);
++/// Upper bound for one `acme-renew` child process.
++const CHILD_TIMEOUT: Duration = Duration::from_secs(600);
++/// First retry delay after a failed attempt.
++const BASE_BACKOFF: Duration = Duration::from_secs(30 * 60);
++/// Retry delay ceiling.
++const MAX_BACKOFF: Duration = Duration::from_secs(12 * 3600);
++
++/// Env switch: opt-in to actually renewing. Detection + warning always run.
+ pub const AUTO_RENEW_ENV: &str = "ZTA_AUTO_RENEW";
+-/// Env override for the window (days).
++/// Env switch: install the renewed pair into `LocalMachine\MY` (default: on
++/// whenever `ZTA_AUTO_RENEW=1`).
++pub const AUTO_INSTALL_ENV: &str = "ZTA_AUTO_INSTALL_RENEWED";
++/// Env override for the renewal window (days).
+ pub const WINDOW_DAYS_ENV: &str = "ZTA_RENEW_WINDOW_DAYS";
+ 
++const STATE_FILE: &str = "renewal_state.json";
++const RENEWED_CERT: &str = "client_cert_renewed.pem";
++const RENEWED_KEY: &str = "client_key_renewed.pem";
++
+ #[derive(Debug, Clone)]
+ pub struct RenewalStatus {
+     /// Whole days until the current leaf cert expires (negative = expired).
+@@ -65,6 +87,80 @@ impl RenewalStatus {
+     }
+ }
+ 
++/// Persisted outcome of the last attempt, so a restart does not immediately
++/// retry a failing renewal.
++#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
++pub struct RenewalState {
++    /// Consecutive failed attempts; reset to zero on success.
++    #[serde(default)]
++    pub attempts: u32,
++    #[serde(default)]
++    pub last_attempt_unix: u64,
++    #[serde(default)]
++    pub last_error: Option<String>,
++    /// Thumbprint of the certificate the supervisor installed, if any.
++    #[serde(default)]
++    pub installed_thumbprint: Option<String>,
++    #[serde(default)]
++    pub installed_unix: u64,
++}
++
++fn now_unix() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
++}
++
++impl RenewalState {
++    fn load(base_dir: &Path) -> Self {
++        let path = base_dir.join(STATE_FILE);
++        std::fs::read(&path)
++            .ok()
++            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
++            .unwrap_or_default()
++    }
++
++    fn save(&self, base_dir: &Path) {
++        let path = base_dir.join(STATE_FILE);
++        match serde_json::to_vec_pretty(self) {
++            Ok(bytes) => {
++                if let Err(e) = std::fs::write(&path, bytes) {
++                    tracing::warn!("renew-watch: cannot persist {:?}: {:#}", path, e);
++                }
++            }
++            Err(e) => tracing::warn!("renew-watch: cannot serialise state: {:#}", e),
++        }
++    }
++
++    /// Delay applied before the next attempt, based on consecutive failures.
++    fn backoff(&self) -> Duration {
++        if self.attempts == 0 {
++            return Duration::ZERO;
++        }
++        let factor = 1u32 << (self.attempts.saturating_sub(1)).min(5);
++        (BASE_BACKOFF * factor).min(MAX_BACKOFF)
++    }
++
++    /// Wall-clock time before which no new attempt should start.
++    fn retry_after_unix(&self) -> u64 {
++        self.last_attempt_unix
++            .saturating_add(self.backoff().as_secs())
++    }
++
++    fn record_failure(&mut self, error: impl ToString) {
++        self.attempts = self.attempts.saturating_add(1);
++        self.last_attempt_unix = now_unix();
++        self.last_error = Some(error.to_string());
++    }
++
++    fn record_success(&mut self) {
++        self.attempts = 0;
++        self.last_attempt_unix = now_unix();
++        self.last_error = None;
++    }
++}
++
+ /// Resolve the current leaf certificate DER and its device id.
+ #[cfg(windows)]
+ fn current_identity(base_dir: &Path) -> Result<(Vec<u8>, Option<String>, String)> {
+@@ -87,7 +183,10 @@ fn current_identity(base_dir: &Path) -> Result<(Vec<u8>, Option<String>, String)
+ fn current_identity(base_dir: &Path) -> Result<(Vec<u8>, Option<String>, String)> {
+     let pem = base_dir.join("client_cert.pem");
+     if !pem.exists() {
+-        anyhow::bail!("No client_cert.pem in {:?} and windows-store is unavailable", base_dir);
++        anyhow::bail!(
++            "No client_cert.pem in {:?} and windows-store is unavailable",
++            base_dir
++        );
+     }
+     let der = crate::crypto::cert_pem_to_der(&std::fs::read(&pem)?)?;
+     Ok((der, None, pem.display().to_string()))
+@@ -113,26 +212,54 @@ pub fn check_renewal_status(base_dir: &Path) -> Result<RenewalStatus> {
+     })
+ }
+ 
+-/// Spawn a daemon task that periodically checks expiry and, inside the
+-/// window, warns and (opt-in) produces a renewal candidate by invoking our
+-/// own `acme-renew` subcommand in a child process.
++fn env_flag(name: &str) -> Option<bool> {
++    std::env::var(name)
++        .ok()
++        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
++}
++
++struct Policy {
++    auto_renew: bool,
++    auto_install: bool,
++}
++
++impl Policy {
++    fn from_env() -> Self {
++        let auto_renew = env_flag(AUTO_RENEW_ENV).unwrap_or(false);
++        // Installing is the whole point of enabling auto-renew; allow it to be
++        // turned off for operators who want to inspect candidates first.
++        let auto_install = env_flag(AUTO_INSTALL_ENV).unwrap_or(auto_renew);
++        Self {
++            auto_renew,
++            auto_install,
++        }
++    }
++}
++
++/// Spawn the renewal supervisor.
+ ///
+-/// A child process is used deliberately: renewal collects CNG keys and drives
+-/// the ACME state machine synchronously; re-entering it inside the running
+-/// tokio runtime risks locking the same CNG container the data plane uses.
+-/// It also keeps the running service's identity untouched until the operator
+-/// explicitly installs the candidate.
++/// `acme-renew` runs as a child process on purpose: it collects CNG keys and
++/// drives the ACME state machine synchronously, and re-entering that inside the
++/// running tokio runtime risks locking the same CNG container the data plane
++/// signs with.
+ pub fn spawn_renewal_watch(base_dir: PathBuf) {
+-    let auto_renew = std::env::var(AUTO_RENEW_ENV)
+-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+-        .unwrap_or(false);
++    let policy = Policy::from_env();
++    tracing::info!(
++        "renew-watch: started (auto_renew={}, auto_install={}, window={}d)",
++        policy.auto_renew,
++        policy.auto_install,
++        std::env::var(WINDOW_DAYS_ENV).unwrap_or_else(|_| DEFAULT_WINDOW_DAYS.to_string())
++    );
+ 
+     tokio::spawn(async move {
+         let mut interval = tokio::time::interval(CHECK_INTERVAL);
+         interval.tick().await; // run the first check immediately at startup
+-        let mut last_attempt_day: Option<i64> = None;
++        let mut state = RenewalState::load(&base_dir);
++        let mut announced_window = false;
++
+         loop {
+             interval.tick().await;
++
+             let status = match check_renewal_status(&base_dir) {
+                 Ok(s) => s,
+                 Err(e) => {
+@@ -140,77 +267,195 @@ pub fn spawn_renewal_watch(base_dir: PathBuf) {
+                     continue;
+                 }
+             };
+-            tracing::info!("renew-watch: {}", status.summary());
+ 
+             if !status.in_window {
+-                last_attempt_day = None;
++                if announced_window {
++                    tracing::info!("renew-watch: left the renewal window: {}", status.summary());
++                    announced_window = false;
++                } else {
++                    tracing::debug!("renew-watch: {}", status.summary());
++                }
++                if state.attempts != 0 {
++                    state = RenewalState::default();
++                    state.save(&base_dir);
++                }
+                 continue;
+             }
+ 
+-            tracing::warn!(
+-                "renew-watch: certificate is inside the {}d renewal window ({} day(s) left). \
+-                 candidate command: open-cisco-zta acme-renew (writes client_cert_renewed.pem \
+-                 + client_key_renewed.pem; installing it back into LocalMachine\\MY requires \
+-                 certutil -addstore/-repairstore and a service restart — see \
+-                 docs/uninstall-identity-sop.md).",
+-                status.window_days,
+-                status.days_remaining
+-            );
+-
+-            if !auto_renew {
++            if !announced_window {
++                tracing::warn!(
++                    "renew-watch: inside the {}d renewal window ({} day(s) left, source={}).",
++                    status.window_days,
++                    status.days_remaining,
++                    status.identity_source
++                );
++                announced_window = true;
++            }
++
++            if !policy.auto_renew {
+                 tracing::info!(
+-                    "renew-watch: auto-renew disabled (set {}=1 to generate a candidate automatically)",
++                    "renew-watch: automatic renewal disabled (set {}=1 to renew; \
++                     manual command: open-cisco-zta acme-renew)",
+                     AUTO_RENEW_ENV
+                 );
+                 continue;
+             }
+ 
+-            // Avoid re-attempting more than once per whole-day value.
+-            if last_attempt_day == Some(status.days_remaining) {
++            let now = now_unix();
++            if now < state.retry_after_unix() {
++                tracing::debug!(
++                    "renew-watch: next attempt in {}s (attempt #{})",
++                    state.retry_after_unix() - now,
++                    state.attempts + 1
++                );
+                 continue;
+             }
+ 
+-            let exe = match std::env::current_exe() {
+-                Ok(p) => p,
+-                Err(e) => {
+-                    tracing::warn!("renew-watch: cannot locate current exe: {:#}", e);
+-                    continue;
+-                }
+-            };
+-            tracing::warn!(
+-                "renew-watch: auto-renew ENABLED — spawning {:?} acme-renew (candidate only)",
+-                exe
+-            );
+-            match tokio::process::Command::new(&exe)
+-                .arg("-c")
+-                .arg(&base_dir)
+-                .arg("acme-renew")
+-                .output()
+-                .await
+-            {
+-                Ok(out) => {
+-                    let stdout = String::from_utf8_lossy(&out.stdout);
+-                    let stderr = String::from_utf8_lossy(&out.stderr);
+-                    if out.status.success() {
+-                        tracing::warn!(
+-                            "renew-watch: candidate pair generated at {:?}; NOT installed. {}",
+-                            base_dir,
+-                            stdout.lines().last().unwrap_or("")
+-                        );
++            match renew_once(&base_dir).await {
++                Ok(()) => {
++                    state.record_success();
++                    if policy.auto_install {
++                        match install_renewed(&base_dir) {
++                            Ok(thumbprint) => {
++                                state.installed_thumbprint = Some(thumbprint.clone());
++                                state.installed_unix = now_unix();
++                                tracing::warn!(
++                                    "renew-watch: renewed identity installed ({}); \
++                                     it takes effect on the next tunnel re-establishment",
++                                    thumbprint
++                                );
++                                crate::dataplane::mux::notify_identity_reload();
++                            }
++                            Err(e) => {
++                                tracing::error!(
++                                    "renew-watch: renewed pair written but NOT installed: {:#}. \
++                                     The previous identity is still active; install manually with \
++                                     `open-cisco-zta acme-install`.",
++                                    e
++                                );
++                                state.record_failure(format!("install: {e:#}"));
++                            }
++                        }
+                     } else {
+                         tracing::warn!(
+-                            "renew-watch: acme-renew failed (exit {:?}): {} {}",
+-                            out.status,
+-                            stdout.lines().last().unwrap_or(""),
+-                            stderr.lines().last().unwrap_or("")
++                            "renew-watch: candidate pair written to {:?} but not installed \
++                             ({}=0). Install with `open-cisco-zta acme-install`.",
++                            base_dir,
++                            AUTO_INSTALL_ENV
+                         );
+                     }
+-                    last_attempt_day = Some(status.days_remaining);
+                 }
+                 Err(e) => {
+-                    tracing::warn!("renew-watch: failed to spawn acme-renew: {:#}", e);
++                    state.record_failure(format!("renew: {e:#}"));
++                    tracing::warn!(
++                        "renew-watch: renewal attempt #{} failed: {:#}; next attempt in {:?}",
++                        state.attempts + 1,
++                        e,
++                        state.backoff()
++                    );
+                 }
+             }
++            state.save(&base_dir);
+         }
+     });
+ }
++
++/// Runs `acme-renew` in a child process.
++async fn renew_once(base_dir: &Path) -> Result<()> {
++    let exe = std::env::current_exe().context("cannot locate the current executable")?;
++    tracing::warn!("renew-watch: spawning {:?} acme-renew", exe);
++
++    let child = tokio::process::Command::new(&exe)
++        .arg("-c")
++        .arg(base_dir)
++        .arg("acme-renew")
++        .output();
++
++    let out = tokio::time::timeout(CHILD_TIMEOUT, child)
++        .await
++        .map_err(|_| anyhow::anyhow!("acme-renew timed out after {:?}", CHILD_TIMEOUT))?
++        .context("failed to spawn acme-renew")?;
++
++    let stdout = String::from_utf8_lossy(&out.stdout);
++    let stderr = String::from_utf8_lossy(&out.stderr);
++    if !out.status.success() {
++        anyhow::bail!(
++            "acme-renew exited with {:?}: {} {}",
++            out.status.code(),
++            stdout.lines().last().unwrap_or(""),
++            stderr.lines().last().unwrap_or("")
++        );
++    }
++    tracing::info!(
++        "renew-watch: acme-renew succeeded: {}",
++        stdout.lines().last().unwrap_or("(no output)")
++    );
++    Ok(())
++}
++
++/// Imports the renewed pair into the store and returns the new thumbprint.
++fn install_renewed(base_dir: &Path) -> Result<String> {
++    let cert = base_dir.join(RENEWED_CERT);
++    let key = base_dir.join(RENEWED_KEY);
++    if !cert.exists() || !key.exists() {
++        anyhow::bail!(
++            "renewed pair missing in {:?} (expected {} and {})",
++            base_dir,
++            RENEWED_CERT,
++            RENEWED_KEY
++        );
++    }
++    crate::control::cert_install::install_renewed_pair(&cert, &key, base_dir)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn backoff_grows_exponentially_then_caps() {
++        let mut state = RenewalState::default();
++        assert_eq!(state.backoff(), Duration::ZERO);
++
++        state.attempts = 1;
++        assert_eq!(state.backoff(), BASE_BACKOFF);
++        state.attempts = 2;
++        assert_eq!(state.backoff(), BASE_BACKOFF * 2);
++        state.attempts = 3;
++        assert_eq!(state.backoff(), BASE_BACKOFF * 4);
++        state.attempts = 20;
++        assert_eq!(state.backoff(), MAX_BACKOFF);
++    }
++
++    #[test]
++    fn failures_gate_the_next_attempt() {
++        let mut state = RenewalState::default();
++        state.record_failure("acme said no");
++
++        assert_eq!(state.attempts, 1);
++        assert_eq!(state.last_error.as_deref(), Some("acme said no"));
++        assert!(state.retry_after_unix() > now_unix());
++
++        state.record_success();
++        assert_eq!(state.attempts, 0);
++        assert!(state.last_error.is_none());
++        // With no failures there is no gate.
++        assert!(state.retry_after_unix() <= now_unix() + 1);
++    }
++
++    #[test]
++    fn state_round_trips_through_json() {
++        let state = RenewalState {
++            attempts: 2,
++            last_attempt_unix: 1_700_000_000,
++            last_error: Some("boom".into()),
++            installed_thumbprint: Some("ABCD".into()),
++            installed_unix: 1_700_000_100,
++        };
++        let json = serde_json::to_vec(&state).unwrap();
++        let back: RenewalState = serde_json::from_slice(&json).unwrap();
++        assert_eq!(back.attempts, 2);
++        assert_eq!(back.installed_thumbprint.as_deref(), Some("ABCD"));
++        assert_eq!(back.last_error.as_deref(), Some("boom"));
++    }
++}
+diff --git a/src/crypto/schannel_identity.rs b/src/crypto/schannel_identity.rs
+index 2278383..7db73d2 100644
+--- a/src/crypto/schannel_identity.rs
++++ b/src/crypto/schannel_identity.rs
+@@ -28,16 +28,22 @@ pub fn find_ztna_cert(device_id: Option<&str>) -> Result<CertContext> {
+     let store = CertStore::open_local_machine("MY")
+         .context("Failed to open LocalMachine\\MY certificate store")?;
+ 
+-    let mut best: Option<(CertContext, bool)> = None; // (cert, time_valid)
++    // (cert, time_valid, parsed X509) — the X509 keeps `notBefore` around so
++    // that renewals can compare issuance times.
++    let mut best: Option<(CertContext, bool, openssl::x509::X509)> = None;
+ 
+     for cert in store.certs() {
+-        // schannel has no subject-name accessor; parse the CN from DER via OpenSSL.
+-        let cn = match openssl::x509::X509::from_der(cert.to_der()).ok().and_then(|x| {
+-            x.subject_name()
+-                .entries()
+-                .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
+-                .and_then(|e| e.data().to_string().ok())
+-        }) {
++        // schannel has no subject-name accessor; parse the DER via OpenSSL.
++        let parsed = match openssl::x509::X509::from_der(&cert.to_der()) {
++            Ok(x) => x,
++            Err(_) => continue,
++        };
++        let cn = match parsed
++            .subject_name()
++            .entries()
++            .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
++            .and_then(|e| e.data().to_string().ok())
++        {
+             Some(cn) => cn,
+             None => continue,
+         };
+@@ -49,20 +55,33 @@ pub fn find_ztna_cert(device_id: Option<&str>) -> Result<CertContext> {
+                 continue;
+             }
+         }
++
+         let valid = cert.is_time_valid().unwrap_or(false);
+-        match &best {
+-            None => best = Some((cert, valid)),
+-            Some((_, best_valid)) => {
+-                if valid && !*best_valid {
+-                    best = Some((cert, valid));
++
++        // Prefer a time-valid certificate; among certificates of equal validity
++        // prefer the most recently issued one. Renewal installs a new
++        // certificate next to the old one and the store enumeration order is
++        // not defined, so "first match" would keep serving the expiring
++        // identity after a successful renewal.
++        let prefer = match &best {
++            None => true,
++            Some((_, best_valid, best_x509)) => {
++                if valid != *best_valid {
++                    valid
++                } else {
++                    parsed.not_before().partial_cmp(best_x509.not_before())
++                        == Some(std::cmp::Ordering::Greater)
+                 }
+             }
++        };
++        if prefer {
++            best = Some((cert, valid, parsed));
+         }
+     }
+ 
+     match best {
+-        Some((cert, true)) => Ok(cert),
+-        Some((_, false)) => bail!("Found a Cisco ZTNA certificate but it is not time-valid"),
++        Some((cert, true, _)) => Ok(cert),
++        Some((_, false, _)) => bail!("Found a Cisco ZTNA certificate but it is not time-valid"),
+         None => match device_id {
+             Some(id) => bail!(
+                 "No Cisco ZTNA certificate for device id {} found in LocalMachine\\MY",
+diff --git a/src/main.rs b/src/main.rs
+index 13d6681..97c7184 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -72,6 +72,19 @@ async fn main() -> Result<()> {
+             )
+             .await
+         }
++        Commands::AcmeInstall {
++            cert,
++            key,
++            dry_run,
++        } => {
++            commands::acme::cmd_acme_install(
++                &config_mgr,
++                cert.as_deref(),
++                key.as_deref(),
++                dry_run,
++            )
++            .await
++        }
+         Commands::PosturePost { device_id } => {
+             commands::diag::cmd_posture_post(&config_mgr, device_id.as_deref()).await
+         }
