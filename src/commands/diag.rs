@@ -299,42 +299,76 @@ fn summarise_flow_log(path: &std::path::Path) -> Option<String> {
     )
 }
 
-/// Run the ACME certificate issuance from persisted state (done_jwt.txt).
-/// The DPoP signer is auto-matched against the done-jwt `dha_pub_key_hash`
-/// (RFC 7638 thumbprint): CNG KSP container, dha_dpop_key.pem, or dpop_key.pem.
+/// Send one DHA posture attestation from persisted state.
+///
+/// Identity comes from `done_jwt.txt` when present, else `enrollment.json`.
+/// Both sources are validated rather than indexed with `unwrap_or("")`: the
+/// device id is interpolated into the TPM key filename
+/// (`privatekey-zo-{id}-{org}`), so an empty or placeholder value turns a
+/// missing-identity bug into a confusing "key not found" much further down.
+/// The org id reaches a URL path, so the same applies there.
 pub(crate) async fn cmd_posture_post(mgr: &ConfigManager, device_id: Option<&str>) -> Result<()> {
     let dir = mgr.base_dir();
-    // Device + org ids from the done-jwt, falling back to enrollment.json so
-    // the command also works before ACME is attempted.
-    //
-    // `allow_expired` is on because posture reporting only needs the identity
-    // out of the token, not a live ACME credential. Shape and claims are still
-    // validated: silently defaulting a corrupt token to an empty device id
-    // would report posture under the wrong identity instead of failing.
+
+    // Expiry is tolerated here: a posture report only needs the identity out
+    // of the token, not a live ACME credential. Shape and claims are not
+    // negotiable — a corrupt token must not silently become an empty identity.
     let (auto_device, org_id, duo_device_id) =
         match crate::commands::acme::load_done_jwt(dir, true) {
             Ok(done) => {
-                let org = done.claims["identifiers"]["urn:cisco:sse:orgid"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                let duo = done.claims["duo_device_id"].as_str().unwrap_or("").to_string();
+                let org = claim_str(&done.claims, &["identifiers", "urn:cisco:sse:orgid"])
+                    .with_context(|| {
+                        format!(
+                            "{} has no urn:cisco:sse:orgid identifier",
+                            dir.join("done_jwt.txt").display()
+                        )
+                    })?;
+                // Duo-side device id, a different namespace from
+                // ztna_device_id; the two are never expected to be equal.
+                let duo = claim_str(&done.claims, &["duo_device_id"]).unwrap_or_default();
                 (done.device_id, org, duo)
             }
-            Err(e) => {
-                let raw = fs::read_to_string(dir.join("enrollment.json")).with_context(|| {
-                    format!("no usable done_jwt.txt ({e}) and no enrollment.json")
+            Err(jwt_err) => {
+                let path = dir.join("enrollment.json");
+                let raw = fs::read_to_string(&path).with_context(|| {
+                    format!("no usable done_jwt.txt ({jwt_err}) and no {}", path.display())
                 })?;
-                let v: serde_json::Value = serde_json::from_str(&raw)?;
-                (
-                    v["ztna_device_id"].as_str().unwrap_or("").to_string(),
-                    v["org_id"].as_str().unwrap_or("").to_string(),
-                    String::new(),
-                )
+                let v: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} is not valid JSON", path.display()))?;
+                let dev = claim_str(&v, &["ztna_device_id"]).with_context(|| {
+                    format!("{} has no ztna_device_id", path.display())
+                })?;
+                let org = claim_str(&v, &["org_id"]).or_else(|| {
+                    claim_str(&v, &["identifiers", "urn:cisco:sse:orgid"])
+                })
+                .with_context(|| format!("{} has no org_id", path.display()))?;
+                // enrollment.json has no duo_device_id field, but the server
+                // matches the report to a Duo device by it and answers
+                // `MATCHING_DUO_DEVICE_NOT_FOUND` without one — so say so now
+                // instead of letting the POST fail far from the cause.
+                println!(
+                    "  [warn] {} carries no duo_device_id; the server matches the report \
+                     by it and will likely reject with MATCHING_DUO_DEVICE_NOT_FOUND",
+                    path.display()
+                );
+                (dev, org, String::new())
             }
         };
-    let device_id = device_id.map(|s| s.to_string()).filter(|s| !s.is_empty()).unwrap_or(auto_device);
-    if org_id.is_empty() {
+
+    // An explicit `--device-id` wins, but must be a real id: overriding with an
+    // empty string used to silently produce the auto value instead.
+    let device_id = match device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => {
+            if explicit != auto_device {
+                println!(
+                    "  [note] overriding persisted device {auto_device} with {explicit}"
+                );
+            }
+            explicit.to_string()
+        }
+        None => auto_device,
+    };
+    if org_id.trim().is_empty() {
         anyhow::bail!("could not determine org id");
     }
     println!("Posture attestation: device {device_id} org {org_id}");
@@ -347,6 +381,16 @@ pub(crate) async fn cmd_posture_post(mgr: &ConfigManager, device_id: Option<&str
     .await?;
     println!("  Accepted (200) via {via}");
     Ok(())
+}
+
+/// Read a dotted claim path, returning `None` when any step is missing or the
+/// leaf is not a non-empty string.
+fn claim_str(v: &serde_json::Value, path: &[&str]) -> Option<String> {
+    let mut cur = v;
+    for key in path {
+        cur = cur.get(*key)?;
+    }
+    cur.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
 pub(crate) async fn cmd_sync(mgr: &ConfigManager) -> Result<()> {
@@ -670,4 +714,47 @@ fn render_status_json(mgr: &ConfigManager) -> serde_json::Value {
         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:?}") }),
     };
     serde_json::json!({ "enrollment": enrollment, "policy": policy })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claim_str;
+
+    /// The identity values from these claim maps are interpolated into TPM key
+    /// filenames and URL paths, so a missing value has to be `None` — never an
+    /// empty string that silently builds a nonsense path.
+    #[test]
+    fn claim_str_reads_nested_paths() {
+        let v = serde_json::json!({
+            "ztna_device_id": "1000000028e96861",
+            "identifiers": { "urn:cisco:sse:orgid": "8431660" },
+        });
+        assert_eq!(claim_str(&v, &["ztna_device_id"]).as_deref(), Some("1000000028e96861"));
+        assert_eq!(
+            claim_str(&v, &["identifiers", "urn:cisco:sse:orgid"]).as_deref(),
+            Some("8431660")
+        );
+    }
+
+    #[test]
+    fn claim_str_rejects_empty_and_missing() {
+        let v = serde_json::json!({
+            "empty": "",
+            "blank": "   ",
+            "num": 7,
+            "nested": {},
+        });
+        assert_eq!(claim_str(&v, &["empty"]), None);
+        assert_eq!(claim_str(&v, &["blank"]), None, "whitespace is not an id");
+        assert_eq!(claim_str(&v, &["num"]), None, "non-strings are not ids");
+        assert_eq!(claim_str(&v, &["missing"]), None);
+        assert_eq!(claim_str(&v, &["nested", "gone"]), None);
+        assert_eq!(claim_str(&v, &[]), None);
+    }
+
+    #[test]
+    fn claim_str_trims_surrounding_space() {
+        let v = serde_json::json!({ "id": "  1000000028e96861\n" });
+        assert_eq!(claim_str(&v, &["id"]).as_deref(), Some("1000000028e96861"));
+    }
 }
