@@ -459,8 +459,15 @@ impl AcmeClient {
     ///   client certificate key; header {typ: JWT, alg: ES256, kid:
     ///   "2019-01-01", x5c: [leaf, ...]}, payload {"token": <challenge token>}.
     /// - DPoP claims: ath = sha256(renewal JWT), htu (verbatim URL incl. :443),
-    ///   body_hash = renewal JWT literal (NOT a hash; value of [ebp-0x40] is
-    ///   the generateRenewalJwt output).
+    ///   body_hash per RFC 9449 §4.2: base64url(sha256(<request body>)).
+    ///
+    /// `body_hash` used to carry the renewal JWT *literal*, on the reading that
+    /// `[ebp-0x40]` in the decompiled agent held "the generateRenewalJwt
+    /// output". That reading was never validated - this path has no recorded
+    /// success - and it contradicts RFC 9449, where `body_hash` binds the DPoP
+    /// proof to the request body. The body sent here is `{}`, so the standard
+    /// definition is used. The literal is still available via
+    /// `ZTA_RENEWAL_BODY_HASH=literal` to A/B the two without a rebuild.
     pub async fn respond_challenge_renewal(
         &mut self,
         chall_url: &str,
@@ -468,11 +475,20 @@ impl AcmeClient {
         renewal_jwt: &str,
         dpop: &DpopSigner,
     ) -> Result<()> {
+        let body: &[u8] = b"{}";
+        let body_hash = if std::env::var("ZTA_RENEWAL_BODY_HASH").as_deref() == Ok("literal") {
+            renewal_jwt.to_string()
+        } else {
+            use sha2::Digest;
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(sha2::Sha256::digest(body))
+        };
         let dpop_proof = dpop.generate_proof_with_claims(
             "POST",
             chall_url,
             Some(renewal_jwt),
-            &[("body_hash", renewal_jwt.to_string())],
+            &[("body_hash", body_hash)],
         )?;
         let extra_headers = vec![
             ("Authorization", format!("DPoP {}", renewal_jwt)),
@@ -480,7 +496,7 @@ impl AcmeClient {
         ];
 
         let (status, _headers, text) = self
-            .send_jws(chall_url, new_nonce_url, b"{}", &extra_headers)
+            .send_jws(chall_url, new_nonce_url, body, &extra_headers)
             .await?;
 
         if !status.is_success() {

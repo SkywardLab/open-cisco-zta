@@ -175,7 +175,7 @@ Content-Type: application/jose+json
 
 这正是 CA 能做 `rejectedIdentifier` 裁决的位置：CA 从这个 identifier 出发判断“当前账户是否有资格为它签发证书”。裁决在 identifier 上，不在公钥上 —— `jwk` 只是签名者身份的载体，它本身不进入这个判断。
 
-> **早期版本此处写的是“CA 拿 `jwk` 比对设备登记表，发现公钥未登记就拒绝”。这个说法是错的，不要再据此做实现。** 实测见 §5.1：CA 比对的是 identifier 集合，与公钥无关，与 jwk 也无关。
+> **早期版本此处写的是“CA 拿 `jwk` 比对设备登记表，发现公钥未登记就拒绝”。这个说法是错的，不要再据此做实现。** 实测见 §5.1：完整排除表显示 `rejectedIdentifier` 与公钥、jwk、identifier 集合都无关。
 
 ### 4.2 RENEW 路径（`ztna-renew` / `ztna-c-renew`）
 
@@ -227,50 +227,43 @@ Content-Type: application/jose+json
 
 ## 5. 对本项目的推论
 
-### 5.1 `rejectedIdentifier` 的机理（实测确认）
+### 5.1 `rejectedIdentifier` 的机理（实测确认：不是客户端能修的问题）
 
 官方客户端在 ACME 层与我们**完全同构**：同样的三种 challenge、同样的 `ZtnaUriList` identifier、同样只是被动接收服务端错误码。**它没有任何额外的客户端侧证明。**
 
-**2026-12-10 实测（命令与输出可复现）：**
+**2026-12-10 决定性实测**——用官方客户端的真实身份（`import-official` 导入，设备 `...d817dd`，证书指纹 `692307…`，TPM 密钥）跑续期，identifier 与服务端记录逐项一致：
 
-```
-$ open-cisco-zta acme-renew --output-dir /tmp/renew-test
-  [auto] leaf device id : 1000000028d817dd
-  [ACME 3/5] Submitting certificate order (ZtnaUriList)...
-  [order response] {"status":"pending", ...}          ← order 与 authz 都建成
-  [authz FULL] challenges: ztna-jwt(pending), ztna-renew(pending)
-  answering challenge type: ztna-renew
-💥 400 rejectedIdentifier
-   "The server will not issue certificates for the identifier"
-```
-
-三个判别实验，逐一排除可能原因：
-
-| 实验 | 结果 | 排除了 |
+| 字段 | 证书 SAN | 官方 enrollment.json |
 |---|---|---|
-| 同一 JWT 打 `ztna-renew` | 400 rejectedIdentifier | — |
-| 同一 JWT 打 `ztna-jwt` | **400，完全相同的错误** | 「ztna-renew 分支特有逻辑拒绝」 |
-| 看 order 提交阶段 | **成功**（pending，authz 已建） | 「identifier 在订单层就非法」 |
+| `dhaid` | `c14b1bea9e5e456491556049ddb7c036` | ✅ 同 |
+| `ztna:deviceid` | `1000000028d817dd` | ✅ 同 |
+| `orgid` / `userid` | `8431660` / `1441651178` | ✅ 同 |
 
-所以拒绝发生在 **challenge 响应**，且与 challenge 类型无关 → 问题在**提交的 identifier 集合**本身。
+**结果仍是 `400 rejectedIdentifier`。**
 
-**真正的机理：CA 按自己对设备的记录裁决，而不是按证书里的 SAN。**
+逐一排除的构造因素（全部实测，非推测）：
 
-实测对照（`done_jwt.txt` 的权威 `identifiers` vs 证书 SAN）：
-
-| 字段 | 证书 SAN | 服务端记录 |
+| 因素 | 实测 | 结论 |
 |---|---|---|
-| `dhaid` | `c14b1bea…` | `bfc85f28…` |
-| `ztna:deviceid` | `1000000028d817dd` | `1000000028e96861` |
-| `ztna:originid` | `685250525` | `686385249` |
+| challenge token | JWT payload 与 authz 返回逐字节相同 | ✗ 无关 |
+| `x5c` 链 | leaf + Cisco Secure Edge Intermediate CA | ✗ 无关 |
+| 签名格式 | 86 字符 = 64 字节 raw P1363 | ✗ 无关 |
+| `kid` | `2019-01-01`（逆自 `0xe880f4`） | ✗ 无关 |
+| DPoP `body_hash` = JWT 字面值 | 400 | ✗ 无关 |
+| DPoP `body_hash` = `b64url(sha256("{}"))`（RFC 9449） | **完全相同的 400** | ✗ 无关 |
+| challenge 类型 `ztna-jwt` vs `ztna-renew` | 同样 400 | ✗ 无关 |
+| identifier 集合与服务端一致 | **仍然 400** | ✗ 无关 |
 
-三项全不符。`ztna:originid` 由服务端在注册时分配，客户端无权决定——**证书是设备被重新注册之前签发的，它编码的是过期视图**。CA 比较后拒绝，`detail` 的字面意思就是对的。
+**结论**：`rejectedIdentifier` 不取决于请求的任何可构造部分。合理的解释是**该 CA 对这台设备/这个组织不开放签发**（组织策略、设备状态或证书类型限制），而非客户端构造错误。
 
-> **更正记录**：早期版本称“CA 拿 `jwk` 比对公钥登记表”，错；随后一版又称“错误码被复用、detail 文案误导”，**同样错**——order 阶段通过只是因为 identifier 的资格检查在 challenge 阶段才做，不是措辞问题。两次误判的共同根源都是没有把证书 SAN 和服务端记录放在一起对比。
+> **三次误判记录（防止再次走回头路）**：
+> 1. ~~「CA 拿 `jwk` 比对公钥登记表」~~ — 错。没有任何证据支持公钥参与裁决。
+> 2. ~~「错误码被复用，detail 文案误导」~~ — 错。order 阶段通过只是因为资格检查在 challenge 阶段做。
+> 3. ~~「证书 SAN 与服务端 identifier 漂移」~~ — 错。**用官方身份、identifier 完全一致时依然拒绝**，这是最有力的一次证伪，因为官方客户端本身就是这个标识集合的持有者。
 >
-> 运行时判据已固化为 `acme-renew` 的 `warn_on_identifier_drift`：不一致时在发请求之前就打印差异，不要再靠人肉比对。
+> 三次误判的共同模式：**用一次失败的观测反推机理，而没有先排除变量**。本次用官方身份做的对照实验才真正排除了 identifier 这个维度。
 
-**结论**：`rejectedIdentifier` 是终端状态。证书侧无法修复，只能重新注册设备并重新签发。不要试图通过改 payload 字段绕过。
+`warn_on_identifier_drift` 仍然保留：它确实能发现证书与服务端记录不一致的情况（这在换设备或重注册后会发生），只是**它不是 `rejectedIdentifier` 的原因**，不要用它去解释这个错误。
 
 ### 5.2 续期路径值得对齐的点
 
@@ -348,7 +341,7 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
 
 | 文档 | 关系 |
 |---|---|
-| `docs/tpm-computer-key.md` | `rejectedIdentifier` 是服务端准入策略的结论 — **本文 §5.1 实测确认**：CA 按自己的设备记录裁决 identifier 集合 |
+| `docs/tpm-computer-key.md` | `rejectedIdentifier` 是服务端准入策略的结论 — **本文 §5.1 用官方身份实测确认**：与可构造的请求内容无关 |
 | `docs/dha-staged-enrollment.md` | DHA 两阶段流程 — 本文补充 ACME 层的 challenge 分支 |
 | `docs/uninstall-identity-sop.md` | "真实续期从未成功验证" — **本文 §5.2 给出 5 个排查方向**（第 1、2 条已落地） |
 

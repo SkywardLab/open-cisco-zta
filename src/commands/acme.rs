@@ -548,17 +548,18 @@ pub(crate) fn acme_enrollment_id_from_dr_jwt(jwt: &str) -> Option<String> {
 /// Warn when the certificate's SAN identifiers disagree with the server's
 /// authoritative `identifiers` map (carried by `done_jwt.txt`).
 ///
-/// The CA evaluates `rejectedIdentifier` against its own device record. A leaf
-/// issued before the device was re-registered encodes an outdated view: its
-/// `ztna:originid` and `dhaid` name a tenant/agent the server no longer maps to
-/// this device. Renewal then fails with "The server will not issue
-/// certificates for the identifier", which is literally true but easy to
-/// misread as a policy refusal.
+/// This reports a real inconsistency - a leaf issued before the device was
+/// re-registered encodes an outdated view of the tenant - but it is NOT the
+/// cause of `rejectedIdentifier`. Measured on 2026-12-10: running renewal with
+/// the official client's own identity, whose identifiers match the server
+/// record exactly, still answers `400 rejectedIdentifier`. So do not treat a
+/// clean run here as "the renewal will now work", and do not treat a dirty one
+/// as an explanation for the refusal. See docs/official-client-acme-reverse.md
+/// §5.1 for the full exclusion table.
 ///
-/// This only reports; it does not alter the request. Silently rewriting the
+/// It reports only; it does not alter the request. Silently rewriting the
 /// identifiers to the server's view would send a set that the presented
-/// certificate does not attest to, so the mismatch has to be resolved by
-/// re-registering the device, not by patching the order.
+/// certificate does not attest to.
 fn warn_on_identifier_drift(base_dir: &Path, san_map: &HashMap<String, String>) {
     let Ok(raw) = fs::read_to_string(base_dir.join("done_jwt.txt")) else {
         return;
@@ -581,9 +582,8 @@ fn warn_on_identifier_drift(base_dir: &Path, san_map: &HashMap<String, String>) 
         println!("      server     : {server}");
     }
     println!(
-        "  [warn] The CA decides rejectedIdentifier against its own record. Renewal\n         \
-         will be refused until this device is re-registered and re-issued, because\n         \
-         the identifiers above cannot be fixed from the certificate side."
+        "  [warn] This means the certificate predates a re-registration. It is not\n         \
+         the cause of rejectedIdentifier - the CA refuses even when these match."
     );
 }
 
