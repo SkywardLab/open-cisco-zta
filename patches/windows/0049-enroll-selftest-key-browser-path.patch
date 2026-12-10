@@ -1,0 +1,98 @@
+From 62704437561a9573adcb9ee0fa9006e92e4b8100 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Thu, 10 Dec 2026 22:25:14 +0800
+Subject: [PATCH] fix(enroll): stop selecting the TPM self-test key as the
+ computer key
+
+Two defects found while running the staged enrollment against the real
+tenant.
+
+1. Browser detection missed an installed Edge. `ProgramFiles(x86)` on this
+   host is literally `C:/Program Files(x86)` - the space before the paren is
+   missing - so every 32-bit path built from it does not exist, and the
+   `where` fallback also fails because Edge is not on PATH. Automatic SSO
+   cookie capture was therefore permanently unavailable. The canonical
+   spelling is now tried as well.
+
+2. `resolve_computer_key` picks the oldest `privatekey-*` blob, on the
+   theory that the original provisioning key is the computer-attested one.
+   `tpm-create-key` writes `privatekey-zo-selftest-*`, which is not
+   registered with Duo and which can carry an older timestamp, so it won and
+   every `registration/complete` was signed with a key the server has never
+   seen. Self-test blobs are now excluded by name rather than by ordering.
+
+Also adds `ZTA_DUMP_RENEWAL_JWT=1` to print the renewal JWT header and
+payload. The default output truncates at 60 characters, which hides exactly
+the fields that need comparing when a challenge is refused.
+---
+ src/control/browser.rs |  7 +++++++
+ src/control/enroll.rs  | 28 +++++++++++++++++++++++++++-
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/src/control/browser.rs b/src/control/browser.rs
+index 4ba38ba..1ec7a1f 100644
+--- a/src/control/browser.rs
++++ b/src/control/browser.rs
+@@ -63,6 +63,13 @@ impl AutoCookieCapture {
+                 candidates.push(format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf86));
+                 candidates.push(format!(r"{}\Google\Chrome\Application\chrome.exe", pf86));
+             }
++            // `ProgramFiles(x86)` is not always well-formed: on this host it is
++            // literally `C:\Program Files(x86)` (no space before the paren),
++            // which silently misses every 32-bit install. Add the canonical
++            // spelling as a fallback so a mangled environment variable cannot
++            // hide an installed browser.
++            candidates.push(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string());
++            candidates.push(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string());
+             if let Ok(pf) = std::env::var("ProgramFiles") {
+                 candidates.push(format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf));
+                 candidates.push(format!(r"{}\Google\Chrome\Application\chrome.exe", pf));
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index cceb1c9..2aadc95 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -1256,6 +1256,24 @@ impl EnrollmentService {
+             let renewal_jwt = Self::build_renewal_jwt(&token, x5c, key_container)
+                 .context("Failed to build renewal JWT")?;
+             println!("  renewal JWT: {}...", renewal_jwt.chars().take(60).collect::<String>());
++            // Opt-in full dump: the truncation above hides the header, and the
++            // header is exactly what has to be compared against the official
++            // agent's generateRenewalJwt output when a challenge is refused.
++            if std::env::var("ZTA_DUMP_RENEWAL_JWT").ok().as_deref() == Some("1") {
++                let parts: Vec<&str> = renewal_jwt.split('.').collect();
++                for (label, idx) in [("header", 0usize), ("payload", 1)] {
++                    if let Some(seg) = parts.get(idx) {
++                        if let Ok(raw) =
++                            base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(seg)
++                        {
++                            println!("  renewal JWT {label}: {}", String::from_utf8_lossy(&raw));
++                        }
++                    }
++                }
++                if let Some(sig) = parts.get(2) {
++                    println!("  renewal JWT signature: {} chars", sig.len());
++                }
++            }
+ 
+             acme.respond_challenge_renewal(&chall.url, &dir.new_nonce, &renewal_jwt, dpop)
+                 .await
+@@ -1322,7 +1340,15 @@ fn resolve_computer_key() -> Result<(Vec<u8>, Vec<u8>)> {    const DUO_KEYS_DIR:
+     for entry in fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))? {
+         let entry = entry?;
+         if let Some(name) = entry.file_name().to_str() {
+-            if name.starts_with("privatekey-") {
++            // `privatekey-zo-selftest-*` is the local TPM self-test key written
++            // by `tpm-create-key`. It is not registered with Duo, so signing a
++            // registration or posture payload with it always fails with
++            // `400001 INVALID_BASE64_PAYLOAD`. It also cannot be relied on to
++            // sort after the real keys, which is how it got picked here: the
++            // selection below takes the oldest blob, and the self-test blob can
++            // carry an older timestamp. Exclude it explicitly rather than
++            // trusting the ordering.
++            if name.starts_with("privatekey-") && !name.contains("selftest") {
+                 let mtime = entry
+                     .metadata()
+                     .and_then(|m| m.modified())
+-- 
+2.55.0.windows.3
+

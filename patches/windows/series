@@ -46,3 +46,5 @@
 0046-docs-rejectedidentifier-mechanism.patch
 0047-posture-signing-digest-contract.patch
 0048-acme-identifier-drift.patch
+0049-enroll-selftest-key-browser-path.patch
+0050-acme-rejectedidentifier-exclusions.patch
