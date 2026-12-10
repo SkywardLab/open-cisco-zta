@@ -317,11 +317,15 @@ pub(crate) async fn cmd_run(
     // Periodic posture-cookie keepalive: refreshes the server-side device-online
     // session even when no user traffic flows (independent of the official agent).
     open_cisco_zta::dataplane::keepalive::spawn(Arc::clone(&mux), router.keepalive_authority());
-    // Self-reported Duo SSE posture keepalive: re-posts the frozen, once-accepted
-    // health payload with a fresh txid every ~5 min (replay window), signed by the
-    // TPM device key via duosign.exe. Keeps device posture alive even when the
-    // official Duo Desktop agent is stopped. See docs/posture-keepalive.md.
-    open_cisco_zta::dataplane::posture_report::spawn(mgr.base_dir().to_path_buf(), &enrollment.org_id);
+    // Self-reported Duo SSE posture keepalive: builds and posts a fresh health
+    // payload from locally collected host facts every ~5 min (the server's
+    // replay window), signed by the device key the enrollment registered.
+    // Keeps device posture alive with neither Duo Desktop nor the official
+    // Cisco agent running. See docs/posture-keepalive.md.
+    open_cisco_zta::dataplane::posture_report::spawn(
+        mgr.base_dir().to_path_buf(),
+        posture_attestation(&enrollment),
+    );
 
     // Captive-portal watchdog. On a hotel/airport network the portal intercepts
     // everything, so keeping the TUN takeover active makes the login page
@@ -601,4 +605,24 @@ fn spawn_captive_portal_watch(
             }
         }
     });
+}
+
+/// Builds the posture identity from the enrollment record.
+///
+/// The report must be attributed to the same device the signing key belongs
+/// to, so the ids come straight from `enrollment.json` rather than being
+/// re-derived. Numeric ids that fail to parse fall back to 0, which the
+/// endpoint treats as "unattributed" instead of failing the whole report.
+fn posture_attestation(
+    enrollment: &open_cisco_zta::config::schema::EnrollmentState,
+) -> open_cisco_zta::dataplane::posture_report::Attestation {
+    open_cisco_zta::dataplane::posture_report::Attestation {
+        identity: open_cisco_zta::dataplane::posture_payload::ReportingIdentity {
+            org_id: enrollment.org_id.parse().unwrap_or(0),
+            user_id: enrollment.user_id.parse().unwrap_or(0),
+            duo_device_id: enrollment.duo_device_id.clone().unwrap_or_default(),
+            ztna_device_id: enrollment.ztna_device_id.clone(),
+        },
+        ztna_device_key_id: enrollment.ztna_device_id.clone(),
+    }
 }

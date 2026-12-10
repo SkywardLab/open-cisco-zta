@@ -301,59 +301,63 @@ fn summarise_flow_log(path: &std::path::Path) -> Option<String> {
 
 /// Send one DHA posture attestation from persisted state.
 ///
-/// Identity comes from `done_jwt.txt` when present, else `enrollment.json`.
-/// Both sources are validated rather than indexed with `unwrap_or("")`: the
-/// device id is interpolated into the TPM key filename
-/// (`privatekey-zo-{id}-{org}`), so an empty or placeholder value turns a
-/// missing-identity bug into a confusing "key not found" much further down.
-/// The org id reaches a URL path, so the same applies there.
+/// The report is built from locally collected host facts and attributed to the
+/// identity in `done_jwt.txt` when present, else `enrollment.json`. Both
+/// sources are validated rather than indexed with `unwrap_or("")`: the device
+/// id is interpolated into the TPM key filename (`privatekey-zo-{id}-{org}`),
+/// so an empty or placeholder value turns a missing-identity bug into a
+/// confusing "key not found" much further down. The org id reaches a URL path,
+/// so the same applies there.
 pub(crate) async fn cmd_posture_post(mgr: &ConfigManager, device_id: Option<&str>) -> Result<()> {
     let dir = mgr.base_dir();
 
-    // Expiry is tolerated here: a posture report only needs the identity out
-    // of the token, not a live ACME credential. Shape and claims are not
-    // negotiable — a corrupt token must not silently become an empty identity.
-    let (auto_device, org_id, duo_device_id) =
+    // The report is only verifiable when `reporting_identifiers.ztna_device_id`
+    // matches the device whose key signs it. `done_jwt.txt` can name a device
+    // this host has no key for (a stale or superseded DHA enrolment), so the
+    // enrollment record — the identity the client actually runs as — is the
+    // authority here, and the token only contributes the Duo-side ids.
+    let (auto_device, org_id, duo_device_id, user_id) = {
+        let path = dir.join("enrollment.json");
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("{} is unreadable", path.display()))?;
+        let v: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?;
+        let dev = claim_str(&v, &["ztna_device_id"])
+            .with_context(|| format!("{} has no ztna_device_id", path.display()))?;
+        let org = claim_str(&v, &["org_id"])
+            .or_else(|| claim_str(&v, &["identifiers", "urn:cisco:sse:orgid"]))
+            .with_context(|| format!("{} has no org_id", path.display()))?;
+        let duo = claim_str(&v, &["duo_device_id"]).unwrap_or_default();
+        let user = claim_str(&v, &["user_id"]).unwrap_or_default();
+        // The DHA token carries the authoritative Duo-side pairing when it is
+        // for the same device; it is only advisory otherwise.
         match crate::commands::acme::load_done_jwt(dir, true) {
+            Ok(done) if done.device_id == dev => {
+                let token_duo =
+                    claim_str(&done.claims, &["duo_device_id"]).unwrap_or_default();
+                let token_user =
+                    claim_str(&done.claims, &["oid_user"]).unwrap_or_default();
+                (
+                    dev,
+                    org,
+                    if token_duo.is_empty() { duo } else { token_duo },
+                    if token_user.is_empty() { user } else { token_user },
+                )
+            }
             Ok(done) => {
-                let org = claim_str(&done.claims, &["identifiers", "urn:cisco:sse:orgid"])
-                    .with_context(|| {
-                        format!(
-                            "{} has no urn:cisco:sse:orgid identifier",
-                            dir.join("done_jwt.txt").display()
-                        )
-                    })?;
-                // Duo-side device id, a different namespace from
-                // ztna_device_id; the two are never expected to be equal.
-                let duo = claim_str(&done.claims, &["duo_device_id"]).unwrap_or_default();
-                (done.device_id, org, duo)
-            }
-            Err(jwt_err) => {
-                let path = dir.join("enrollment.json");
-                let raw = fs::read_to_string(&path).with_context(|| {
-                    format!("no usable done_jwt.txt ({jwt_err}) and no {}", path.display())
-                })?;
-                let v: serde_json::Value = serde_json::from_str(&raw)
-                    .with_context(|| format!("{} is not valid JSON", path.display()))?;
-                let dev = claim_str(&v, &["ztna_device_id"]).with_context(|| {
-                    format!("{} has no ztna_device_id", path.display())
-                })?;
-                let org = claim_str(&v, &["org_id"]).or_else(|| {
-                    claim_str(&v, &["identifiers", "urn:cisco:sse:orgid"])
-                })
-                .with_context(|| format!("{} has no org_id", path.display()))?;
-                // enrollment.json has no duo_device_id field, but the server
-                // matches the report to a Duo device by it and answers
-                // `MATCHING_DUO_DEVICE_NOT_FOUND` without one — so say so now
-                // instead of letting the POST fail far from the cause.
                 println!(
-                    "  [warn] {} carries no duo_device_id; the server matches the report \
-                     by it and will likely reject with MATCHING_DUO_DEVICE_NOT_FOUND",
-                    path.display()
+                    "  [note] done_jwt.txt names device {} but the enrollment is {dev}; \
+                     using the enrolled identity",
+                    done.device_id
                 );
-                (dev, org, String::new())
+                (dev, org, duo, user)
             }
-        };
+            Err(e) => {
+                println!("  [note] no usable done_jwt.txt ({e}); using enrollment.json only");
+                (dev, org, duo, user)
+            }
+        }
+    };
 
     // An explicit `--device-id` wins, but must be a real id: overriding with an
     // empty string used to silently produce the auto value instead.
@@ -372,13 +376,17 @@ pub(crate) async fn cmd_posture_post(mgr: &ConfigManager, device_id: Option<&str
         anyhow::bail!("could not determine org id");
     }
     println!("Posture attestation: device {device_id} org {org_id}");
-    let via = open_cisco_zta::dataplane::posture_report::run_once(
-        dir,
-        &org_id,
-        Some(&device_id),
-        Some(duo_device_id.as_str()).filter(|s| !s.is_empty()),
-    )
-    .await?;
+
+    let attestation = open_cisco_zta::dataplane::posture_report::Attestation {
+        identity: open_cisco_zta::dataplane::posture_payload::ReportingIdentity {
+            org_id: org_id.trim().parse().unwrap_or(0),
+            user_id: user_id.trim().parse().unwrap_or(0),
+            duo_device_id: duo_device_id.clone(),
+            ztna_device_id: device_id.clone(),
+        },
+        ztna_device_key_id: device_id.clone(),
+    };
+    let via = open_cisco_zta::dataplane::posture_report::run_once(dir, &attestation).await?;
     println!("  Accepted (200) via {via}");
     Ok(())
 }

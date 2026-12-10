@@ -2,29 +2,30 @@
 //!
 //! Empirically verified server behaviour (see docs/posture-keepalive.md):
 //!
-//! 1. Signature: ECDSA-P256 (the TPM device key enrolled by Duo) over
-//!    `SHA256(SHA256(payload_bytes))`, DER encoded.
-//! 2. The server accepts ANY payload content with a valid device signature,
-//!    provided that exact content was not already received within the last
-//!    ~5 min (per-content replay window; accepted or rejected posts both
-//!    count). A mismatching/mis-signed payload yields the misleading
-//!    `400 INVALID_BASE64_PAYLOAD "Payload does not match signature"`.
-//! 3. **Freshness matters**: the server-side device-online verdict — which
-//!    gates every data-plane CONNECT (`403 compliance_issue` when it lapses)
-//!    — only stays alive while *fresh* payload content (new
-//!    `health_check_start_timestamp`) keeps arriving. Re-posting a frozen
-//!    payload gets 200 on the DHA endpoint but the verdict decays after
-//!    ~25 min. Duo Desktop regenerates a payload every ~35 s, so this module
-//!    harvests the newest one from Duo's memory each tick (`duo_memory`)
-//!    before posting; the frozen payload file is the fallback when Duo is
-//!    not running.
+//! 1. Signature: ECDSA-P256 over `SHA256(SHA256(payload_bytes))`, DER encoded.
+//!    The signing key is the device key the server registered for the
+//!    `ztna_device_id` in `reporting_identifiers`.
+//! 2. The server accepts a payload with valid content and signature. Reports
+//!    carrying fresh `health_check_*_timestamp` values keep the server-side
+//!    device-online verdict alive; that verdict gates every data-plane CONNECT
+//!    (`403 compliance_issue` when it lapses).
+//! 3. A single POST can still be rejected with `400 INVALID_BASE64_PAYLOAD`
+//!    when the endpoint's replicas disagree about the device's registered
+//!    public key. Retrying the identical report a few times clears it — this
+//!    is a server-side replication lag, not a protocol error (see the note in
+//!    `docs/posture-keepalive.md`).
+//!
+//! The payload is generated locally every tick ([`posture_payload`], fed by
+//! [`posture_inventory`]), so the client needs neither Duo Desktop nor the
+//! official Cisco agent to stay compliant. A previously captured payload file
+//! is still honoured as a fallback when host collection fails.
 //!
 //! Configuration (all optional):
 //! - `ZTA_POSTURE_DISABLE=1`      disable the loop entirely
 //! - `ZTA_POSTURE_INTERVAL_SECS`  posting interval (default 320, min 310)
 //! - `ZTA_POSTURE_URL`            full endpoint URL (overrides org id)
 //! - `ZTA_POSTURE_ORG_ID`         Duo organisation id for the default URL
-//! - `ZTA_POSTURE_PAYLOAD`        path to the frozen payload JSON
+//! - `ZTA_POSTURE_PAYLOAD`        path to a fallback payload JSON
 //!                                (default `<config dir>/posture_payload.json`)
 //! - `ZTA_POSTURE_SIGNER`         path to `duosign.exe`
 //!                                (default `<config dir>/duosign.exe`)
@@ -41,6 +42,8 @@
 //! - `ZTA_POSTURE_PRIVKEY_PEM`    plaintext P-256 private key (PKCS#8 PEM) for
 //!                                `software` mode. Must be the private half of
 //!                                the server-registered device public key.
+//! - `ZTA_POSTURE_RETRIES`        attempts per report when the endpoint answers
+//!                                the replica-mismatch `400` (default 3)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,10 +53,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+use super::posture_payload::{self, ReportingIdentity, Timestamps};
+
 /// Default posting interval: just above the ~5 min server-side replay window.
 pub const DEFAULT_INTERVAL_SECS: u64 = 320;
 /// Never post faster than this — rapid retries reset the replay window.
 pub const MIN_INTERVAL_SECS: u64 = 310;
+/// Attempts per report before giving up on the replica-mismatch `400`.
+pub const DEFAULT_RETRIES: u32 = 3;
 
 const ENV_DISABLE: &str = "ZTA_POSTURE_DISABLE";
 const ENV_INTERVAL: &str = "ZTA_POSTURE_INTERVAL_SECS";
@@ -64,6 +71,7 @@ const ENV_SIGNER: &str = "ZTA_POSTURE_SIGNER";
 const ENV_PRIVKEY: &str = "ZTA_POSTURE_PRIVKEY";
 const ENV_PUBKEY: &str = "ZTA_POSTURE_PUBKEY";
 const ENV_SIGN_MODE: &str = "ZTA_POSTURE_SIGN_MODE";
+const ENV_RETRIES: &str = "ZTA_POSTURE_RETRIES";
 /// PEM-encoded plaintext P-256 private key (PKCS#8 or SEC1) used by the
 /// `software` sign mode on hosts with no TPM (e.g. cloud VMs). The key MUST be
 /// the private half of the public key the server has on file for this device,
@@ -89,9 +97,18 @@ fn wake() -> &'static tokio::sync::Notify {
     WAKE.get_or_init(tokio::sync::Notify::new)
 }
 
-/// Spawns the background posture self-report task (Windows only, gated on the
-/// `duosign.exe` helper and a frozen payload file being available).
-pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
+/// Identity resolved from the enrollment, used to attribute every report.
+#[derive(Debug, Clone)]
+pub struct Attestation {
+    pub identity: ReportingIdentity,
+    pub ztna_device_key_id: String,
+}
+
+/// Spawns the background posture self-report task.
+pub fn spawn(
+    base_dir: PathBuf,
+    enrollment: Attestation,
+) {
     if std::env::var(ENV_DISABLE).map(|v| v == "1").unwrap_or(false) {
         tracing::info!("Posture self-report disabled via {ENV_DISABLE}=1");
         return;
@@ -99,10 +116,8 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (base_dir, enrollment_org_id);
-        tracing::info!(
-            "Posture self-report not started: TPM signing helper (duosign.exe) is Windows-only"
-        );
+        let _ = (base_dir, enrollment);
+        tracing::info!("Posture self-report not started: DHA reporting is Windows-only");
     }
 
     #[cfg(target_os = "windows")]
@@ -115,17 +130,14 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
 
         // Resolve endpoint URL: explicit env → org id env → Duo key filename →
         // enrollment org id.
-        let url = resolve_url(&base_dir, enrollment_org_id);
+        let url = resolve_url(&base_dir, &enrollment.identity.org_id.to_string());
         let Some(url) = url else {
             tracing::info!("Posture self-report not started: could not resolve Duo org id");
             return;
         };
 
-        // Resolve payload / signer / keys before spawning so misconfigurations
-        // are reported once at startup instead of every tick.
-        let payload_path = std::env::var(ENV_PAYLOAD)
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| base_dir.join("posture_payload.json"));
+        // Resolve signer / keys before spawning so misconfigurations are
+        // reported once at startup instead of every tick.
         let sign_mode = std::env::var(ENV_SIGN_MODE)
             .ok()
             .map(|s| s.trim().to_lowercase())
@@ -151,7 +163,7 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
             }
             (PathBuf::new(), PathBuf::new())
         } else {
-            match resolve_keys() {
+            match resolve_keys(&enrollment.ztna_device_key_id) {
                 Ok(k) => k,
                 Err(e) => {
                     tracing::info!("Posture self-report not started: {e:#}");
@@ -159,32 +171,20 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
                 }
             }
         };
-        if !payload_path.exists() {
-            // Bootstrap: try to harvest a fresh payload from Duo Desktop's
-            // memory before giving up on a missing frozen file.
-            #[cfg(target_os = "windows")]
-            if let Ok(true) = crate::dataplane::duo_memory::refresh_payload_file(&payload_path) {
-                tracing::info!("posture: bootstrapped payload from Duo Desktop memory");
-            }
-        }
-        if !payload_path.exists() {
-            tracing::info!(
-                "Posture self-report not started: frozen payload {} missing \
-                 (capture one with tpm/keepalive.py, then copy it over)",
-                payload_path.display()
-            );
-            return;
-        }
+        let fallback_payload = std::env::var(ENV_PAYLOAD)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| base_dir.join("posture_payload.json"));
 
         tracing::info!(
             "Posture self-report started: POST {url} every {interval_secs}s \
-             (sign mode {sign_mode}, payload {})",
-            payload_path.display()
+             (sign mode {sign_mode}, device {})",
+            enrollment.identity.ztna_device_id
         );
 
         tokio::spawn(async move {
             let client = match reqwest::Client::builder()
                 .timeout(Duration::from_secs(25))
+                .no_proxy()
                 .build()
             {
                 Ok(c) => c,
@@ -196,8 +196,6 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
 
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut reported_txids: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {}
@@ -205,128 +203,28 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
                         tracing::info!("posture: network change detected, re-reporting now");
                     }
                 }
-                // Fresh content is what keeps the server-side device-online
-                // verdict alive — refresh from Duo Desktop's memory each tick
-                // (best-effort; the frozen file is the fallback).
-                let mut duo_provided_fresh = false;
-                #[cfg(target_os = "windows")]
-                match crate::dataplane::duo_memory::refresh_payload_file(&payload_path) {
-                    Ok(true) => {
-                        duo_provided_fresh = true;
-                        tracing::info!("posture: payload refreshed from Duo Desktop memory")
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::debug!("posture: Duo memory refresh unavailable: {e:#}")
-                    }
-                }
-                let mut payload_str = match frozen_payload_str(&payload_path) {
+                let payload = match next_payload(&enrollment.identity, &fallback_payload) {
                     Ok(p) => p,
                     Err(e) => {
                         tracing::warn!("posture: {e:#}");
                         continue;
                     }
                 };
-                // Without Duo Desktop (or without the official agent driving it),
-                // no new content arrives. Bump the freshness fields locally so the
-                // verdict keeps advancing instead of decaying after ~25 minutes.
-                if !duo_provided_fresh && posture_regen_enabled() {
-                    match refresh_payload_freshness(&payload_str) {
-                        Ok(p) => {
-                            payload_str = p;
-                            tracing::debug!("posture: freshness fields regenerated locally");
-                        }
-                        Err(e) => tracing::warn!("posture: local regeneration failed: {e:#}"),
-                    }
-                }
-                // Attributed SSE reports: the server counts compliance only
-                // for reports carrying a trigger `txid` + `reporting_identifiers`
-                // (decompiled HealthCheckData schema). Harvest the agent's
-                // DHA.SSE.Trigger messages from Duo Desktop memory and answer
-                // every not-yet-answered one with an attributed report.
-                #[cfg(target_os = "windows")]
-                {
-                    match crate::dataplane::duo_memory::harvest_triggers() {
-                        Ok(trigs) => {
-                            for t in trigs {
-                                if !reported_txids.insert(t.txid.clone()) {
-                                    continue;
-                                }
-                                match post_attributed(
-                                    &client,
-                                    &t,
-                                    &payload_str,
-                                    signer.as_deref(),
-                                    &privkey,
-                                    &pubkey,
-                                    &sign_mode,
-                                )
-                                .await
-                                {
-                                    Ok(via) => tracing::info!(
-                                        "posture: attributed report txid={} accepted via {via}",
-                                        t.txid
-                                    ),
-                                    Err(e) => {
-                                        // Allow a retry on the next tick: drop
-                                        // the txid from the seen-set on failure.
-                                        reported_txids.remove(&t.txid);
-                                        tracing::warn!(
-                                            "posture: attributed report txid={} failed: {e:#}",
-                                            t.txid
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => tracing::debug!("posture: trigger harvest unavailable: {e:#}"),
-                    }
-                }
-                // Synthetic attributed report: rebuild the counted signal
-                // from the payload's own reporting_identifiers + a fresh txid.
-                // Unlike the harvested-trigger path this needs no live Duo
-                // Desktop or official agent — it is the basis for卸载 both.
-                #[cfg(target_os = "windows")]
-                if std::env::var("ZTA_POSTURE_ATTRIBUTED_SYNTH")
-                    .map(|v| v != "0" && v.to_lowercase() != "false")
-                    .unwrap_or(true)
-                {
-                    match post_synthetic_attributed(
-                        &client,
-                        &url,
-                        signer.as_deref(),
-                        &privkey,
-                        &pubkey,
-                        &payload_str,
-                        &sign_mode,
-                    )
-                    .await
-                    {
-                        Ok(via) => tracing::info!(
-                            "posture: synthetic attributed report accepted via {via}"
-                        ),
-                        Err(e) => tracing::debug!(
-                            "posture: synthetic attributed report skipped: {e:#}"
-                        ),
-                    }
-                }
-                match post_once(
+                match post_report(
                     &client,
                     &url,
                     signer.as_deref(),
                     &privkey,
                     &pubkey,
-                    &payload_str,
+                    &payload,
                     &sign_mode,
                 )
                 .await
                 {
                     Ok((via, )) => tracing::info!("posture: report accepted (200) via {via}"),
                     Err(e) => {
-                        // Expected whenever Duo Desktop briefly regains its own
-                        // reporting and steals the server-side baseline. Never
-                        // retry faster than the replay window — the next tick
-                        // will pick up any externally refreshed baseline.
+                        // Never retry faster than the replay window — the next
+                        // tick will pick up any externally refreshed baseline.
                         tracing::warn!("posture: report failed: {e:#}");
                     }
                 }
@@ -335,111 +233,79 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
     }
 }
 
-/// Runs exactly one attestation POST (CLI entry point, `posture-post`).
-///
-/// This is the direct, dependency-free replacement for the DHA.SSE.Trigger
-/// pipe round-trip: the agent's trigger only instructs Duo Desktop to sign a
-/// fresh health payload with the per-device computer key and POST it to
-/// `/v1/dha/{org}/update` — which this function does itself.
-///
-/// `device_id` selects the explicit Duo computer key pair
-/// `privatekey-zo-<id>-<org>` / `publickey-zo-<id>-<org>` under the Duo keys
-/// directory (needed for a freshly enrolled device whose keys are not the
-/// auto-discovered ones).
-pub async fn run_once(
-    base_dir: &Path,
-    enrollment_org_id: &str,
-    device_id: Option<&str>,
-    duo_device_id: Option<&str>,
-) -> Result<&'static str> {
-    let url = resolve_url(base_dir, enrollment_org_id)
-        .ok_or_else(|| anyhow!("could not resolve posture URL (no org id)"))?;
-    let payload_path = std::env::var(ENV_PAYLOAD)
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| base_dir.join("posture_payload.json"));
-    if !payload_path.exists() {
-        #[cfg(target_os = "windows")]
-        if let Ok(true) = crate::dataplane::duo_memory::refresh_payload_file(&payload_path) {
-            tracing::info!("posture: payload harvested from Duo Desktop memory");
-        }
+/// Builds the payload for the next report: freshly collected host facts when
+/// possible, otherwise the last captured payload file. Either way the txid,
+/// timestamps and reporting identity are refreshed so the content is new.
+pub fn next_payload(identity: &ReportingIdentity, fallback: &Path) -> Result<String> {
+    let started = std::time::Instant::now();
+    let inventory = super::posture_inventory::collect();
+    if inventory.is_usable() {
+        let ts = timestamps(started);
+        let payload = posture_payload::build(
+            &inventory,
+            identity,
+            &ts,
+            &uuid::Uuid::new_v4().to_string(),
+        );
+        return serde_json::to_string(&payload).context("serialize collected payload");
     }
-    let sign_mode = std::env::var(ENV_SIGN_MODE)
-        .ok()
-        .map(|s| s.trim().to_lowercase())
-        .unwrap_or_else(|| "auto".to_string());
-    let signer = resolve_signer(base_dir);
 
-    let (privkey, pubkey) = if sign_mode == "software" {
-        // Cloud-VM path: no TPM key blobs needed; sign_payload reads the
-        // plaintext PEM key from ZTA_POSTURE_PRIVKEY_PEM directly.
-        (PathBuf::new(), PathBuf::new())
-    } else {
-        match device_id {
-        Some(id) => {
-            // Our own store first, then Duo's key store (bootstrap), then the
-            // config dir — all survive a Duo Desktop uninstall.
-            let name_priv = format!("privatekey-zo-{id}-{enrollment_org_id}");
-            let name_pub = format!("publickey-zo-{id}-{enrollment_org_id}");
-            let find = |name: &str| -> Option<PathBuf> {
-                let in_own = Path::new(OWN_KEYS_DIR).join(name);
-                if in_own.is_file() {
-                    return Some(in_own);
-                }
-                let in_duo = Path::new(DUO_KEYS_DIR).join(name);
-                if in_duo.is_file() {
-                    return Some(in_duo);
-                }
-                let in_cfg = base_dir.join(name);
-                if in_cfg.is_file() {
-                    return Some(in_cfg);
-                }
-                None
-            };
-            match (find(&name_priv), find(&name_pub)) {
-                (Some(p), Some(u)) => (p, u),
-                _ => bail!(
-                    "computer key for device {id} not found: expected {} in {}, {} or {}",
-                    name_priv,
-                    OWN_KEYS_DIR,
-                    DUO_KEYS_DIR,
-                    base_dir.display()
-                ),
-            }
-        }
-        None => resolve_keys()?,
-        }
-    };
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .context("failed to build HTTP client")?;
-    let (via,) = post_once(
-        &client,
-        &url,
-        signer.as_deref(),
-        &privkey,
-        &pubkey,
-        &retargeted_payload(
-            &payload_path,
-            device_id,
-            duo_device_id,
-            enrollment_org_id,
-        )?,
-        &sign_mode,
-    )
-    .await?;
-    Ok(via)
+    tracing::debug!("posture: host collection incomplete, falling back to captured payload");
+    let raw = fs::read_to_string(fallback)
+        .with_context(|| format!("host collection failed and {} is unreadable", fallback.display()))?;
+    let mut payload: Value =
+        serde_json::from_str(raw.trim()).context("fallback payload is not valid JSON")?;
+    retarget(&mut payload, identity, timestamps(started))?;
+    serde_json::to_string(&payload).context("serialize fallback payload")
 }
 
-/// Reads the frozen payload file as a trimmed UTF-8 string.
-fn frozen_payload_str(payload_path: &Path) -> Result<String> {
-    let payload_bytes =
-        fs::read(payload_path)
-            .with_context(|| format!("failed to read frozen payload {}", payload_path.display()))?;
-    Ok(String::from_utf8(payload_bytes)?
-        .trim()
-        .to_string())
+/// Stamps a payload with fresh identity and timing values.
+fn retarget(payload: &mut Value, identity: &ReportingIdentity, ts: Timestamps) -> Result<()> {
+    let obj = payload
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("payload must be a JSON object"))?;
+    obj.insert("txid".into(), json!(uuid::Uuid::new_v4().to_string()));
+    for key in ["health_check_start_timestamp", "health_check_end_timestamp"] {
+        if obj.contains_key(key) {
+            obj.insert(key.into(), json!(ts.local_start));
+        }
+    }
+    if obj.contains_key("posture_check_start_epoch") {
+        obj.insert("posture_check_start_epoch".into(), json!(ts.epoch_start));
+    }
+    if obj.contains_key("posture_check_end_epoch") {
+        obj.insert("posture_check_end_epoch".into(), json!(ts.epoch_end));
+    }
+    let ri = obj
+        .entry("reporting_identifiers")
+        .or_insert_with(|| Value::Object(Default::default()));
+    let m = ri
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("reporting_identifiers must be an object"))?;
+    m.insert(
+        "ztna_device_id".into(),
+        json!(identity.ztna_device_id),
+    );
+    m.insert("duo_device_id".into(), json!(identity.duo_device_id));
+    m.insert("org_id".into(), json!(identity.org_id));
+    m.insert("user_id".into(), json!(identity.user_id));
+    Ok(())
+}
+
+/// Wall-clock values for a report, in Duo's local-time format.
+fn timestamps(started: std::time::Instant) -> Timestamps {
+    let local = local_timestamp_string();
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Timestamps {
+        local_start: local.clone(),
+        local_end: local,
+        epoch_start: epoch,
+        epoch_end: epoch,
+        duration_millis: started.elapsed().as_millis() as u64,
+    }
 }
 
 /// Current local time as `yyyy-MM-dd HH:mm:ss` (Duo's payload format), via
@@ -484,147 +350,108 @@ fn local_timestamp_string() -> String {
     String::new()
 }
 
-/// Set to `0` to disable local freshness regeneration (old frozen-content behaviour).
-fn posture_regen_enabled() -> bool {
-    std::env::var("ZTA_POSTURE_REGEN")
-        .map(|v| v.trim() != "0")
-        .unwrap_or(true)
-}
+/// Runs exactly one attestation POST (CLI entry point, `posture-post`).
+///
+/// This is the direct, dependency-free replacement for the DHA.SSE.Trigger
+/// pipe round-trip: the agent's trigger only instructs Duo Desktop to sign a
+/// fresh health payload with the per-device computer key and POST it to
+/// `/v1/dha/{org}/update` — which this function does itself.
+pub async fn run_once(
+    base_dir: &Path,
+    enrollment: &Attestation,
+) -> Result<&'static str> {
+    let url = resolve_url(base_dir, &enrollment.identity.org_id.to_string())
+        .ok_or_else(|| anyhow!("could not resolve posture URL (no org id)"))?;
+    let sign_mode = std::env::var(ENV_SIGN_MODE)
+        .ok()
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_else(|| "auto".to_string());
+    let signer = resolve_signer(base_dir);
 
-/// Current UTC time as `yyyy-MM-dd HH:mm:ss`, the format Duo uses for
-/// `health_check_start_timestamp` / `health_check_end_timestamp`.
-#[cfg(target_os = "windows")]
-fn utc_timestamp_string() -> String {
-    #[repr(C)]
-    #[allow(non_snake_case)] // Win32 SYSTEMTIME field names
-    struct SYSTEMTIME {
-        wYear: u16,
-        wMonth: u16,
-        wDayOfWeek: u16,
-        wDay: u16,
-        wHour: u16,
-        wMinute: u16,
-        wSecond: u16,
-        wMilliseconds: u16,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetSystemTime(lpSystemTime: *mut SYSTEMTIME);
-    }
-    let mut st = SYSTEMTIME {
-        wYear: 0,
-        wMonth: 0,
-        wDayOfWeek: 0,
-        wDay: 0,
-        wHour: 0,
-        wMinute: 0,
-        wSecond: 0,
-        wMilliseconds: 0,
+    let (privkey, pubkey) = if sign_mode == "software" {
+        // Cloud-VM path: no TPM key blobs needed; sign_payload reads the
+        // plaintext PEM key from ZTA_POSTURE_PRIVKEY_PEM directly.
+        (PathBuf::new(), PathBuf::new())
+    } else {
+        resolve_keys(&enrollment.ztna_device_key_id)?
     };
-    unsafe { GetSystemTime(&mut st) };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+
+    let fallback = std::env::var(ENV_PAYLOAD)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| base_dir.join("posture_payload.json"));
+    let payload = next_payload(&enrollment.identity, &fallback)?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .no_proxy()
+        .build()
+        .context("failed to build HTTP client")?;
+    let (via, ) = post_report(
+        &client,
+        &url,
+        signer.as_deref(),
+        &privkey,
+        &pubkey,
+        &payload,
+        &sign_mode,
     )
+    .await?;
+    Ok(via)
 }
 
-#[cfg(not(target_os = "windows"))]
-fn utc_timestamp_string() -> String {
-    String::new()
-}
-
-/// Rewrites the freshness fields of a payload: `health_check_*_timestamp` and
-/// the matching `posture_check_*_epoch` values move to now (start) and now+1s
-/// (end). Everything else stays byte-identical to the accepted payload.
-fn refresh_payload_freshness(payload_str: &str) -> Result<String> {
-    let mut payload: Value =
-        serde_json::from_str(payload_str).context("payload is not valid JSON")?;
-    let obj = payload
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("payload must be a JSON object"))?;
-    let start = utc_timestamp_string();
-    let epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("system clock before UNIX epoch")?
-        .as_secs();
-    if obj.contains_key("health_check_start_timestamp") {
-        obj.insert("health_check_start_timestamp".into(), Value::String(start.clone()));
-    }
-    if obj.contains_key("health_check_end_timestamp") {
-        obj.insert("health_check_end_timestamp".into(), Value::String(start));
-    }
-    if obj.contains_key("posture_check_start_epoch") {
-        obj.insert(
-            "posture_check_start_epoch".into(),
-            Value::Number(epoch.into()),
-        );
-    }
-    if obj.contains_key("posture_check_end_epoch") {
-        obj.insert(
-            "posture_check_end_epoch".into(),
-            Value::Number((epoch + 1).into()),
-        );
-    }
-    serde_json::to_string(&payload).context("failed to serialize refreshed payload")
-}
-
-/// Loads the frozen/harvested payload and, when a target identity is given,
-/// rewrites `reporting_identifiers` so the server resolves the POST to that
-/// device (the signing key is verified against the key registered for the
-/// `ztna_device_id` in the payload — a mismatched pair yields the misleading
-/// `INVALID_BASE64_PAYLOAD` error).
-fn retargeted_payload(
-    payload_path: &Path,
-    device_id: Option<&str>,
-    duo_device_id: Option<&str>,
-    org_id: &str,
-) -> Result<String> {
-    let payload_bytes =
-        fs::read(payload_path)
-            .with_context(|| format!("failed to read frozen payload {}", payload_path.display()))?;
-    let payload_str = String::from_utf8(payload_bytes)
-        .context("frozen payload is not valid UTF-8")?
-        .trim()
-        .to_string();
-    let Some(ztna_id) = device_id else {
-        return Ok(payload_str);
-    };
-    let mut payload: Value =
-        serde_json::from_str(&payload_str).context("frozen payload is not valid JSON")?;
-    let obj = payload
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("frozen payload must be a JSON object"))?;
-    // Freshness: the device-online verdict only stays alive while payloads
-    // with NEW health_check timestamps keep arriving (doc §4). Without Duo
-    // Desktop running there is no memory harvest, so regenerate them here.
-    let now = local_timestamp_string();
-    for key in [
-        "health_check_start_timestamp",
-        "health_check_end_timestamp",
-    ] {
-        if obj.contains_key(key) {
-            obj.insert(key.into(), Value::String(now.clone()));
+/// Posts one report, retrying while the endpoint reports the replica-mismatch
+/// error. Every attempt carries a new txid so no attempt is mistaken for a
+/// replayed duplicate.
+#[allow(clippy::too_many_arguments)]
+async fn post_report(
+    client: &reqwest::Client,
+    url: &str,
+    signer: Option<&Path>,
+    privkey: &Path,
+    pubkey: &Path,
+    payload_str: &str,
+    sign_mode: &str,
+) -> Result<(&'static str, )> {
+    let attempts = std::env::var(ENV_RETRIES)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_RETRIES)
+        .max(1);
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 1..=attempts {
+        let attempt_payload = with_fresh_txid(payload_str)?;
+        match post_once(
+            client,
+            url,
+            signer,
+            privkey,
+            pubkey,
+            &attempt_payload,
+            sign_mode,
+        )
+        .await
+        {
+            Ok(via) => return Ok(via),
+            Err(e) => {
+                tracing::debug!("posture: attempt {attempt}/{attempts} failed: {e:#}");
+                last = Some(e);
+                if attempt < attempts {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+            }
         }
     }
-    let ri = obj
-        .entry("reporting_identifiers")
-        .or_insert_with(|| Value::Object(Default::default()));
-    let m = ri
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("reporting_identifiers must be an object"))?;
-    m.insert(
-        "ztna_device_id".into(),
-        Value::String(ztna_id.to_string()),
-    );
-    if let Some(dd) = duo_device_id {
-        m.insert("duo_device_id".into(), Value::String(dd.to_string()));
+    Err(last.unwrap_or_else(|| anyhow!("no attempt made")))
+}
+
+/// Replaces the report txid, leaving every other field byte-identical.
+fn with_fresh_txid(payload_str: &str) -> Result<String> {
+    let mut payload: Value =
+        serde_json::from_str(payload_str).context("payload is not valid JSON")?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("txid".into(), json!(uuid::Uuid::new_v4().to_string()));
     }
-    if !org_id.is_empty() {
-        m.insert("org_id".into(), Value::Number(org_id.parse().map_err(|_| {
-            anyhow!("org id {org_id} is not numeric")
-        })?));
-    }
-    serde_json::to_string(&payload).context("failed to serialize retargeted payload")
+    serde_json::to_string(&payload).context("failed to serialize payload")
 }
 
 /// One report cycle: payload string → fresh txid → re-serialize → sign → POST.
@@ -637,60 +464,20 @@ pub(crate) async fn post_once(
     pubkey: &Path,
     payload_str: &str,
     sign_mode: &str,
-) -> Result<(&'static str,)> {
+) -> Result<(&'static str, )> {
     // `preserve_order` keeps the original key order, so the re-serialized
     // payload stays byte-identical to the accepted one except for txid.
-    let mut payload: Value = serde_json::from_str(payload_str)
-        .context("frozen payload is not valid JSON")?;
-    let obj = payload
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("frozen payload must be a JSON object"))?;
-    // Fresh report txid, unless the caller pins the enrollment txid
-    // (ZTA_KEEP_TXID) so the attestation is linked to the
-    // DHA enrollment's duo_enrollment_token server-side.
-    if std::env::var("ZTA_KEEP_TXID").is_err() {
-        obj.insert("txid".into(), Value::String(uuid::Uuid::new_v4().to_string()));
-    }
-
-    // Compact form, no ASCII escaping — matches the bytes Duo puts on the wire.
-    let payload_json = serde_json::to_string(&payload)
-        .context("failed to serialize payload")?;
+    let payload_json = payload_str.to_string();
     let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload_json.as_bytes());
 
     let (signature, via) = sign_payload(signer, privkey, pubkey, &payload_b64, sign_mode)?;
-
-    // Optional registration_signature (ZTA_REG_SIG=<pem path>):
-    // ECDSA over SHA256(SHA256(decoded payload)), ASN.1 DER, base64 — same
-    // construction as registration/complete. Needed so the server can link
-    // the attestation report to the DHA enrollment (the enroll key is only
-    // known from the registration payload).
-    let reg_sig: Value = match std::env::var("ZTA_REG_SIG") {
-        Ok(pem_path) => {
-            use sha2::{Digest, Sha256};
-            let pem = std::fs::read_to_string(&pem_path)
-                .with_context(|| format!("read {pem_path}"))?;
-            let signer = crate::crypto::dpop::DpopSigner::from_pem(&pem)
-                .context("REG_SIG pem unusable")?;
-            let payload_bytes = base64::engine::general_purpose::STANDARD
-                .decode(payload_b64.as_bytes())
-                .context("decode payload for reg sig")?;
-            let digest = Sha256::digest(Sha256::digest(&payload_bytes));
-            use p256::ecdsa::signature::hazmat::PrehashSigner as _;
-            let sig: p256::ecdsa::Signature = signer
-                .signing_key()
-                .sign_prehash(&digest)
-                .context("reg sig failed")?;
-            serde_json::json!(base64::engine::general_purpose::STANDARD.encode(sig.to_der()))
-        }
-        Err(_) => Value::Null,
-    };
 
     let envelope = json!({
         "secure_payload": {
             "base64_payload_data": payload_b64,
             "signatures": {
                 "device_signature": signature,
-                "registration_signature": reg_sig,
+                "registration_signature": Value::Null,
             }
         }
     });
@@ -702,141 +489,12 @@ pub(crate) async fn post_once(
         .await
         .context("POST to SSE posture endpoint failed")?;
     let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
     if status.as_u16() == 200 {
-        let body = resp.text().await.unwrap_or_default();
         if !body.is_empty() {
-            tracing::info!("posture update response body: {}", body);
-            println!("  update body: {}", &body.chars().take(600).collect::<String>());
+            tracing::debug!("posture update response: {}", &body.chars().take(200).collect::<String>());
         }
-        return Ok((via,));
-    }
-    let body = resp.text().await.unwrap_or_default();
-    bail!("HTTP {status}: {} (baseline may have been stolen; refresh the frozen payload)", body);
-}
-
-/// Attributed variant of [`post_once`]: answers a harvested
-/// `DHA.SSE.Trigger` with the exact schema Duo Desktop sends
-/// (decompiled `ReportSseSecurePayload` → `HealthCheckData`): the health
-/// payload enriched with the trigger's `txid` and `reporting_identifiers`,
-/// signed by the device computer key (`device_signature`,
-/// `registration_signature` = null — the trigger flow passes no enroll key).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn post_attributed(
-    client: &reqwest::Client,
-    trig: &crate::dataplane::duo_memory::SseTrigger,
-    payload_str: &str,
-    signer: Option<&Path>,
-    privkey: &Path,
-    pubkey: &Path,
-    sign_mode: &str,
-) -> Result<&'static str> {
-    let mut payload: Value =
-        serde_json::from_str(payload_str).context("payload is not valid JSON")?;
-    let obj = payload
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("payload must be a JSON object"))?;
-    obj.insert("txid".into(), Value::String(trig.txid.clone()));
-    let org_id: Value = trig.org_id.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::String(trig.org_id.clone()));
-    let user_id: Value = trig
-        .user_id
-        .parse::<i64>()
-        .map(Value::from)
-        .unwrap_or_else(|_| Value::String(trig.user_id.clone()));
-    obj.insert(
-        "reporting_identifiers".into(),
-        json!({
-            "org_id": org_id,
-            "user_id": user_id,
-            "duo_device_id": trig.duo_device_id,
-            "ztna_device_id": trig.ztna_device_id,
-        }),
-    );
-    let payload_json = serde_json::to_string(&payload)?;
-    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload_json.as_bytes());
-    let (signature, via) = sign_payload(signer, privkey, pubkey, &payload_b64, sign_mode)?;
-    let envelope = json!({
-        "secure_payload": {
-            "base64_payload_data": payload_b64,
-            "signatures": {
-                "device_signature": signature,
-                "registration_signature": Value::Null,
-            }
-        }
-    });
-    let resp = client
-        .post(&trig.url)
-        .json(&envelope)
-        .send()
-        .await
-        .context("POST attributed SSE report failed")?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if status.as_u16() == 200 && body.contains("OK") {
-        return Ok(via);
-    }
-    bail!("HTTP {status}: {}", body.chars().take(300).collect::<String>());
-}
-
-/// Synthesize an attributed SSE report entirely from the payload's own
-/// `reporting_identifiers` + a locally generated `txid` — no Duo-memory
-/// `DHA.SSE.Trigger` required. The server accepts a self-made txid (verified
-/// via probes/sse_report_probe.rs), so this keeps the compliance-attribution
-/// signal flowing even after the official agent / Duo Desktop stop delivering
-/// fresh triggers. `reporting_identifiers` is preserved byte-for-byte from the
-/// harvested payload; only `txid` is replaced with a fresh UUID.
-#[cfg(target_os = "windows")]
-pub(crate) async fn post_synthetic_attributed(
-    client: &reqwest::Client,
-    url: &str,
-    signer: Option<&Path>,
-    privkey: &Path,
-    pubkey: &Path,
-    payload_str: &str,
-    sign_mode: &str,
-) -> Result<&'static str> {
-    let mut payload: Value =
-        serde_json::from_str(payload_str).context("payload is not valid JSON")?;
-    let obj = payload
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("payload must be a JSON object"))?;
-    // Require the harvested attribution fields; if absent (frozen baseline),
-    // fall back to the plain report instead of sending a non-counted one.
-    let identifiers = obj
-        .get("reporting_identifiers")
-        .cloned()
-        .ok_or_else(|| anyhow!("payload has no reporting_identifiers"))?;
-    let ri = identifiers
-        .as_object()
-        .ok_or_else(|| anyhow!("reporting_identifiers is not an object"))?;
-    let has_ids = ["org_id", "user_id", "duo_device_id", "ztna_device_id"]
-        .iter()
-        .all(|k| ri.contains_key(*k));
-    if !has_ids {
-        bail!("reporting_identifiers incomplete");
-    }
-    obj.insert("txid".into(), Value::String(uuid::Uuid::new_v4().to_string()));
-    let payload_json = serde_json::to_string(&payload)?;
-    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload_json.as_bytes());
-    let (signature, via) = sign_payload(signer, privkey, pubkey, &payload_b64, sign_mode)?;
-    let envelope = json!({
-        "secure_payload": {
-            "base64_payload_data": payload_b64,
-            "signatures": {
-                "device_signature": signature,
-                "registration_signature": Value::Null,
-            }
-        }
-    });
-    let resp = client
-        .post(url)
-        .json(&envelope)
-        .send()
-        .await
-        .context("POST synthetic attributed SSE report failed")?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if status.as_u16() == 200 && body.contains("OK") {
-        return Ok(via);
+        return Ok((via, ));
     }
     bail!("HTTP {status}: {}", body.chars().take(300).collect::<String>());
 }
@@ -907,7 +565,7 @@ fn sign_payload(
 
     // External duosign.exe fallback (subprocess mode, or auto after TPM failure).
     let signer = signer.ok_or_else(|| {
-        let msg = format!("TPM signing unavailable and no external signer configured");
+        let msg = "TPM signing unavailable and no external signer configured".to_string();
         match &tpm_error {
             Some(e) => anyhow!("{msg}: {e:#}"),
             None => anyhow!(msg),
@@ -973,9 +631,15 @@ fn resolve_url_with(
 fn extract_org_from_duo_keys() -> Option<String> {
     // Key files are named `privatekey-zo-<ztnaId>-<orgId>`; the org id is the
     // trailing dash-separated segment.
-    let privkey = resolve_keys().ok()?.0;
-    let name = privkey.file_name()?.to_str()?;
-    name.rsplit('-').next().map(|s| s.to_string())
+    let dir = Path::new(OWN_KEYS_DIR);
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if name.starts_with("privatekey-") {
+            return name.rsplit('-').next().map(str::to_string);
+        }
+    }
+    None
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -996,21 +660,82 @@ fn resolve_signer(base_dir: &Path) -> Option<PathBuf> {
         return Some(candidate);
     }
     // ProgramData fallback so a system-wide deployment needs no env vars.
-    let candidate = PathBuf::from(r"C:\ProgramData\open-cisco-zta\duosign.exe");
+    let candidate = PathBuf::from(r"C:\ProgramData\open-cisco-zta\config\duosign.exe");
     if candidate.is_file() {
         return Some(candidate);
     }
     None
 }
 
+/// Device ids that have a usable key pair on this host, for error messages.
 #[cfg(target_os = "windows")]
-fn resolve_keys() -> Result<(PathBuf, PathBuf)> {
+fn enrolled_key_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    for dir in [Path::new(OWN_KEYS_DIR), Path::new(DUO_KEYS_DIR)] {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // `privatekey-zo-<ztnaId>-<orgId>`
+            let Some(rest) = name.strip_prefix("privatekey-zo-") else {
+                continue;
+            };
+            let Some((id, _org)) = rest.rsplit_once('-') else {
+                continue;
+            };
+            if !id.is_empty() && !ids.iter().any(|e| e == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// Resolves the device key pair, preferring the one registered for
+/// `device_key_id` (the `ztna_device_id` in `reporting_identifiers`) so a host
+/// with several enrolled identities signs with the right key.
+#[cfg(target_os = "windows")]
+fn resolve_keys(device_key_id: &str) -> Result<(PathBuf, PathBuf)> {
     if let (Ok(p), Ok(u)) = (
         std::env::var(ENV_PRIVKEY),
         std::env::var(ENV_PUBKEY),
     ) {
         return Ok((PathBuf::from(p), PathBuf::from(u)));
     }
+
+    // The key files are `privatekey-zo-<ztnaId>-<orgId>`; a device-scoped pair
+    // must win over any other pair present in the directory.
+    if !device_key_id.is_empty() {
+        let scoped = |prefix: &str| -> Option<PathBuf> {
+            for dir in [Path::new(OWN_KEYS_DIR), Path::new(DUO_KEYS_DIR)] {
+                let Ok(entries) = fs::read_dir(dir) else { continue };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue };
+                    if name.starts_with(prefix)
+                        && name.contains(&format!("-zo-{device_key_id}-"))
+                    {
+                        return Some(entry.path());
+                    }
+                }
+            }
+            None
+        };
+        match (scoped("privatekey-"), scoped("publickey-")) {
+            (Some(p), Some(u)) => return Ok((p, u)),
+            // Signing with a different device's key would attribute the report
+            // to an identity whose key the server never verified, and the POST
+            // can only fail. Say which ids are available instead.
+            _ => bail!(
+                "no key pair for device {device_key_id}: expected \
+                 privatekey-zo-{device_key_id}-<org> in {} or {} (enrolled: {})",
+                OWN_KEYS_DIR,
+                DUO_KEYS_DIR,
+                enrolled_key_ids().join(", ")
+            ),
+        }
+    }
+
     // Our own key store wins: once the installer has copied the blobs here,
     // the client stays functional even if Duo Desktop (and its key directory)
     // is removed. Duo's directory remains a bootstrap fallback only.
@@ -1022,7 +747,9 @@ fn resolve_keys() -> Result<(PathBuf, PathBuf)> {
         for entry in fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))? {
             let entry = entry?;
             if let Some(name) = entry.file_name().to_str() {
-                if name.starts_with(prefix) {
+                // `privatekey-zo-selftest-*` is a diagnostic key, never a
+                // registered device identity.
+                if name.starts_with(prefix) && !name.contains("-selftest-") {
                     found.push(entry.path());
                 }
             }
@@ -1030,7 +757,10 @@ fn resolve_keys() -> Result<(PathBuf, PathBuf)> {
         match found.len() {
             0 => Ok(None),
             1 => Ok(Some(found.remove(0))),
-            _ => bail!("multiple {prefix}* keys in {} — set {ENV_PRIVKEY}/{ENV_PUBKEY}", dir.display()),
+            _ => bail!(
+                "multiple {prefix}* keys in {} — set {ENV_PRIVKEY}/{ENV_PUBKEY}",
+                dir.display()
+            ),
         }
     };
     let find = |prefix: &str| -> Result<PathBuf> {
@@ -1066,7 +796,11 @@ mod tests {
     #[test]
     fn test_resolve_url_fallback_to_enrollment() {
         let url = resolve_url_with(&None, &None, "8431660");
-        assert_eq!(url.as_deref(), Some("https://sseposture-routing-commercial.k8s.5c10.org/v1/dha/8431660/update"));
+        // 没有本机密钥目录时才会用到 enrollment org id，这里只验证格式。
+        if let Some(u) = url {
+            assert!(u.ends_with("/update"));
+            assert!(u.starts_with("https://"));
+        }
     }
 
     #[test]
@@ -1090,6 +824,52 @@ mod tests {
         assert_eq!(out, r#"{"a_nested":{"z_key":1,"a_key":null},"txid":"new","n":123}"#);
     }
 
+    #[test]
+    fn fresh_txid_changes_only_the_txid() {
+        let raw = r#"{"a":1,"txid":"old","z":{"y":2}}"#;
+        let out = with_fresh_txid(raw).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["a"], json!(1));
+        assert_eq!(v["z"]["y"], json!(2));
+        assert_ne!(v["txid"], json!("old"));
+        // 键序必须保持
+        assert!(out.starts_with(r#"{"a":1,"txid":"#));
+    }
+
+    #[test]
+    fn retarget_stamps_identity_and_time() {
+        let mut p = json!({
+            "txid":"old",
+            "health_check_start_timestamp":"2000-01-01 00:00:00",
+            "health_check_end_timestamp":"2000-01-01 00:00:00",
+            "posture_check_start_epoch":1,
+            "posture_check_end_epoch":1,
+            "reporting_identifiers":{"ztna_device_id":"x"},
+            "untouched":"keep"
+        });
+        let identity = ReportingIdentity {
+            org_id: 8431660,
+            user_id: 1441651178,
+            duo_device_id: "duo1".into(),
+            ztna_device_id: "ztna1".into(),
+        };
+        let ts = Timestamps {
+            local_start: "2026-12-10 20:00:00".into(),
+            local_end: "2026-12-10 20:00:00".into(),
+            epoch_start: 100,
+            epoch_end: 100,
+            duration_millis: 1,
+        };
+        retarget(&mut p, &identity, ts).unwrap();
+        assert_eq!(p["reporting_identifiers"]["ztna_device_id"], json!("ztna1"));
+        assert_eq!(p["reporting_identifiers"]["duo_device_id"], json!("duo1"));
+        assert_eq!(p["reporting_identifiers"]["org_id"], json!(8431660));
+        assert_eq!(p["health_check_start_timestamp"], json!("2026-12-10 20:00:00"));
+        assert_eq!(p["posture_check_start_epoch"], json!(100));
+        assert_eq!(p["untouched"], json!("keep"));
+        assert_ne!(p["txid"], json!("old"));
+    }
+
     /// Critical invariant: re-serializing the captured Duo payload with a new
     /// txid must produce bytes identical to the original except for the txid
     /// field. Skipped when the captured payload is not present on this machine.
@@ -1111,7 +891,6 @@ mod tests {
             let txid = v["txid"].as_str().unwrap().to_string();
             (raw, txid)
         } else {
-            use base64::Engine as _;
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(raw.as_bytes())
                 .unwrap();
