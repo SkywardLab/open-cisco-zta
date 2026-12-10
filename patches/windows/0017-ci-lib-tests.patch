@@ -1,0 +1,88 @@
+From e6a00a116384f864d98a63b3cfa4ee40b54b9967 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Wed, 9 Dec 2026 05:18:11 +0800
+Subject: [PATCH] ci: run cargo test --lib on every push and pull request
+
+release.yml only triggers on tags, so nothing ever executed `cargo test`.
+That is how the TPM template size assertion stayed red from the day it was
+written until 0014: the check compared the 24-byte TPMT_PUBLIC content
+against the 88-byte TPM2B_PUBLIC blob and no job noticed.
+
+The new workflow is deliberately narrow:
+
+  * --lib only. The tests under tests/ are probes that talk to real endpoints;
+    they are useful by hand but cannot be a regression gate.
+  * --locked so a Cargo.toml edit without a matching Cargo.lock fails here
+    instead of silently resolving different versions.
+  * vendored-openssl, required on Windows where there is no system OpenSSL,
+    and the same feature flag release.yml builds with.
+
+Runs on windows-latest to match the published artifact: the CNG/TPM code paths
+only exist under cfg(windows). Cache key is namespaced `cargo-test` so this
+workflow and release.yml do not evict each other's target directories.
+---
+ .github/workflows/test.yml | 55 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+ create mode 100644 .github/workflows/test.yml
+
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+new file mode 100644
+index 0000000..cd1ba0e
+--- /dev/null
++++ b/.github/workflows/test.yml
+@@ -0,0 +1,55 @@
++name: Unit Tests
++
++# Runs on every branch push and every pull request. The release workflow only
++# fires on tags, which is too late to catch a broken assertion: the TPM template
++# size check in 0014 had been failing since it was written simply because
++# nothing ever ran `cargo test`.
++
++on:
++  push:
++    branches: ['**']
++    tags: ['v*']
++  pull_request:
++
++permissions:
++  contents: read
++
++concurrency:
++  group: test-${{ github.ref }}
++  cancel-in-progress: true
++
++jobs:
++  lib-tests:
++    name: cargo test --lib
++    # windows-latest keeps the test environment identical to the published
++    # artifact: the CNG/TPM paths only compile under cfg(windows), and MSVC is
++    # the toolchain release.yml builds with.
++    runs-on: windows-latest
++    timeout-minutes: 30
++    steps:
++      - uses: actions/checkout@v5
++
++      - name: Install Rust toolchain
++        uses: dtolnay/rust-toolchain@stable
++
++      - name: Cache Cargo dependencies
++        uses: actions/cache@v5
++        with:
++          path: |
++            ~/.cargo/bin/
++            ~/.cargo/registry/index/
++            ~/.cargo/registry/cache/
++            ~/.cargo/git/db/
++            target/
++          # Separate key from release.yml so the two workflows do not evict
++          # each other's build artifacts.
++          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
++          restore-keys: |
++            ${{ runner.os }}-cargo-test-
++
++      # --lib only: the integration probes under tests/ talk to real endpoints
++      # and are not part of the regression gate.
++      # --locked fails the job if Cargo.lock drifted from Cargo.toml.
++      # vendored-openssl is required on Windows, where no system OpenSSL exists.
++      - name: Run library unit tests
++        run: cargo test --lib --locked --features vendored-openssl

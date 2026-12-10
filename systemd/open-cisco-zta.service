@@ -10,7 +10,7 @@ Type=simple
 # /root/.config/open-cisco-zta. Point it at the enrolling user's directory with a
 # drop-in (`sudo systemctl edit open-cisco-zta`):
 #   [Service]
-#   Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta
+#   Environment=ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta
 ExecStart=/usr/bin/open-cisco-zta run
 Restart=on-failure
 RestartSec=5s

@@ -1,0 +1,263 @@
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 5d021ce..41bc542 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -278,7 +278,7 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
+ | `ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
+ | `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
+ | `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
+-| `ZTA_PROACTIVE_REAUTH_MINS` | Proactive refresh interval in minutes (default `15`). After each successful auth the token is silently renewed on this schedule, before a `407` forces it. Set to `0` to disable proactive refresh and stay strictly reactive. |
++| `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the token's JWT `exp` at which a refresh fires (default `5`). After each successful auth the next refresh is scheduled from that token's own `exp` minus this margin — no fixed interval. Cisco tokens carry `exp` ~1 year out but are revoked early via `reauth-trigger: policy-based`, so in practice most renewals are still driven by a `407`; the exp timer mainly covers long-lived tokens. A token without a readable `exp` stays strictly reactive. |
+ | `CI` | When set to `1` or `true`, automatically disables release update checks. |
+ | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
+ | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |
+diff --git a/docs/uninstall-identity-sop.md b/docs/uninstall-identity-sop.md
+index 80fce45..ada9e5d 100644
+--- a/docs/uninstall-identity-sop.md
++++ b/docs/uninstall-identity-sop.md
+@@ -169,7 +169,7 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过
+ r1 起有两层自动机制：
+ 
+ - **auto-reauth**（`src/control/auto_reauth.rs`，默认开，`ZTA_AUTO_REAUTH=0` 关闭）：数据面收到 407 后自己去重、退避（5/10/20/30 分钟），并用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把 `open-cisco-zta.exe reauth --timeout 300` 投递到已登录用户会话执行。服务本身在 session 0 没有桌面，所以浏览器这一步必须在用户会话里跑；持久化 profile 里的 IdP 会话通常能让它静默完成，需要 MFA 时会在用户桌面弹出登录页。
+-- **proactive refresh**（默认每 15 分钟，`ZTA_PROACTIVE_REAUTH_MINS` 改分钟数，`0` 关闭）：token 的 JWT `exp` 是一年后、实际撤销由 `policy-based` 触发，无法按 exp 预判。因此成功认证后按固定周期主动静默跑一次 reauth，把 token 在 407 之前换掉，避免用户撞到那一次失败请求。407 仍会立即触发、优先级高于该定时器；刷新失败沿用同一退避链。日志里主动刷新记为 `proactive token refresh`，与 407 触发区分。
++- **exp-based refresh**（提前量默认 5 分钟，`ZTA_REAUTH_MARGIN_MINS` 改分钟数）：成功认证后读取新 token 的 JWT `exp`，在 `exp - 提前量` 的时刻排一次静默 reauth，按 token 自身寿命走，不用固定周期。注意 Cisco 当前下发的 token `exp` 约一年后（如 2027-12-09），但实际撤销由 `data.reauth-trigger=policy-based` 提前触发、与 exp 无关，因此近期基本还是靠 407 驱动刷新；exp 定时器主要覆盖长寿命 token。没有可读 `exp` 的 token 保持纯被动（仅 407）。407 始终立即触发、优先级高于 exp 定时器；失败沿用同一退避链。日志里到期刷新记为 `token reached exp`，与 `407 detected` 区分。
+ - **auth-watch**：`run` 模式下 spawn 的后台任务，每 3s 轮询配置目录下的 `proxy_auth_token_inbox.txt`，用于手工兜底：
+ 
+ 1. 浏览器打开 `proxy_reauth_url.txt` 里的地址，完成企业 SSO 登录，等跳到 `login.ztna.sse.cisco.com/callback`。
+diff --git a/src/control/auto_reauth.rs b/src/control/auto_reauth.rs
+index a4d01be..9e28f2b 100644
+--- a/src/control/auto_reauth.rs
++++ b/src/control/auto_reauth.rs
+@@ -14,13 +14,15 @@
+ //! * one attempt per 407 burst (`BASE_INTERVAL`), never parallel;
+ //! * failures back off 5m → 10m → 20m → 30m and keep retrying on their own,
+ //!   because the pending demand survives a failed attempt;
+-//! * after every success a proactive refresh is scheduled, so the token is
+-//!   renewed before the next 407 instead of only reacting to it;
+-//! * `ZTA_AUTO_REAUTH=0` restores the old manual-only behaviour, and
+-//!   `ZTA_PROACTIVE_REAUTH_MINS=0` disables just the proactive timer.
++//! * after every success a refresh is scheduled from the token's own `exp`
++//!   claim (minus a small margin), so renewal tracks the real lifetime rather
++//!   than a fixed wall-clock timer;
++//! * `ZTA_AUTO_REAUTH=0` restores the old manual-only behaviour.
++//!   `ZTA_REAUTH_MARGIN_MINS` tunes how long before `exp` to refresh; a token
++//!   with no readable `exp` leaves refresh purely reactive.
+ 
+ use std::path::{Path, PathBuf};
+-use std::time::{Duration, Instant};
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ 
+ /// Spacing between two successful attempts, and the floor between attempts.
+ const BASE_INTERVAL: Duration = Duration::from_secs(60);
+@@ -34,8 +36,8 @@ const CHILD_TIMEOUT_SECS: u64 = 300;
+ const CHILD_WAIT: Duration = Duration::from_secs(CHILD_TIMEOUT_SECS + 120);
+ /// How long an idle supervisor sleeps when there is no pending demand.
+ const IDLE_POLL: Duration = Duration::from_secs(3600);
+-/// Default gap between proactive refreshes when the token is healthy.
+-const PROACTIVE_DEFAULT: Duration = Duration::from_secs(15 * 60);
++/// Default lead time before `exp` to trigger a refresh.
++const EXPIRY_MARGIN_DEFAULT: Duration = Duration::from_secs(5 * 60);
+ 
+ fn notify() -> &'static tokio::sync::Notify {
+     static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+@@ -110,13 +112,12 @@ impl ReauthGate {
+         proactive
+     }
+ 
+-    /// The proxy accepted the refreshed token: clear demand and schedule the
+-    /// next proactive refresh.
+-    pub(crate) fn on_success_with(&mut self, now: Instant, interval: Duration) {
++    /// The proxy accepted the refreshed token: clear demand and backoff. The
++    /// caller re-arms the proactive timer from the new token's `exp`.
++    pub(crate) fn on_success(&mut self, now: Instant) {
+         self.demand = false;
+         self.failures = 0;
+         self.next_allowed = Some(now + BASE_INTERVAL);
+-        self.schedule_proactive(now, interval);
+     }
+ 
+     /// Arm only the proactive timer, leaving demand/backoff untouched.
+@@ -143,18 +144,40 @@ impl ReauthGate {
+     }
+ }
+ 
+-/// Proactive refresh interval from `ZTA_PROACTIVE_REAUTH_MINS`. Zero disables
+-/// it; unparseable values fall back to the 15-minute default.
+-fn proactive_interval() -> Duration {
+-    match std::env::var("ZTA_PROACTIVE_REAUTH_MINS") {
++/// Lead time before `exp` at which to trigger a refresh, from
++/// `ZTA_REAUTH_MARGIN_MINS`. Unparseable values fall back to 5 minutes.
++fn expiry_margin() -> Duration {
++    match std::env::var("ZTA_REAUTH_MARGIN_MINS") {
+         Ok(v) => match v.trim().parse::<u64>() {
+             Ok(mins) => Duration::from_secs(mins.saturating_mul(60)),
+-            Err(_) => PROACTIVE_DEFAULT,
++            Err(_) => EXPIRY_MARGIN_DEFAULT,
+         },
+-        Err(_) => PROACTIVE_DEFAULT,
++        Err(_) => EXPIRY_MARGIN_DEFAULT,
+     }
+ }
+ 
++/// How long from now until the token's `exp` minus the lead margin.
++///
++/// Reads the token from `base_dir`, decodes its JWT payload, and converts the
++/// `exp` claim (Unix seconds) into a duration relative to `now`. Returns
++/// `None` when there is no token, no `exp`, or it already elapsed — in those
++/// cases refresh stays purely reactive (407-driven).
++pub(crate) fn time_until_expiry(token: &str, now: SystemTime, margin: Duration) -> Option<Duration> {
++    let claims = crate::dataplane::proxy_auth::decode_jwt_payload(token)?;
++    let exp = claims.get("exp")?.as_i64()?;
++    let deadline = UNIX_EPOCH.checked_add(Duration::from_secs(exp.max(0) as u64))?;
++    let remaining = deadline.duration_since(now).ok()?;
++    Some(remaining.saturating_sub(margin))
++}
++
++/// Read the current token off disk and compute the refresh delay from `exp`.
++fn scheduled_delay(base_dir: &Path, margin: Duration) -> Option<Duration> {
++    let text = std::fs::read_to_string(base_dir.join(crate::dataplane::proxy_auth::TOKEN_FILE))
++        .ok()?;
++    let token = text.trim().trim_matches('"').trim();
++    time_until_expiry(token, SystemTime::now(), margin)
++}
++
+ fn disabled_by_env() -> bool {
+     match std::env::var("ZTA_AUTO_REAUTH") {
+         Ok(v) => {
+@@ -196,9 +219,12 @@ pub fn spawn(base_dir: PathBuf) {
+         return;
+     }
+     tokio::spawn(async move {
+-        let interval = proactive_interval();
++        let margin = expiry_margin();
+         let mut gate = ReauthGate::default();
+-        gate.schedule_proactive(Instant::now(), interval);
++        // Arm from the token already on disk at startup, if it has an exp.
++        if let Some(delay) = scheduled_delay(&base_dir, margin) {
++            gate.schedule_proactive(Instant::now(), delay);
++        }
+         loop {
+             let wait = gate.wait(Instant::now());
+             tokio::select! {
+@@ -212,7 +238,7 @@ pub fn spawn(base_dir: PathBuf) {
+             let proactive = gate.begin_attempt(Instant::now());
+             if proactive {
+                 tracing::info!(
+-                    "proactive token refresh: handing SSO re-auth to the interactive \
++                    "token reached exp: handing SSO re-auth to the interactive \
+                      user session (attempt {})",
+                     gate.failures() + 1
+                 );
+@@ -225,11 +251,21 @@ pub fn spawn(base_dir: PathBuf) {
+             }
+             match run_once(&base_dir).await {
+                 Ok(()) => {
+-                    gate.on_success_with(Instant::now(), interval);
+-                    tracing::info!(
+-                        "auto re-auth finished; the proxy token was reloaded{}",
+-                        if proactive { " (proactive)" } else { "" }
+-                    );
++                    // The child wrote a fresh token; re-arm from its exp.
++                    gate.on_success(Instant::now());
++                    match scheduled_delay(&base_dir, margin) {
++                        Some(delay) => {
++                            gate.schedule_proactive(Instant::now(), delay);
++                            tracing::info!(
++                                "auto re-auth finished; proxy token reloaded, next refresh in {:?} (exp-based){}",
++                                delay,
++                                if proactive { " (proactive)" } else { "" }
++                            );
++                        }
++                        None => tracing::info!(
++                            "auto re-auth finished; proxy token reloaded, no exp claim — refresh stays reactive"
++                        ),
++                    }
+                 }
+                 Err(e) => {
+                     gate.on_failure(Instant::now());
+@@ -534,7 +570,7 @@ mod tests {
+     fn success_clears_demand_and_keeps_quiet() {
+         let mut gate = ReauthGate::default();
+         gate.note_demand();
+-        gate.on_success_with(at(0), PROACTIVE_DEFAULT);
++        gate.on_success(at(0));
+         assert!(!gate.ready(at(0)));
+         assert!(!gate.ready(at(600)));
+         assert_eq!(gate.failures(), 0);
+@@ -613,22 +649,23 @@ mod tests {
+     fn proactive_fires_at_interval_and_reschedules() {
+         let now = Instant::now();
+         let mut gate = ReauthGate::default();
+-        gate.schedule_proactive(now, PROACTIVE_DEFAULT);
++        gate.schedule_proactive(now, EXPIRY_MARGIN_DEFAULT);
+         assert!(!gate.ready(now));
+-        assert_eq!(gate.wait(now), PROACTIVE_DEFAULT);
+-        let due = now + PROACTIVE_DEFAULT;
++        assert_eq!(gate.wait(now), EXPIRY_MARGIN_DEFAULT);
++        let due = now + EXPIRY_MARGIN_DEFAULT;
+         assert!(gate.ready(due));
+         assert!(gate.begin_attempt(due)); // reported as proactive, not a 407
+-        gate.on_success_with(due, PROACTIVE_DEFAULT);
++        gate.on_success(due);
++        gate.schedule_proactive(due, EXPIRY_MARGIN_DEFAULT);
+         assert!(!gate.ready(due));
+-        assert!(gate.ready(due + PROACTIVE_DEFAULT));
++        assert!(gate.ready(due + EXPIRY_MARGIN_DEFAULT));
+     }
+ 
+     #[test]
+     fn demand_takes_priority_over_proactive_timer() {
+         let now = Instant::now();
+         let mut gate = ReauthGate::default();
+-        gate.schedule_proactive(now, PROACTIVE_DEFAULT);
++        gate.schedule_proactive(now, EXPIRY_MARGIN_DEFAULT);
+         gate.note_demand();
+         assert!(gate.ready(now)); // 407 wins; no waiting for the timer
+         assert!(!gate.begin_attempt(now)); // not reported as proactive
+@@ -640,18 +677,43 @@ mod tests {
+         let mut gate = ReauthGate::default();
+         gate.schedule_proactive(now, Duration::ZERO);
+         assert_eq!(gate.wait(now), IDLE_POLL);
+-        assert!(!gate.ready(now + PROACTIVE_DEFAULT * 4));
++        assert!(!gate.ready(now + EXPIRY_MARGIN_DEFAULT * 4));
+     }
+ 
+     #[test]
+     fn failed_proactive_refresh_retries_with_backoff() {
+         let now = Instant::now();
+         let mut gate = ReauthGate::default();
+-        gate.schedule_proactive(now, PROACTIVE_DEFAULT);
+-        let due = now + PROACTIVE_DEFAULT;
++        gate.schedule_proactive(now, EXPIRY_MARGIN_DEFAULT);
++        let due = now + EXPIRY_MARGIN_DEFAULT;
+         assert!(gate.begin_attempt(due));
+         gate.on_failure(due);
+         assert!(!gate.ready(due));
+         assert!(gate.ready(due + BACKOFF_START));
+     }
++
++    // exp=2_000_000_000 (2033-05-18); compact JWT with a dummy signature.
++    const TOKEN_WITH_EXP: &str =
++        "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjIwMDAwMDAwMDAsImlhdCI6MTc5NjgxMjUzOH0.sig";
++
++    #[test]
++    fn refresh_delay_tracks_exp_minus_margin() {
++        // Now is 1000s before exp; a 60s margin leaves 940s.
++        let now = UNIX_EPOCH + Duration::from_secs(2_000_000_000 - 1000);
++        let delay = time_until_expiry(TOKEN_WITH_EXP, now, Duration::from_secs(60));
++        assert_eq!(delay, Some(Duration::from_secs(940)));
++    }
++
++    #[test]
++    fn refresh_delay_none_when_exp_already_elapsed() {
++        let now = UNIX_EPOCH + Duration::from_secs(2_000_000_001);
++        let delay = time_until_expiry(TOKEN_WITH_EXP, now, Duration::from_secs(60));
++        assert_eq!(delay, None);
++    }
++
++    #[test]
++    fn refresh_delay_none_without_exp_claim() {
++        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
++        assert_eq!(time_until_expiry("not-a-jwt", now, Duration::from_secs(60)), None);
++    }
+ }

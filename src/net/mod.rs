@@ -1,4 +1,6 @@
+pub mod doh;
 pub mod fakeip;
+pub mod netwatch;
 pub mod sys_route;
 pub mod tun_device;
 

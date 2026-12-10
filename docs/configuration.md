@@ -23,7 +23,7 @@ This document explains the configuration directory layout, file formats, and sta
 When resolving the configuration directory path, [`ConfigManager::default_dir()`](../src/config/mod.rs) evaluates candidate paths in the following priority order:
 
 1. **CLI Flag (`-c` / `--config-dir <PATH>`)**: Highest priority; explicitly overrides all environment variables and platform defaults for that invocation.
-2. **Environment Variable (`OPEN_CISCO_ZTA_CONFIG_DIR`)**: Checked if no CLI flag is provided. Useful for persistent terminal sessions, automated scripts, and systemd service units.
+2. **Environment Variable (`ZTA_CONFIG_DIR`)**: Checked if no CLI flag is provided. Useful for persistent terminal sessions, automated scripts, and systemd service units.
 3. **Windows Environment Variables**: Checks `%APPDATA%\open-cisco-zta`, followed by `%USERPROFILE%\.config\open-cisco-zta`.
 4. **Linux `sudo` Invocation (`SUDO_USER`)**: When running under `sudo` on Linux, the daemon inspects the `SUDO_USER` variable and resolves that user's home directory via `libc::getpwnam_r` (`/home/<SUDO_USER>/.config/open-cisco-zta`). This ensures an unprivileged `open-cisco-zta enroll` works seamlessly with `sudo open-cisco-zta run`.
 5. **Standard User Fallback (`HOME`)**: Resolves `$HOME/.config/open-cisco-zta` (defaulting to `/root/.config/open-cisco-zta` when run directly as root without `SUDO_USER`). This is also the path used on macOS.
@@ -50,17 +50,17 @@ open-cisco-zta -c /var/lib/open-cisco-zta status
 open-cisco-zta -c /var/lib/open-cisco-zta sync
 ```
 
-#### 2. Environment Variable (`OPEN_CISCO_ZTA_CONFIG_DIR`)
+#### 2. Environment Variable (`ZTA_CONFIG_DIR`)
 
-Set the `OPEN_CISCO_ZTA_CONFIG_DIR` environment variable to apply a custom path globally to all commands without supplying `-c` on each call:
+Set the `ZTA_CONFIG_DIR` environment variable to apply a custom path globally to all commands without supplying `-c` on each call:
 
 ```bash
 # Export in current shell session:
-export OPEN_CISCO_ZTA_CONFIG_DIR=/custom/path/open-cisco-zta
+export ZTA_CONFIG_DIR=/custom/path/open-cisco-zta
 open-cisco-zta run
 
 # Or pass inline for a single command:
-OPEN_CISCO_ZTA_CONFIG_DIR=/custom/path/open-cisco-zta open-cisco-zta status
+ZTA_CONFIG_DIR=/custom/path/open-cisco-zta open-cisco-zta status
 ```
 
 #### 3. Systemd Service Unit Drop-in (Linux Background Daemon)
@@ -81,7 +81,7 @@ In the editor that opens, insert the following configuration:
 
 ```ini
 [Service]
-Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
+Environment=ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
 ```
 
 Replace `<your-user>` with your Linux username. Then reload systemd and start the service:
@@ -115,8 +115,15 @@ open-cisco-zta/
 ├── client_cert.pem        # Signed mTLS client certificate chain
 ├── client_key.pem         # Client EC P-256 private key (PEM format)
 ├── machine_id             # Persistent hardware UDID for posture stability
-└── .update_cache.json     # Cached latest release version and check timestamp
+├── .update_cache.json     # Cached latest release version and check timestamp
+├── renewal_state.json     # Renewal attempts, backoff and last installed thumbprint
+├── proxy_cookies.json     # Proxy-issued cookies (e.g. posture-cookie) to replay
+├── pause_state.json       # Per-proxy_config pause windows (auto-expiring)
+├── flowlog/flows.jsonl    # JSONL flow log with process attribution (32 MiB x 3)
+└── identity-backup/       # Public ZTNA leaves exported before each re-import
 ```
+
+`renewal_state.json` only exists once the renewal supervisor has tried something in the current window; deleting it just makes the next attempt immediate. `identity-backup/<unix-time>/` contains DER copies plus a `manifest.json`; TPM-backed private keys are not exportable and are intentionally absent.
 
 ---
 
@@ -195,6 +202,107 @@ Contains the cached policy payload received from `config_sync_url`. Contains rou
 ```
 
 - Parsed by `RouteMatcher` to determine which destinations belong to private applications and must be tunneled.
+
+#### Multi-headend steering
+
+When the policy contains more than one `proxy_configs` entry, each is mapped to
+the `proxy_servers` endpoint it names, and a flow is steered by the
+**most specific** matching rule (exact FQDN > longer wildcard > CIDR prefix
+length, plus the config's optional `priority`). Each headend keeps its own
+HTTP/2 connection pool, posture cookie and `407` realm, so one headend's
+connection is never reused for another.
+
+```json
+{
+  "ztnaConfig": {
+    "global_settings": {
+      "doh_url": "https://dns.example/dns-query",
+      "max_pause_duration_s": 3600,
+      "captive_probe_url": "http://www.msftconnecttest.com/connecttest.txt"
+    },
+    "proxy_configs": [
+      { "id": "cfg-a", "pausable": true, "priority": 10, "match_resource_configs": ["res-101"] },
+      { "id": "cfg-b", "pausable": false, "match_resource_configs": ["res-202"] }
+    ],
+    "proxy_servers": [
+      { "id": "srv-a", "host": "proxy-1234567.zpc.sse.cisco.com", "port": 443 },
+      { "id": "srv-b", "host": "proxy-eu-1234567.zpc.sse.cisco.com", "port": 443 }
+    ],
+    "resource_configs": [ /* ... */ ]
+  }
+}
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `global_settings.doh_url` | RFC 8484 endpoint used for **non-corporate** names. Corporate names are still answered locally with fake IPs and never forwarded. |
+| `global_settings.max_pause_duration_s` | Upper bound for a user-initiated `pause`. |
+| `global_settings.captive_probe_url` | Comma-separated captive-portal probes. Defaults to the official `connecttest.txt` pair. |
+| `proxy_configs[].pausable` | `false` makes `open-cisco-zta pause` refuse (the official `pausable` flag). |
+| `proxy_configs[].priority` | Tie-breaker added to the rule specificity score. |
+| `proxy_servers[].host` | The headend this config is steered to. `doh_url` may also be set per server. |
+
+#### Server-certificate policy
+
+Two independent, additive checks on the proxy's TLS certificate. Normal WebPKI
+validation (chain to a trusted root plus hostname) always runs **first**; these
+can only reject, never replace it.
+
+```json
+{
+  "ztnaConfig": {
+    "cert_match_policy": {
+      "rules": [
+        { "attribute": "CN", "value": "ztna-" },
+        { "attribute": "O",  "value": "Cisco Systems" }
+      ]
+    },
+    "trusted_cert_pins": ["VGVzdFBpblZhbHVlQmFzZTY0U0hBMjU2U1BLSQ=="]
+  }
+}
+```
+
+- `cert_match_policy.rules[]` — every rule must match a subject DN attribute; `value` is a case-insensitive substring. This is what stops a valid certificate for a *different* Cisco tenant from being accepted when DNS or the network is redirected.
+- `trusted_cert_pins[]` — base64 SHA-256 of the certificate's SPKI. The backstop for a misissued certificate that happens to share the same CN pattern.
+
+#### `pause_state.json`
+
+```json
+{
+  "entries": {
+    "cfg-a": {
+      "config_id": "cfg-a",
+      "reason": "testing without ZTNA",
+      "source": "user",
+      "started_unix": 1765000000,
+      "expires_at_unix": 1765003600
+    }
+  }
+}
+```
+
+Entries expire on their own (`paused_reason` drops them lazily and persists the
+removal). Sources are `user`, `mdm`, `policy` and `captive-portal`; a `user`
+pause can never override a non-`user` one.
+
+#### `flowlog/flows.jsonl`
+
+One JSON object per flow, written through a bounded channel (overflow increments
+the `dropped_entries` counter shown by `status` instead of stalling the data
+plane). Field names follow the official flow-log schema where it exists:
+
+```json
+{"ts_unix":1765000000,"protocol":"tcp","tunnel_type":"h2-connect","verdict":"tunnelled",
+ "dest_fqdn":"app.corp.example","dest_ip":null,"dest_port":443,
+ "synthetic_ip_address":"198.18.0.1","src_port":51024,"match_rule_type":"fqdn",
+ "process_name":"msedge.exe","process_pid":4242,"upload_bytes":1820,"download_bytes":91422,
+ "duration_ms":731,"error":null,"traceparent":"00-<32hex>-<16hex>-01"}
+```
+
+`verdict` is one of `tunnelled`, `direct`, `blocked`, `failed`. Process
+attribution uses `GetExtendedTcpTable` + `QueryFullProcessImageNameW` on
+Windows and `/proc/net/tcp*` + `/proc/*/fd` on Linux; a missing entry yields
+`null` rather than a wrong pid.
 
 ---
 

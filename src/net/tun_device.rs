@@ -1,6 +1,6 @@
-use crate::dataplane::mux::Http2MuxTransport;
 use crate::dataplane::router::RouteMatcher;
-use crate::net::fakeip::{DnsServer, FakeIpPool};
+use crate::dataplane::steering::MuxSet;
+use crate::net::fakeip::{is_fake_ip6, DnsServer, FakeIpPool};
 use anyhow::{Context, Result};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use futures::{SinkExt, StreamExt};
@@ -390,6 +390,21 @@ async fn resolve_tun_authority(
                 None
             }
         }
+        IpAddr::V6(v6) if is_fake_ip6(v6) => {
+            match fake_pool.lookup_domain_any(dst_ip).await {
+                Some(domain) => Some(format!("{}:{}", domain, dst_port)),
+                None => {
+                    tracing::warn!(
+                        "TUN {} flow from {} to unallocated Fake-IPv6 {}:{}; dropping",
+                        proto_label,
+                        local_addr,
+                        v6,
+                        dst_port
+                    );
+                    None
+                }
+            }
+        }
         _ => {
             if !router.matches_ip(dst_ip) {
                 tracing::debug!(
@@ -412,8 +427,10 @@ pub struct TunDevice {
     mtu: i32,
     router: Arc<RouteMatcher>,
     fake_pool: FakeIpPool,
-    mux: Arc<Http2MuxTransport>,
+    mux: Arc<MuxSet>,
     upstream_dns: SocketAddr,
+    /// RFC 8484 endpoint used for non-corporate names answered through the TUN.
+    doh_url: Option<Arc<str>>,
 }
 
 impl TunDevice {
@@ -425,8 +442,9 @@ impl TunDevice {
         mtu: i32,
         router: Arc<RouteMatcher>,
         fake_pool: FakeIpPool,
-        mux: Arc<Http2MuxTransport>,
+        mux: Arc<MuxSet>,
         upstream_dns: SocketAddr,
+        doh_url: Option<String>,
     ) -> Self {
         Self {
             name: name.to_string(),
@@ -437,6 +455,10 @@ impl TunDevice {
             fake_pool,
             mux,
             upstream_dns,
+            doh_url: doh_url
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+                .map(Arc::from),
         }
     }
 
@@ -586,6 +608,7 @@ impl TunDevice {
             let mux = Arc::clone(&self.mux);
             let upstream = self.upstream_dns;
             let tx = udp_egress_tx;
+            let doh_url = self.doh_url.clone();
             type UdpFlowKey = (SocketAddr, SocketAddr);
             let udp_sessions: Arc<Mutex<HashMap<UdpFlowKey, tokio::sync::mpsc::Sender<Vec<u8>>>>> =
                 Arc::new(Mutex::new(HashMap::new()));
@@ -598,12 +621,28 @@ impl TunDevice {
                     else {
                         continue;
                     };
-                    if remote.port() == 53 {
+                    // Intercept DNS queries, EXCEPT those addressed to our own
+                    // upstream resolver. When the steering config routes the
+                    // upstream DNS IP into this TUN (e.g. public resolvers in
+                    // the TIA CIDR include list), handling it here would loop
+                    // forever: handle_query relays it back into the TUN.
+                    // Instead let the CONNECT-UDP flow carry it through the
+                    // ZTNA proxy, which resolves it on our behalf.
+                    if remote.port() == 53 && remote.ip() != upstream.ip() {
                         let router = Arc::clone(&router);
                         let fake_pool = fake_pool.clone();
                         let tx = tx.clone();
+                        let doh_url = doh_url.clone();
                         tokio::spawn(async move {
-                            match DnsServer::handle_query(&data, router, fake_pool, upstream).await {
+                            match DnsServer::handle_query_with_doh(
+                                &data,
+                                router,
+                                fake_pool,
+                                upstream,
+                                doh_url.as_deref(),
+                            )
+                            .await
+                            {
                                 Ok(resp_bytes) => {
                                     let _ = tx.send((resp_bytes, local, remote)).await;
                                 }
@@ -733,6 +772,7 @@ impl TunDevice {
             let mux = Arc::clone(&self.mux);
             let router = Arc::clone(&self.router);
             let upstream = self.upstream_dns;
+            let doh_url = self.doh_url.clone();
 
             tokio::spawn(async move {
                 while let Some((mut stream, local_addr, peer_addr)) = listener.next().await {
@@ -740,9 +780,12 @@ impl TunDevice {
                     if peer_addr.port() == 53 {
                         let router = Arc::clone(&router);
                         let fake_pool = fake_pool.clone();
+                        let doh_url = doh_url.clone();
                         tokio::spawn(async move {
-                            DnsServer::handle_tcp_dns_stream(stream, router, fake_pool, upstream)
-                                .await;
+                            DnsServer::handle_tcp_dns_stream_with_doh(
+                                stream, router, fake_pool, upstream, doh_url,
+                            )
+                            .await;
                         });
                         continue;
                     }

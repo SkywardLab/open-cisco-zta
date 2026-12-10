@@ -77,6 +77,8 @@ open-cisco-zta run [OPTIONS]
 | `--upstream-dns <IP:PORT>` | SocketAddr | `1.1.1.1:53` | Upstream DNS resolver for non-corporate public domains. |
 | `--tun-name <NAME>` | String | `ztna0` | Virtual TUN interface name (Linux and Windows). |
 | `--tun-ip <IPV4>` | IPv4 | `100.64.0.1` | Local IPv4 address assigned to the TUN interface (Linux and Windows). |
+| `--tun-ipv6 <IPV6>` | IPv6 | `fd00:64::1` | TUN interface's synthetic IPv6 address. Corporate `AAAA` answers are drawn from `fd00:64::/96`, mirroring the IPv4 fake-IP number. |
+| `--no-ipv6` | Flag | `false` | Disable IPv6 takeover: `AAAA` for corporate names returns NODATA and no IPv6 route/address is installed. A warning is logged when the policy contains IPv6 CIDRs. |
 | `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
 
 #### Examples
@@ -152,6 +154,91 @@ Config Directory: "/home/user/.config/open-cisco-zta"
 
 ---
 
+### 3b. `renewal-status`
+
+Check the active client certificate's remaining validity and whether the ACME renewal window is open. Dry-run only — never contacts the ACME CA or modifies identity material.
+
+```bash
+open-cisco-zta renewal-status [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
+
+#### Example Output
+
+```text
+=== Certificate renewal status (dry-run) ===
+  cert expires in 33 day(s) [OK]; window=30d; source=windows-store; device=1000000028d817dd
+  OK — no renewal needed yet.
+  Auto-renew: set ZTA_AUTO_RENEW=1 to have the daemon generate a candidate automatically.
+```
+
+#### Environment
+
+| Variable | Meaning | Default |
+| :--- | :--- | :--- |
+| `ZTA_RENEW_WINDOW_DAYS` | Days before expiry the window opens | `30` |
+| `ZTA_AUTO_RENEW` | `1` = daemon renews automatically inside the window | off |
+| `ZTA_AUTO_INSTALL_RENEWED` | `1`/`0` = install the renewed pair into `LocalMachine\MY` | follows `ZTA_AUTO_RENEW` |
+
+The daemon checks expiry every hour (and once at startup). Inside the window, with `ZTA_AUTO_RENEW=1`, it:
+
+1. spawns `acme-renew` to write `client_cert_renewed.pem` + `client_key_renewed.pem`;
+2. backs up every ZTNA leaf in `LocalMachine\MY` to `<config>/identity-backup/<unix-time>/`;
+3. imports the pair with `certutil -importpfx My ... NoExport`;
+4. re-resolves the store through the data plane's own lookup and deletes the new certificate again if it does not win.
+
+Failures back off exponentially (30 min → 12 h) and are recorded in `<config>/renewal_state.json`, so a restart does not immediately retry a failing renewal. The previous identity stays active throughout: the import is additive, and the newest certificate wins the lookup by `notBefore`.
+
+Installing is the step that makes renewal useful — an uninstalled pair is invisible to the data plane — but it does change which key signs mTLS. Set `ZTA_AUTO_INSTALL_RENEWED=0` to keep generating candidates only, then install one deliberately with `acme-install`.
+
+---
+
+### 3c. `acme-install`
+
+Install a renewed pair into `LocalMachine\MY` and verify it wins the identity lookup. This is the manual/semi-automatic counterpart of the supervisor above.
+
+```bash
+open-cisco-zta acme-install [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
+| `--cert <PATH>` | Path | `<config>/client_cert_renewed.pem` | Renewed leaf certificate. |
+| `--key <PATH>` | Path | `<config>/client_key_renewed.pem` | Renewed private key. |
+| `--dry-run` | Flag | off | Validate the pair (ZTNA CN, expiry, key match) and stop. |
+
+#### Behaviour
+
+1. Validates the pair without touching the store: the subject CN must carry `urn:cisco:sse:ztna:deviceid:`, the certificate must not be expired, and the private key must match the certificate.
+2. Backs up every ZTNA leaf in `LocalMachine\MY` (public certificates only — TPM keys are not exportable).
+3. Imports the pair as a non-exportable PKCS#12 into `LocalMachine\MY`.
+4. Re-resolves the store the way the data plane does; if the new certificate does not come out on top, it is removed again and the command fails.
+
+The printed rollback command is `certutil -delstore My <thumbprint>`. A running daemon picks the new identity up when the mux connection is re-established: a successful install signals the data plane to drop the cached connection.
+
+#### Example
+
+```text
+  certificate : C:\ProgramData\open-cisco-zta\config\client_cert_renewed.pem
+  private key : C:\ProgramData\open-cisco-zta\config\client_key_renewed.pem
+  device id   : 1000000028d817dd
+  thumbprint  : 3F9A...C41D
+  valid for   : 365 day(s)
+  backup      : C:\ProgramData\open-cisco-zta\config\identity-backup\1765000000
+
+[+] Installed 3F9A...C41D into LocalMachine\MY
+```
+
+---
+
 ### 4. `sync`
 
 Trigger an immediate policy synchronization request to the Cisco ZTNA cloud proxy to download updated routing rules and proxy configurations.
@@ -175,12 +262,219 @@ open-cisco-zta sync
 
 ---
 
+### 5. `tpm-create-key`
+
+Windows only. Create a TPM-resident ECDSA P-256 key under Duo's deterministic storage primary and write the pair in Duo computer-key format (`privatekey-*` / `publickey-*`). Used to bootstrap DHA device registration on machines that never installed the official client. See [tpm-computer-key.md](tpm-computer-key.md) — DHA accepts the key, but ACME still refuses certificate issuance for a device without an official enrollment.
+
+```bash
+open-cisco-zta tpm-create-key [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--out-dir <PATH>` | Path | `C:\ProgramData\Duo\Keys` | Directory to write `privatekey-<suffix>` / `publickey-<suffix>`. |
+| `--suffix <NAME>` | String | current Unix timestamp | File-name suffix. |
+| `--force` | Flag | `false` | Overwrite existing files. |
+| `--sign-test` | Flag | `false` | Load the new key back into the TPM and sign a test message. |
+
+#### Examples
+
+```powershell
+# Create a key pair and verify it can sign:
+open-cisco-zta tpm-create-key --sign-test
+```
+
+---
+
+### 6. `reauth`
+
+Windows only. Re-authenticate the ZTNA proxy after a `407 Proxy Authentication Required`. Opens the URL recorded from the last 407 in a dedicated Chromium browser profile, waits for the `AUTHCODE_SSO_JWT` cookie to carry an `authorization_code` claim, exchanges it over the device mTLS identity, and writes the session token where the running service picks it up within seconds.
+
+The profile directory (`%LOCALAPPDATA%\open-cisco-zta\browser`) is reused across runs so the IdP session usually survives and later logins skip the password form.
+
+```bash
+open-cisco-zta reauth [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--timeout <SECONDS>` | Integer | `600` | How long to wait for the browser SSO to finish. |
+| `--no-browser` | Flag | `false` | Skip the browser and paste the cookie manually (same as `auth`). |
+| `--token-file <PATH>` | Path | *None* | Read the cookie from a file instead of the browser. |
+
+#### Examples
+
+```powershell
+# Preferred: complete SSO in the window that opens
+open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth
+
+# Fallback: print the URL and paste the cookie
+open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
+```
+
+---
+
+### 7. `token-grant`
+
+Diagnostic experiment (Windows only). Sends a token request to the ZTNA token endpoint over the device mTLS identity with a **grant type you choose**, and prints the HTTP status plus the endpoint's answer. It never stores or uses the returned token.
+
+Why it exists: the normal exchange is `authorization_code`, which needs a browser leg to produce the code. If the endpoint also honoured `client_credentials` for the device certificate, renewal would no longer depend on a `407` at all. This command answers that question in one run instead of by speculation.
+
+```bash
+open-cisco-zta token-grant [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--grant <TYPE>` | String | `client_credentials` | OAuth2 `grant_type` to attempt. |
+| `--code <VALUE>` | String | *None* | Required when `--grant authorization_code`. |
+| `--host <HOST>` | String | from the stored 407 challenge | Token endpoint host override. |
+| `--path <PATH>` | String | from the stored 407 challenge | Token endpoint path override. |
+
+#### Reading the result
+
+| Answer | Meaning |
+| :--- | :--- |
+| `200` with `access_token` | Browser-free renewal is possible; a `407` need not be the trigger. |
+| `400 unsupported_grant_type` | That grant is closed; keep `407`/`authorization_code`. |
+| `400 invalid_grant` / `invalid_client` | The grant exists but rejects a device-only request. |
+| TLS handshake failure | The identity/certificate path is broken (check `status`). |
+
+#### Example
+
+```powershell
+open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" token-grant --grant client_credentials
+```
+
+---
+
+### `pause` / `unpause` / `pause-status`
+
+Per-`proxy_config` pause, matching the official agent's semantics: a pause is
+time-boxed and expires on its own, a config with `pausable = false` refuses
+user pauses, and a pause from a higher-priority source (`mdm`, `policy`,
+`captive-portal`) cannot be overridden by a user pause.
+
+```bash
+open-cisco-zta pause [--config <ID>] [--duration <SECS>] [--reason <TEXT>] [--source user|mdm|policy]
+open-cisco-zta unpause [--config <ID>]
+open-cisco-zta pause-status
+```
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--config <ID>` | String | the only config, if there is exactly one | Proxy config to act on. Refuses to guess when the policy has several. |
+| `--duration <SECS>` | u64 | policy `max_pause_duration_s` | Pause length, clamped to the per-config cap. |
+| `--reason <TEXT>` | String | `manual pause` | Reason shown in `pause-status` and logs. |
+| `--source <SRC>` | String | `user` | Who asked. A `user` pause never overrides an `mdm`/`policy`/`captive-portal` one. |
+
+Pause state lives in `pause_state.json` in the config directory, so it survives
+a restart rather than silently unpausing.
+
+```bash
+# Pause all corporate traffic for an hour
+open-cisco-zta pause --duration 3600 --reason "testing without ZTNA"
+
+# Pause one specific headend
+open-cisco-zta pause --config 7f3c... --duration 600
+
+open-cisco-zta unpause --config 7f3c...
+open-cisco-zta pause-status
+```
+
+---
+
+### `reenroll`
+
+Clears the local identity material and runs the normal enrollment flow again.
+
+```bash
+open-cisco-zta reenroll [OPTIONS]
+```
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--token <JWT>` | String | — | Pass the SSO JWT directly instead of launching a browser. |
+| `--os-profile <PROFILE>` | String | `auto` | OS posture profile used during enrollment. |
+| `--allow-root` | Flag | `false` | Permit enrollment under root/sudo (normally blocked). |
+| `--dry-run` | Flag | `false` | Print what would be removed without changing anything. |
+
+What it removes: `client_cert.pem`, `client_key.pem`, `*_renewed.pem`,
+`acme_account.json`, plus any pause state. The **Windows certificate-store
+identity is never touched** — it belongs to the official client.
+
+```bash
+open-cisco-zta reenroll --dry-run
+open-cisco-zta reenroll
+```
+
+---
+
+### `diag-export`
+
+Bundles everything a support engineer asks for into a single JSON file:
+`environment`, `status` (structured), `block_alerts`, `flow_counters`,
+`pause_state`, the tail of the flow log, and the tails of the two most recent
+`.log` files.
+
+```bash
+open-cisco-zta diag-export [OPTIONS]
+```
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--output <PATH>` | Path | `<config-dir>/diag-export-<unix>.json` | Where to write the bundle. |
+| `--flowlog-bytes <N>` | u64 | `2097152` | How many bytes of the flow-log tail to include. |
+| `--log-tail-lines <N>` | usize | `200` | Lines of each recent `.log` file (`0` disables). |
+
+The bundle contains **no private keys, tokens or enrollment cookies**, so it
+can be attached to a ticket as-is. It is deliberately plain JSON rather than a
+tar.gz: no new dependency, and it diffs readably.
+
+```bash
+open-cisco-zta diag-export --output /tmp/ztna-diag.json
+jq '.flow_log | group_by(.verdict) | map({v: .[0].verdict, n: length})' /tmp/ztna-diag.json
+```
+
+---
+
 ## 🌐 Environment Variables
+
+> **Naming (r1+)**: every runtime knob is `ZTA_*`. The earlier
+> `OPEN_CISCO_ZTA_*` and `OCZ_*` spellings were **removed** — a machine that
+> still exports one of them silently falls back to the default, with no error.
+> Migration is mechanical: drop the old prefix, keep the suffix, prepend
+> `ZTA_` (`OPEN_CISCO_ZTA_CONFIG_DIR` → `ZTA_CONFIG_DIR`, `OCZ_AUTO_RENEW` →
+> `ZTA_AUTO_RENEW`, `OCZ_ACME_CSR_KEY` → `ZTA_ACME_CSR_KEY`). Service
+> environments written by `install.ps1` already use `ZTA_POSTURE_*` and need no
+> change.
 
 | Variable | Description |
 | :--- | :--- |
-| `OPEN_CISCO_ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
-| `OPEN_CISCO_ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
+| `ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
+| `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
+| `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
+| `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the token's JWT `exp` at which a refresh fires (default `5`). After each successful auth the next refresh is scheduled from that token's own `exp` minus this margin — no fixed interval. Cisco tokens carry `exp` ~1 year out but are revoked early via `reauth-trigger: policy-based`, so in practice most renewals are still driven by a `407`; the exp timer mainly covers long-lived tokens. A token without a readable `exp` stays strictly reactive. |
+| `ZTA_REPLAY_HOLD_SECS` | How long a request that hit a proxy `407` is held while the auto-reauth supervisor fetches a fresh token, after which the same request is replayed transparently (default `90`, covering the observed full browser re-auth). `0` disables holding — the request fails immediately as in older builds. Only effective when `ZTA_AUTO_REAUTH` is on. |
+| `ZTA_FLOWLOG` | Set to `1`/`true` to enable the JSONL flow log. Default off: it is a debugging aid, not something to leave on for every user. `status` reports counters and the log path either way. |
+| `ZTA_FLOWLOG_DIR` | Override the flow-log directory (default `<config-dir>/flowlog`). Rotates at 32 MiB, three generations. |
 | `CI` | When set to `1` or `true`, automatically disables release update checks. |
 | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
 | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |
+| `ZTA_ACME_CSR_KEY` | PEM path. Build the first-issuance CSR from this existing key instead of a fresh P-256 key. Diagnostic parity check only. |
+| `ZTA_ACME_ACCOUNT_KEY` | PEM path. Sign ACME JWS with this account key instead of an ephemeral key. |
+| `ZTA_ACME_ACCOUNT_CNG` | Windows only. CNG container name for the ACME account key (official `GetAccountPubKey` parity). Overrides `ZTA_ACME_ACCOUNT_KEY`. |
+| `ZTA_ACME_ACCOUNT_CNG_PROVIDER` | CNG provider paired with `ZTA_ACME_ACCOUNT_CNG`; defaults to `Microsoft Platform Crypto Provider`. |
+| `ZTA_ACME_ACCOUNT_ONLY_EXISTING` | Probe `newAccount` with `onlyReturnExisting` instead of creating a new account. |
+| `ZTA_SAN_DHAID` | Override the `urn:cisco:sse:dhaid` identifier used in the ACME order. |
+| `ZTA_SAN_MAP_FILE` | JSON file that completely replaces the ACME SAN map before order submission. |
+| `ZTA_REG_SIG_MODE` | `dha` (default) or `ksp` for Duo `registration/complete` signature parity. |
+| `ZTA_POSTURE_SIGN_MODE` | Posture report signing mode: `tpm` (in-process TBS), `subprocess` (duosign.exe), `auto` (default, TPM then external), or `software` (plaintext P-256 PEM signing for hosts without a TPM, e.g. cloud VMs). |
+| `ZTA_POSTURE_PRIVKEY_PEM` | Required for `ZTA_POSTURE_SIGN_MODE=software`. Path to a PKCS#8 PEM P-256 private key; must be the private half of the server-registered device public key. Convert a SEC1 key with `openssl pkcs8 -topk8 -nocrypt` first. |
+| `ZTA_POSTURE_PRIVKEY` / `ZTA_POSTURE_PUBKEY` | TPM key-blob paths (default: auto-discovered under `C:\ProgramData\open-cisco-zta\posture-keys`, then `C:\ProgramData\Duo\Keys`). Not used in `software` mode. |

@@ -1,0 +1,176 @@
+diff --git a/src/control/auto_reauth.rs b/src/control/auto_reauth.rs
+index 01a2560..a5716ea 100644
+--- a/src/control/auto_reauth.rs
++++ b/src/control/auto_reauth.rs
+@@ -109,6 +109,29 @@ fn disabled_by_env() -> bool {
+     }
+ }
+ 
++/// Order candidate sessions for the user-token hand-off.
++///
++/// `WTSGetActiveConsoleSessionId()` alone is not reliable on RDP-only hosts:
++/// it can name a connected console session with no logged-on user, and
++/// `WTSQueryUserToken` then fails with ERROR_NO_TOKEN (1008). An explorer
++/// process is the strongest sign of a real interactive desktop, so it wins;
++/// WTS-active sessions come next, and the console session is only a fallback.
++/// Invalid ids and duplicates are dropped; the caller probes each in order.
++pub(crate) fn order_candidates(explorer: &[u32], active: &[u32], console: u32) -> Vec<u32> {
++    let mut out = Vec::new();
++    for &id in explorer
++        .iter()
++        .chain(active.iter())
++        .chain(std::iter::once(&console))
++    {
++        if id == 0 || id == u32::MAX || out.contains(&id) {
++            continue;
++        }
++        out.push(id);
++    }
++    out
++}
++
+ /// Start the supervisor task. Call once from `run`, after
+ /// `proxy_auth::init`, so a 407 raised before this point is still queued.
+ pub fn spawn(base_dir: PathBuf) {
+@@ -179,6 +202,7 @@ mod win {
+     use std::path::Path;
+ 
+     use anyhow::{bail, Context, Result};
++    use windows_sys::core::PWSTR;
+     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+     use windows_sys::Win32::Security::{
+         DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS,
+@@ -187,7 +211,9 @@ mod win {
+         CreateEnvironmentBlock, DestroyEnvironmentBlock,
+     };
+     use windows_sys::Win32::System::RemoteDesktop::{
+-        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
++        WTSEnumerateProcessesW, WTSEnumerateSessionsW, WTSFreeMemory,
++        WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTSActive,
++        WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTS_SESSION_INFOW,
+     };
+     use windows_sys::Win32::System::Threading::{
+         CreateProcessAsUserW, GetExitCodeProcess, WaitForSingleObject,
+@@ -243,25 +269,89 @@ mod win {
+         line
+     }
+ 
+-    /// Launch `exe args` in the active console session and wait for it.
++    unsafe fn pwstr_text(value: PWSTR) -> String {
++        if value.is_null() {
++            return String::new();
++        }
++        let mut len = 0usize;
++        while *value.add(len) != 0 {
++            len += 1;
++        }
++        String::from_utf16_lossy(std::slice::from_raw_parts(value, len))
++    }
++
++    /// Build the ordered candidate list by asking WTS which sessions have an
++    /// explorer.exe and which are active, then appending the console session.
++    unsafe fn candidate_sessions() -> Vec<u32> {
++        let mut explorer = Vec::new();
++        let mut processes: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
++        let mut process_count = 0u32;
++        if WTSEnumerateProcessesW(
++            WTS_CURRENT_SERVER_HANDLE,
++            0,
++            1,
++            &mut processes,
++            &mut process_count,
++        ) != 0
++        {
++            for i in 0..process_count as usize {
++                let info = &*processes.add(i);
++                if pwstr_text(info.pProcessName).eq_ignore_ascii_case("explorer.exe") {
++                    explorer.push(info.SessionId);
++                }
++            }
++            WTSFreeMemory(processes.cast());
++        }
++
++        let mut active = Vec::new();
++        let mut sessions: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
++        let mut session_count = 0u32;
++        if WTSEnumerateSessionsW(
++            WTS_CURRENT_SERVER_HANDLE,
++            0,
++            1,
++            &mut sessions,
++            &mut session_count,
++        ) != 0
++        {
++            for i in 0..session_count as usize {
++                let info = &*sessions.add(i);
++                if info.State == WTSActive {
++                    active.push(info.SessionId);
++                }
++            }
++            WTSFreeMemory(sessions.cast());
++        }
++
++        super::order_candidates(&explorer, &active, WTSGetActiveConsoleSessionId())
++    }
++
++    /// Return the first session that actually yields a user token, together
++    /// with that token. The caller owns the handle and must close it.
++    unsafe fn acquire_user_token() -> Result<(u32, HANDLE)> {
++        let ids = candidate_sessions();
++        for id in ids {
++            let mut token: HANDLE = std::ptr::null_mut();
++            if WTSQueryUserToken(id, &mut token) != 0 {
++                return Ok((id, token));
++            }
++            tracing::debug!(
++                "session {id} has no user token: {}",
++                std::io::Error::last_os_error()
++            );
++        }
++        bail!("no interactive user session with a user token is available")
++    }
++
++    /// Launch `exe args` in an interactive user session and wait for it.
+     ///
+     /// Must be called from a process holding `SeTcbPrivilege` (LocalSystem).
+     /// Returns an error when no user is logged on, which is the honest state:
+     /// without an interactive session there is nobody to authenticate.
+     pub fn launch(exe: &Path, args: &[String], cwd: &Path) -> Result<()> {
+         unsafe {
+-            let session_id = WTSGetActiveConsoleSessionId();
+-            if session_id == u32::MAX || session_id == 0 {
+-                bail!("no interactive user session is logged on (session id {session_id})");
+-            }
+-
+-            let mut user_token: HANDLE = std::ptr::null_mut();
+-            if WTSQueryUserToken(session_id, &mut user_token) == 0 {
+-                bail!(
+-                    "WTSQueryUserToken failed for session {session_id}: {}",
+-                    std::io::Error::last_os_error()
+-                );
+-            }
++            let (session_id, user_token) = acquire_user_token()?;
++            tracing::info!("handing re-auth to interactive session {session_id}");
+ 
+             let mut primary: HANDLE = std::ptr::null_mut();
+             if DuplicateTokenEx(
+@@ -433,4 +523,19 @@ mod tests {
+         assert!(line.contains("open-cisco-zta.exe"));
+         assert!(line.ends_with(" reauth"));
+     }
++
++    #[test]
++    fn session_order_prefers_explorer_then_active_then_console() {
++        // The actual failing layout: explorer/active on 1, empty console on 10.
++        assert_eq!(order_candidates(&[1], &[1, 10], 10), vec![1, 10]);
++    }
++
++    #[test]
++    fn session_order_drops_invalid_ids_and_duplicates() {
++        assert_eq!(
++            order_candidates(&[0, 3, 3], &[3, u32::MAX, 7], 7),
++            vec![3, 7]
++        );
++        assert!(order_candidates(&[], &[], u32::MAX).is_empty());
++    }
+ }

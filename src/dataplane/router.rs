@@ -132,7 +132,13 @@ impl RouteMatcher {
                 return active.should_route(host, ip);
             }
         }
-        let clean_host = host.split(':').next().unwrap_or(host);
+        // Strip an optional `:port` and brackets without destroying a bare
+        // IPv6 literal (`2001:db8::5` must not become `2001`).
+        let trimmed = host.trim().trim_start_matches('[');
+        let clean_host = match trimmed.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => trimmed.trim_end_matches(']'),
+        };
         if let Ok(parsed_ip) = clean_host.parse::<IpAddr>() {
             return self.matches_ip(parsed_ip);
         }
@@ -210,6 +216,21 @@ impl RouteMatcher {
             }
         }
         self.fqdn_includes.len()
+    }
+
+    /// Picks a lightweight CONNECT target for the periodic session-keepalive probe.
+    /// Prefers exact FQDN includes (real registered apps); falls back to the bare
+    /// base domain of the first wildcard include.
+    pub fn keepalive_authority(&self) -> Option<String> {
+        for pat in &self.fqdn_includes {
+            if let DomainPattern::Exact(e) = pat {
+                return Some(e.clone());
+            }
+        }
+        self.fqdn_includes.iter().find_map(|pat| match pat {
+            DomainPattern::Wildcard(base) => Some(base.clone()),
+            DomainPattern::Exact(_) => None,
+        })
     }
 }
 

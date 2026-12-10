@@ -1,0 +1,1843 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 2f97177..dbd4a71 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -22,6 +22,14 @@ Several components interact with Cisco Secure Access cloud endpoints (`*.ztna.ss
+   - **Keepalive, Suspend/Resume Recovery & Window Sizes:** Maintain the 30-second HTTP/2 `PING` keepalive task (with `10s` `PONG` timeout), pre-flight viability checks (`CachedH2Client::check_viability` verifying route source-IP consistency and `SystemTime` `PONG` age across OS sleep), bounded `CONNECT`/handshake timeouts, Linux `TCP_USER_TIMEOUT`, and elevated initial stream/connection window sizes (`1 MiB` / `4 MiB`).
+   - **Flow Posture Headers:** Every HTTP/2 `CONNECT` and `CONNECT-UDP` request must attach `x-acidex-*` headers via `FlowMetadataProvider::append_headers`.
+   - **UDP Tunneling (`CONNECT-UDP` / RFC 9298 MASQUE):** Non-DNS corporate UDP flows in TUN mode use Extended `CONNECT` (`:protocol = "CONNECT-UDP"`, `:scheme = "https"`, `:authority = <proxy_host>`, `:path = "/.well-known/masque/udp/<host>/<port>/"`) with RFC 9297 `DATAGRAM` capsules (`Capsule Type = 0x00`, QUIC varint length `1 + payload.len()`, `Context ID = 0x00`).
++  - **Block alerts:** A `403` is not just a status code — the official proxy attaches `alert_category` / `alert_code` / `short_message` / `long_message` / `url_label` / `show_to_user` / destinations, either as plain JSON in one header or as base64 JSON per header. `block_alert.rs` parses both, de-duplicates by `(category, code)`, and `mux.rs` attaches the summary to the bail message so the flow log and `status` keep the reason. When decoding base64, try the four engines (`STANDARD`, `STANDARD_NO_PAD`, `URL_SAFE`, `URL_SAFE_NO_PAD`) — stripping `=` corrupts the final quantum.
++- **Headend Steering, Pause & Flow Log (`src/dataplane/steering.rs`, `flowlog.rs`, `captive_portal.rs`):**
++  - **One mux per headend.** `MuxSet` holds an `Http2MuxTransport` per `proxy_server`; the posture cookie and the `407` realm are per headend, so sharing a mux would replay headend A's cookie to headend B. `cookie_key` in `mux.rs` keeps the cookie buckets separate as well.
++  - **Most-specific rule wins:** exact FQDN (`1000+len`) > wildcard (`100+suffix_len`) > CIDR (`2000+prefix_len`), plus the config's `priority`.
++  - **`host:port` splitting must tolerate bare IPv6 literals.** `split_once(':')` / `split(':').next()` silently truncate `fd00:64::1`; wrap the bracketed form first, strip a `:port` only when the port is all digits *and* the host has no colon, then trim brackets and lowercase. This bug class already existed in three places (steering, router, mux).
++  - **Pause semantics** mirror the official strings (`max_pause_duration_s`, `pause_expires_at`, `collectProxyConfigPauseReasons`, `" already paused by higher priority mechanism:"`): time-boxed and auto-expiring, `pausable=false` refuses user pauses, and a non-`user` source (`mdm`, `policy`, `captive-portal`) cannot be overridden. `MuxSet::resolve` **fails the flow with a reason** rather than silently tunnelling.
++  - **Flow log** is JSONL with the same field names as the official 55-column SQLite schema (`process_name`, `process_pid`, `dest_fqdn`, `synthetic_ip_address`, `verdict`, `match_rule_type`, `tunnel_type`, `traceparent`, `upload_bytes`, `download_bytes`). Writes go through a bounded channel (`CHANNEL_DEPTH = 4096`); overflow bumps `dropped_entries` and must never block a data-plane task. Process attribution is `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` + `QueryFullProcessImageNameW` on Windows, `/proc/net/tcp{,6}` inode → `/proc/*/fd` on Linux.
++  - **Captive portal:** probe `http://www.msftconnecttest.com/connecttest.txt` (and the `ipv6.` twin) expecting `Microsoft Connect Test`. Use `redirect(Policy::none())` so a portal redirect is *visible* instead of followed. While a portal is up, pause every config with source `captive-portal` and re-probe every 30 s so the pause lifts on its own.
+ - **ConfigSync over HTTP/1.1 mTLS (`src/control/sync.rs`):**
+   - Unlike the data plane (which negotiates ALPN `h2`), `ConfigSync` communicates over mTLS using **HTTP/1.1** (`TlsConfig::for_http1`).
+   - It sends a `POST` request with the serialized `AcidexPayload` JSON body and headers `x-zta-accept-config-schema-version: 2, 1`, `x-zta-enrollment-id`, `x-request-id`, and `If-None-Match` (when an ETag is cached).
+diff --git a/docs/architecture.md b/docs/architecture.md
+index ed95fb2..5a1fd6b 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -313,7 +313,14 @@ Process attribution is `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_ALL`) +
+ `/proc/*/fd` on Linux. **Captive portals** (`captive_portal.rs`) are detected with
+ the Windows `connecttest.txt` probes; while one is active, every config is paused
+ with source `captive-portal` so the login page is reachable, and the pause lifts
+-automatically once the probe answers correctly again.
++automatically once the probe answers correctly again. **Block alerts**
++(`block_alert.rs`) recover the structured reason a proxy `403` carries
++(`alert_category`, `alert_code`, `short_message`, `long_message`, `url_label`,
++`show_to_user`, destinations). The value is either plain JSON in one header or a
++base64 JSON blob per header — `decode_payload` tries the four base64 engines
++rather than stripping `=`, which would corrupt the final quantum. Alerts are
++de-duplicated by `(category, code)` with a `count` and `MAX_ALERTS = 32`
++least-recently-seen eviction, and `status` lists them.
+ 
+ ### 4.2 Local SOCKS5h Proxy Server (`socks5.rs`)
+ 
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 09558ea..b375356 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -413,6 +413,34 @@ open-cisco-zta reenroll
+ 
+ ---
+ 
++### `diag-export`
++
++Bundles everything a support engineer asks for into a single JSON file:
++`environment`, `status` (structured), `block_alerts`, `flow_counters`,
++`pause_state`, the tail of the flow log, and the tails of the two most recent
++`.log` files.
++
++```bash
++open-cisco-zta diag-export [OPTIONS]
++```
++
++| Flag / Option | Type | Default | Description |
++| :--- | :--- | :--- | :--- |
++| `--output <PATH>` | Path | `<config-dir>/diag-export-<unix>.json` | Where to write the bundle. |
++| `--flowlog-bytes <N>` | u64 | `2097152` | How many bytes of the flow-log tail to include. |
++| `--log-tail-lines <N>` | usize | `200` | Lines of each recent `.log` file (`0` disables). |
++
++The bundle contains **no private keys, tokens or enrollment cookies**, so it
++can be attached to a ticket as-is. It is deliberately plain JSON rather than a
++tar.gz: no new dependency, and it diffs readably.
++
++```bash
++open-cisco-zta diag-export --output /tmp/ztna-diag.json
++jq '.flow_log | group_by(.verdict) | map({v: .[0].verdict, n: length})' /tmp/ztna-diag.json
++```
++
++---
++
+ ## 🌐 Environment Variables
+ 
+ > **Naming (r1+)**: every runtime knob is `ZTA_*`. The earlier
+@@ -431,6 +459,8 @@ open-cisco-zta reenroll
+ | `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
+ | `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the token's JWT `exp` at which a refresh fires (default `5`). After each successful auth the next refresh is scheduled from that token's own `exp` minus this margin — no fixed interval. Cisco tokens carry `exp` ~1 year out but are revoked early via `reauth-trigger: policy-based`, so in practice most renewals are still driven by a `407`; the exp timer mainly covers long-lived tokens. A token without a readable `exp` stays strictly reactive. |
+ | `ZTA_REPLAY_HOLD_SECS` | How long a request that hit a proxy `407` is held while the auto-reauth supervisor fetches a fresh token, after which the same request is replayed transparently (default `90`, covering the observed full browser re-auth). `0` disables holding — the request fails immediately as in older builds. Only effective when `ZTA_AUTO_REAUTH` is on. |
++| `ZTA_FLOWLOG` | Set to `1`/`true` to enable the JSONL flow log. Default off: it is a debugging aid, not something to leave on for every user. `status` reports counters and the log path either way. |
++| `ZTA_FLOWLOG_DIR` | Override the flow-log directory (default `<config-dir>/flowlog`). Rotates at 32 MiB, three generations. |
+ | `CI` | When set to `1` or `true`, automatically disables release update checks. |
+ | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
+ | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |
+diff --git a/docs/features.md b/docs/features.md
+index 18a8783..c4276ff 100644
+--- a/docs/features.md
++++ b/docs/features.md
+@@ -126,7 +126,7 @@ Traditional DNS queries for internal enterprise domains often fail or leak when
+ 
+ - **Flow log (`flows.jsonl`):** One JSON object per flow with `verdict`, `dest_fqdn`/`dest_ip`, `synthetic_ip_address`, `match_rule_type`, `process_name`/`process_pid`, byte counts, `duration_ms` and a `traceparent`, written through a bounded channel so a slow disk never stalls the data plane.
+ - **Block alerts:** A proxy `403` carries `alert_category` / `alert_code` / messages; these are parsed (plain or base64 JSON), de-duplicated and listed by `status`.
+-- **Counters & posture freshness:** `status` reports flow counters, dropped flow-log entries, and whether device posture is stale (with the actionability of the last failure).
++- **Counters:** `status` reports flow counters and dropped flow-log entries.
+ - **`diag-export`:** Bundles all of the above plus a policy summary and log tails into one JSON file for support tickets — with no keys, tokens or cookies.
+ 
+ ### 11. Non-Blocking Update Notifications
+diff --git a/src/cli.rs b/src/cli.rs
+index 9cf5862..253c6f8 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -385,4 +385,26 @@ pub(crate) enum Commands {
+         #[arg(long, help = "Show what would be removed without changing anything")]
+         dry_run: bool,
+     },
++
++    #[command(
++        about = "Bundle diagnostics (status, flow log tail, block alerts, pause state) into one JSON file for a support ticket"
++    )]
++    DiagExport {
++        #[arg(long, help = "Output path (default: <config-dir>/diag-export-<unix>.json)")]
++        output: Option<PathBuf>,
++
++        #[arg(
++            long,
++            default_value_t = 2 * 1024 * 1024,
++            help = "How many bytes of the flow log tail to include"
++        )]
++        flowlog_bytes: u64,
++
++        #[arg(
++            long,
++            default_value_t = 200,
++            help = "Lines of each recent .log file to include (0 disables)"
++        )]
++        log_tail_lines: usize,
++    },
+ }
+diff --git a/src/commands/diag.rs b/src/commands/diag.rs
+index de59a15..eae4a3f 100644
+--- a/src/commands/diag.rs
++++ b/src/commands/diag.rs
+@@ -179,10 +179,105 @@ pub(crate) async fn cmd_status(mgr: &ConfigManager) -> Result<()> {
+         println!("         (Run `open-cisco-zta enroll` to generate client credentials)");
+     }
+ 
++    print_flow_counts(mgr.base_dir());
++
+     println!("\n======================================");
+     Ok(())
+ }
+ 
++/// Flow counters and block alerts.
++///
++/// The counters are process-lifetime (in-memory), so `status` is run from a
++/// *separate* process and will normally report zeros. The on-disk flow log is
++/// therefore summarised too — that is the number a support engineer actually
++/// wants when asking "was this flow tunnelled?".
++fn print_flow_counts(base_dir: &std::path::Path) {
++    use open_cisco_zta::dataplane::{block_alert, flowlog};
++
++    println!("\n[Flow Statistics]");
++    let counters = flowlog::counters_snapshot();
++    let live = counters.tunnelled_tcp
++        + counters.tunnelled_udp
++        + counters.direct_tcp
++        + counters.blocked_tcp
++        + counters.blocked_udp
++        + counters.failed;
++    if live > 0 {
++        println!("  Tunnelled TCP    : {}", counters.tunnelled_tcp);
++        println!("  Tunnelled UDP    : {}", counters.tunnelled_udp);
++        println!("  Direct TCP       : {}", counters.direct_tcp);
++        println!("  Blocked TCP      : {}", counters.blocked_tcp);
++        println!("  Blocked UDP      : {}", counters.blocked_udp);
++        println!("  Failed           : {}", counters.failed);
++    } else {
++        println!("  In-process counters: (none — `status` runs in its own process)");
++    }
++    println!("  Dropped entries  : {}", flowlog::dropped_entries());
++
++    let dir = std::env::var(flowlog::DIR_ENV)
++        .map(PathBuf::from)
++        .unwrap_or_else(|_| base_dir.join("flowlog"));
++    let active = dir.join(flowlog::FILE_NAME);
++    if active.exists() {
++        match fs::metadata(&active) {
++            Ok(m) => println!("  Flow log         : {:?} ({} bytes)", active, m.len()),
++            Err(_) => println!("  Flow log         : {:?}", active),
++        }
++        println!(
++            "  Recent verdicts  : {}",
++            summarise_flow_log(&active).unwrap_or_else(|| "(unreadable)".to_string())
++        );
++    } else {
++        println!("  Flow log         : (not created yet — starts with `run`)");
++    }
++
++    let alerts = block_alert::snapshot();
++    println!("\n[Block Alerts]");
++    if alerts.is_empty() {
++        println!("  (none)");
++    } else {
++        for a in alerts.iter().take(10) {
++            println!("  - {}", a.summary());
++        }
++        if alerts.len() > 10 {
++            println!("  ... and {} more", alerts.len() - 10);
++        }
++    }
++}
++
++/// Tails the active flow log (bounded) and counts verdicts.
++fn summarise_flow_log(path: &std::path::Path) -> Option<String> {
++    use std::io::{BufRead, BufReader, Seek, SeekFrom};
++    let file = fs::File::open(path).ok()?;
++    let len = file.metadata().ok()?.len();
++    let mut reader = BufReader::new(file);
++    // Only the tail matters; the head of a 32 MiB file is stale.
++    let window: u64 = 512 * 1024;
++    if len > window {
++        reader.seek(SeekFrom::Start(len - window)).ok()?;
++    }
++    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
++    for line in reader.lines().map_while(Result::ok) {
++        // A partial first line after seeking is simply skipped by the parse.
++        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
++            continue;
++        };
++        if let Some(verdict) = v.get("verdict").and_then(|x| x.as_str()) {
++            *counts.entry(verdict.to_string()).or_default() += 1;
++        }
++    }
++    if counts.is_empty() {
++        return Some("(empty)".to_string());
++    }
++    Some(
++        counts
++            .iter()
++            .map(|(k, v)| format!("{} {}", k, v))
++            .collect::<Vec<_>>()
++            .join(", "),
++    )
++}
++
+ /// Run the ACME certificate issuance from persisted state (done_jwt.txt).
+ /// The DPoP signer is auto-matched against the done-jwt `dha_pub_key_hash`
+ /// (RFC 7638 thumbprint): CNG KSP container, dha_dpop_key.pem, or dpop_key.pem.
+@@ -362,3 +457,186 @@ pub(crate) async fn cmd_token_grant(
+     }
+     Ok(())
+ }
++
++/// Bundles diagnostics into a single JSON file for a support ticket.
++///
++/// Deliberately a plain JSON document rather than a tar.gz: no new dependency
++/// (the build has no C toolchain), it diffs readably in a ticket, and `jq` can
++/// slice it. Everything included is either already local or derived from it.
++/// Secret material (private keys, tokens, the enrollment cookie) is excluded —
++/// the bundle is meant to be attachable to a ticket as-is.
++pub(crate) async fn cmd_diag_export(
++    mgr: &ConfigManager,
++    output: Option<PathBuf>,
++    flowlog_bytes: u64,
++    log_tail_lines: usize,
++) -> Result<()> {
++    use open_cisco_zta::dataplane::{block_alert, flowlog};
++
++    let base = mgr.base_dir();
++    let out_path = output.unwrap_or_else(|| {
++        let ts = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_secs())
++            .unwrap_or(0);
++        base.join(format!("diag-export-{}.json", ts))
++    });
++    if let Some(parent) = out_path.parent() {
++        fs::create_dir_all(parent).ok();
++    }
++
++    let mut bundle = serde_json::Map::new();
++    bundle.insert(
++        "environment".into(),
++        serde_json::json!({
++            "client_version": env!("CARGO_PKG_VERSION"),
++            "os": std::env::consts::OS,
++            "arch": std::env::consts::ARCH,
++            "config_dir": base.display().to_string(),
++            "flowlog_enabled": std::env::var(flowlog::ENABLE_ENV).ok(),
++            "exported_unix": std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
++        }),
++    );
++    bundle.insert("status".into(), render_status_json(mgr));
++    bundle.insert(
++        "block_alerts".into(),
++        serde_json::to_value(block_alert::snapshot()).unwrap_or_default(),
++    );
++    bundle.insert(
++        "flow_counters".into(),
++        serde_json::json!({
++            "in_process": flowlog::counters_snapshot(),
++            "dropped_entries": flowlog::dropped_entries(),
++        }),
++    );
++    bundle.insert("pause_state".into(), render_pause_state(base));
++
++    // Flow-log tail, parsed where possible so the consumer gets objects.
++    let dir = std::env::var(flowlog::DIR_ENV)
++        .map(PathBuf::from)
++        .unwrap_or_else(|_| base.join("flowlog"));
++    let active = dir.join(flowlog::FILE_NAME);
++    let flow_entries: Vec<serde_json::Value> = tail_bytes(&active, flowlog_bytes)
++        .map(|tail| {
++            String::from_utf8_lossy(&tail)
++                .lines()
++                .filter_map(|l| serde_json::from_str(l).ok())
++                .take(5000)
++                .collect()
++        })
++        .unwrap_or_default();
++    bundle.insert("flow_log".into(), serde_json::json!(flow_entries));
++
++    if log_tail_lines > 0 {
++        let logs: serde_json::Map<String, serde_json::Value> =
++            recent_log_tails(base, log_tail_lines)
++                .into_iter()
++                .map(|(name, data)| {
++                    (
++                        name,
++                        serde_json::Value::String(String::from_utf8_lossy(&data).to_string()),
++                    )
++                })
++                .collect();
++        bundle.insert("logs".into(), serde_json::Value::Object(logs));
++    }
++
++    let json = serde_json::to_vec_pretty(&serde_json::Value::Object(bundle))?;
++    fs::write(&out_path, &json).with_context(|| format!("write {:?}", out_path))?;
++
++    println!("=== Diagnostic export ===");
++    println!("  Bundle  : {:?}", out_path);
++    println!("  Size    : {} bytes", json.len());
++    println!("  Sections: environment, status, block_alerts, flow_counters,");
++    println!("            pause_state, flow_log, logs");
++    println!();
++    println!("No private keys, tokens or enrollment cookies are included.");
++    Ok(())
++}
++
++/// Last `n` bytes of a file, starting at a line boundary when possible.
++fn tail_bytes(path: &std::path::Path, n: u64) -> Option<Vec<u8>> {
++    use std::io::{Read, Seek, SeekFrom};
++    let mut f = fs::File::open(path).ok()?;
++    let len = f.metadata().ok()?.len();
++    let start = len.saturating_sub(n);
++    f.seek(SeekFrom::Start(start)).ok()?;
++    let mut buf = Vec::new();
++    f.read_to_end(&mut buf).ok()?;
++    if start > 0 {
++        // Drop the partial first line.
++        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
++            buf.drain(..=pos);
++        }
++    }
++    Some(buf)
++}
++
++/// Tails the two most recently modified `.log` files in the config directory.
++fn recent_log_tails(base: &std::path::Path, lines: usize) -> Vec<(String, Vec<u8>)> {
++    use std::io::{BufRead, BufReader};
++    let mut logs: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(base)
++        .into_iter()
++        .flatten()
++        .flatten()
++        .filter(|e| e.path().extension().map(|x| x == "log").unwrap_or(false))
++        .filter_map(|e| {
++            let m = e.metadata().ok()?;
++            Some((m.modified().ok()?, e.path()))
++        })
++        .collect();
++    logs.sort_by(|a, b| b.0.cmp(&a.0));
++
++    logs.into_iter()
++        .take(2)
++        .filter_map(|(_, path)| {
++            let f = fs::File::open(&path).ok()?;
++            let all: Vec<String> = BufReader::new(f).lines().map_while(Result::ok).collect();
++            let start = all.len().saturating_sub(lines);
++            let name = path.file_name()?.to_string_lossy().to_string();
++            Some((name, all[start..].join("\n").into_bytes()))
++        })
++        .collect()
++}
++
++/// Pause state as data, without the internal file layout.
++fn render_pause_state(base: &std::path::Path) -> serde_json::Value {
++    let path = base.join("pause_state.json");
++    fs::read_to_string(&path)
++        .ok()
++        .and_then(|s| serde_json::from_str(&s).ok())
++        .unwrap_or(serde_json::json!({ "entries": {} }))
++}
++
++/// Structured version of the `status` report.
++fn render_status_json(mgr: &ConfigManager) -> serde_json::Value {
++    let enrollment = match mgr.load_enrollment() {
++        Ok(e) => serde_json::json!({
++            "ok": true,
++            "org_id": e.org_id,
++            "user_id": e.user_id,
++            "ztna_device_id": e.ztna_device_id,
++            "config_sync_url": e.config_sync_url,
++            "identity_source": e.cert_source.clone().unwrap_or_else(|| "local-pem".into()),
++            "cert_thumbprint": e.cert_thumbprint,
++            "os_profile": e.os_profile,
++        }),
++        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:?}") }),
++    };
++    let policy = match mgr.load_ztna_config() {
++        Ok(cfg) => {
++            let matcher = RouteMatcher::from_resource_configs(&cfg.resource_configs);
++            serde_json::json!({
++                "ok": true,
++                "resources": cfg.resource_configs.len(),
++                "cidr_includes": matcher.cidr_includes_count(),
++                "fqdn_includes": matcher.fqdn_includes_count(),
++                "proxy_configs": cfg.proxy_configs.as_ref().map(|v| v.len()).unwrap_or(0),
++                "proxy_servers": cfg.proxy_servers.as_ref().map(|v| v.len()).unwrap_or(0),
++            })
++        }
++        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:?}") }),
++    };
++    serde_json::json!({ "enrollment": enrollment, "policy": policy })
++}
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index e91de5f..a738b24 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -130,6 +130,10 @@ pub(crate) async fn cmd_run(
+     // replaces the live windows-store identity silently.
+     open_cisco_zta::control::renewal::spawn_renewal_watch(mgr.base_dir().to_path_buf());
+ 
++    // Flow log: one JSON line per flow with process attribution. Writes go
++    // through a bounded channel and never block the data plane.
++    open_cisco_zta::dataplane::flowlog::init(mgr.base_dir());
++
+     // Spawn periodic 24-hour update checker task for long-running daemon
+     let update_base_dir = mgr.base_dir().to_path_buf();
+     tokio::spawn(async move {
+@@ -278,6 +282,18 @@ pub(crate) async fn cmd_run(
+     // official Duo Desktop agent is stopped. See docs/posture-keepalive.md.
+     open_cisco_zta::dataplane::posture_report::spawn(mgr.base_dir().to_path_buf(), &enrollment.org_id);
+ 
++    // Captive-portal watchdog. On a hotel/airport network the portal intercepts
++    // everything, so keeping the TUN takeover active makes the login page
++    // unreachable (it resolves to a fake IP). The official agent
++    // ("captive portal detected, will disable interception") suspends the
++    // dataplane until the portal is cleared; we express that as a
++    // `captive-portal`-sourced pause on every proxy config, which `MuxSet`
++    // already honours per flow, and re-probe so it lifts automatically.
++    let captive_probe_url = ztna_config
++        .global_settings
++        .as_ref()
++        .and_then(|g| g.captive_probe_url.clone());
++    spawn_captive_portal_watch(Arc::clone(&mux), captive_probe_url);
+ 
+     // Start SOCKS5h server
+     let socks_server = Socks5Server::new(socks_addr, Arc::clone(&router), Arc::clone(&mux));
+@@ -475,3 +491,68 @@ pub(crate) async fn cmd_run(
+     Ok(())
+ }
+ 
++/// Re-probes the Windows connectivity endpoint and pauses/resumes every proxy
++/// config accordingly.
++///
++/// Runs independently of `Run`'s signal handling so a portal appearing mid-session
++/// is noticed even when no config sync happens.
++fn spawn_captive_portal_watch(
++    mux: Arc<open_cisco_zta::dataplane::steering::MuxSet>,
++    probe_url: Option<String>,
++) {
++    tokio::spawn(async move {
++        use open_cisco_zta::dataplane::captive_portal::{self, PortalState};
++
++        let config_ids = mux.selector().config_ids();
++        let mut paused: Vec<String> = Vec::new();
++        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
++        interval.tick().await; // first tick is immediate
++
++        loop {
++            interval.tick().await;
++            let state = captive_portal::default_probes(probe_url.as_deref()).await;
++
++            match state {
++                PortalState::Active {
++                    ref probe_url,
++                    ref detail,
++                } => {
++                    if paused.is_empty() {
++                        tracing::warn!(
++                            "Captive portal detected via {} ({}); suspending ZTNA interception until it clears",
++                            probe_url,
++                            detail
++                        );
++                    }
++                    paused.clear();
++                    for id in &config_ids {
++                        // A generous window: we re-probe every 30 s and refresh
++                        // the pause, so the exact expiry only matters if this
++                        // task dies while a portal is still up.
++                        match mux
++                            .pause_book()
++                            .pause(id, "captive portal detected", state.as_source(), 600)
++                            .await
++                        {
++                            Ok(_) => paused.push(id.clone()),
++                            Err(e) => tracing::debug!("portal pause for {} skipped: {}", id, e),
++                        }
++                    }
++                }
++                PortalState::Inactive => {
++                    if !paused.is_empty() {
++                        tracing::info!("Captive portal cleared; resuming ZTNA interception");
++                        for id in paused.drain(..) {
++                            let _ = mux.pause_book().unpause(&id).await;
++                        }
++                        mux.reset_connections("captive portal cleared").await;
++                    }
++                }
++                PortalState::Unknown { detail } => {
++                    // No connectivity at all: leave the current state alone.
++                    tracing::debug!("captive portal probe inconclusive: {}", detail);
++                }
++            }
++        }
++    });
++}
+diff --git a/src/dataplane/block_alert.rs b/src/dataplane/block_alert.rs
+new file mode 100644
+index 0000000..927925c
+--- /dev/null
++++ b/src/dataplane/block_alert.rs
+@@ -0,0 +1,262 @@
++//! Block alerts returned by the proxy on a `403`.
++//!
++//! The official agent parses the block response headers into a structured alert
++//! (`DataplaneNotificationHandler::handleBlockAlert` /
++//! `extractBlockAlertsFromHeaders`) and surfaces it to the UI and to the flow
++//! log, keyed by `alert_category` + `alert_code` with `short_message` /
++//! `long_message` / `tile_message` / `toast_message` / `url_label` /
++//! `show_to_user`. Categories seen in the portable policy strings include
++//! `policy_error`, `posture_error` and `connectivity_error`.
++//!
++//! We do not have the header *name*, only the field names inside it (`zta_details`
++//! indexes the object, `alert_category` etc. are its members), so the parser
++//! scans every response header whose value looks like the payload: either a
++//! JSON object or base64-encoded JSON. That matches the official behaviour
++//! ("Missing alert code" / "Missing alert category" / "Missing alert message" /
++//! "Missing alert title" are the four required members) without guessing a name
++//! that would silently go stale.
++
++use base64::Engine as _;
++use std::collections::BTreeMap;
++
++/// Alerts kept for `status` / `diag`. The official agent de-duplicates and
++/// throttles ("throttling as it was recently reported"), so do we: one entry per
++/// `(category, code)` with a count.
++const MAX_ALERTS: usize = 32;
++
++#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
++pub struct BlockAlert {
++    /// `policy_error` / `posture_error` / `connectivity_error` / ...
++    pub category: String,
++    /// Machine-readable code, e.g. `POLICY_DENIED`.
++    pub code: String,
++    pub title: Option<String>,
++    pub short_message: Option<String>,
++    pub long_message: Option<String>,
++    pub tile_message: Option<String>,
++    pub toast_message: Option<String>,
++    pub url_label: Option<String>,
++    /// Whether the UI is expected to tell the user about this alert.
++    pub show_to_user: bool,
++    /// Flow authority that triggered it (`destinations` / `destination`).
++    pub destination: Option<String>,
++    pub first_seen_unix: u64,
++    pub last_seen_unix: u64,
++    pub count: u64,
++}
++
++impl BlockAlert {
++    /// One-line rendering for CLI output.
++    pub fn summary(&self) -> String {
++        let msg = self
++            .short_message
++            .as_deref()
++            .or(self.title.as_deref())
++            .or(self.long_message.as_deref())
++            .unwrap_or("(no message)");
++        format!(
++            "{} / {} — {} (x{}{})",
++            self.category,
++            self.code,
++            msg,
++            self.count,
++            self.destination
++                .as_deref()
++                .map(|d| format!(", last dest {}", d))
++                .unwrap_or_default()
++        )
++    }
++}
++
++/// Parses a single header value; `None` if it does not carry an alert.
++pub fn parse_header_value(value: &str) -> Option<BlockAlert> {
++    let json = decode_payload(value)?;
++    let obj = json.get("zta_details").unwrap_or(&json);
++    from_json(obj)
++}
++
++/// Parses the whole header map, preferring a value that carries `zta_details`.
++pub fn parse_headers(headers: &http::HeaderMap) -> Option<BlockAlert> {
++    headers
++        .iter()
++        .filter_map(|(_, v)| v.to_str().ok())
++        .filter_map(parse_header_value)
++        .next()
++}
++
++fn decode_payload(value: &str) -> Option<serde_json::Value> {
++    let trimmed = value.trim();
++    if trimmed.starts_with('{') {
++        return serde_json::from_str(trimmed).ok();
++    }
++    // Official string: " while base64-decoding " — the payload may be encoded.
++    // Try padded, unpadded and URL-safe alphabets; stripping `=` blindly would
++    // corrupt the final quantum.
++    const DECODERS: [&base64::engine::general_purpose::GeneralPurpose; 4] = [
++        &base64::engine::general_purpose::STANDARD,
++        &base64::engine::general_purpose::STANDARD_NO_PAD,
++        &base64::engine::general_purpose::URL_SAFE,
++        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
++    ];
++    DECODERS
++        .iter()
++        .filter_map(|engine| engine.decode(trimmed).ok())
++        .find_map(|raw| serde_json::from_slice(&raw).ok())
++}
++
++fn from_json(v: &serde_json::Value) -> Option<BlockAlert> {
++    // The official parser requires all four: code, category, message, title.
++    let code = v.get("alert_code")?.as_str()?.trim().to_string();
++    let category = v.get("alert_category")?.as_str()?.trim().to_string();
++    if code.is_empty() || category.is_empty() {
++        return None;
++    }
++    let s = |k: &str| {
++        v.get(k)
++            .and_then(|x| x.as_str())
++            .map(|x| x.trim().to_string())
++            .filter(|x| !x.is_empty())
++    };
++    let dest = s("destination").or_else(|| {
++        v.get("destinations")
++            .and_then(|d| d.as_array())
++            .and_then(|a| a.first())
++            .and_then(|d| d.as_str())
++            .map(str::to_string)
++    });
++    let now = now_unix();
++    Some(BlockAlert {
++        category,
++        code,
++        title: s("title"),
++        short_message: s("short_message"),
++        long_message: s("long_message"),
++        tile_message: s("tile_message"),
++        toast_message: s("toast_message"),
++        url_label: s("url_label"),
++        show_to_user: v
++            .get("show_to_user")
++            .and_then(|b| b.as_bool())
++            .unwrap_or(false),
++        destination: dest,
++        first_seen_unix: now,
++        last_seen_unix: now,
++        count: 1,
++    })
++}
++
++fn now_unix() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
++}
++
++static ALERTS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<(String, String), BlockAlert>>> =
++    std::sync::OnceLock::new();
++
++fn store() -> &'static std::sync::Mutex<BTreeMap<(String, String), BlockAlert>> {
++    ALERTS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
++}
++
++/// Records an alert, throttling repeats the same way the official handler does.
++pub fn record(alert: BlockAlert) {
++    let Ok(mut map) = store().lock() else { return };
++    let key = (alert.category.clone(), alert.code.clone());
++    match map.get_mut(&key) {
++        Some(existing) => {
++            existing.count += 1;
++            existing.last_seen_unix = alert.last_seen_unix;
++            if alert.destination.is_some() {
++                existing.destination = alert.destination;
++            }
++        }
++        None => {
++            if map.len() >= MAX_ALERTS {
++                // Evict the least recently seen rather than growing forever.
++                if let Some(oldest) = map
++                    .iter()
++                    .min_by_key(|(_, a)| a.last_seen_unix)
++                    .map(|(k, _)| k.clone())
++                {
++                    map.remove(&oldest);
++                }
++            }
++            map.insert(key, alert);
++        }
++    }
++}
++
++pub fn snapshot() -> Vec<BlockAlert> {
++    store()
++        .lock()
++        .map(|m| m.values().cloned().collect())
++        .unwrap_or_default()
++}
++
++pub fn clear() {
++    if let Ok(mut m) = store().lock() {
++        m.clear();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use base64::engine::general_purpose::STANDARD as B64;
++
++    fn json_alert() -> String {
++        serde_json::json!({
++            "zta_details": {
++                "alert_category": "policy_error",
++                "alert_code": "POLICY_DENIED",
++                "title": "Access denied",
++                "short_message": "This resource is not allowed by policy.",
++                "show_to_user": true,
++                "destinations": ["app.corp.example:443"]
++            }
++        })
++        .to_string()
++    }
++
++    #[test]
++    fn parses_plain_json_header() {
++        let a = parse_header_value(&json_alert()).expect("alert");
++        assert_eq!(a.category, "policy_error");
++        assert_eq!(a.code, "POLICY_DENIED");
++        assert_eq!(
++            a.short_message.as_deref(),
++            Some("This resource is not allowed by policy.")
++        );
++        assert!(a.show_to_user);
++        assert_eq!(a.destination.as_deref(), Some("app.corp.example:443"));
++    }
++
++    #[test]
++    fn parses_base64_json_header() {
++        let encoded = B64.encode(json_alert());
++        let a = parse_header_value(&encoded).expect("alert");
++        assert_eq!(a.code, "POLICY_DENIED");
++    }
++
++    #[test]
++    fn rejects_unrelated_headers() {
++        assert!(parse_header_value("gzip, br").is_none());
++        assert!(parse_header_value(r#"{"foo":"bar"}"#).is_none());
++        assert!(parse_header_value(
++            r#"{"alert_category":"policy_error"}"#
++        )
++        .is_none());
++    }
++
++    #[test]
++    fn repeats_are_aggregated_not_duplicated() {
++        clear();
++        record(parse_header_value(&json_alert()).unwrap());
++        record(parse_header_value(&json_alert()).unwrap());
++        let all = snapshot();
++        assert_eq!(all.len(), 1);
++        assert_eq!(all[0].count, 2);
++        clear();
++    }
++}
+diff --git a/src/dataplane/captive_portal.rs b/src/dataplane/captive_portal.rs
+new file mode 100644
+index 0000000..75113e5
+--- /dev/null
++++ b/src/dataplane/captive_portal.rs
+@@ -0,0 +1,155 @@
++//! Captive-portal detection, mirroring `CaptivePortalDetectionService`.
++//!
++//! Why this matters for a ZTNA client: on a hotel/airport network the portal
++//! intercepts *everything* until the user authenticates. If we keep the TUN
++//! takeover and the fake-IP DNS answers in place, the portal's redirect page
++//! resolves to a fake IP, the user's browser talks to the ZTNA proxy about an
++//! address it cannot reach, and the login page never loads — the machine looks
++//! broken. The official agent detects the portal and then
++//! **"captive portal detected, will disable interception"**.
++//!
++//! Detection uses the same probes Windows itself uses:
++//! `http://www.msftconnecttest.com/connecttest.txt` (and the IPv6 twin), which
++//! must return exactly `Microsoft Connect Test` with a `200`. Any other body or
++//! status — a redirect, a portal's HTML page — means we are behind a portal.
++
++use std::time::Duration;
++
++/// Same probe URL the official agent adds first (`addProbeUrl`).
++pub const PROBE_URL: &str = "http://www.msftconnecttest.com/connecttest.txt";
++/// IPv6 twin, also present in the official binary.
++pub const PROBE_URL_V6: &str = "http://ipv6.msftconnecttest.com/connecttest.txt";
++/// Exact body Windows expects (`'Microsoft Connect Test'` in the official log).
++pub const EXPECTED_BODY: &str = "Microsoft Connect Test";
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum PortalState {
++    /// Probes answered with the expected body: normal connectivity.
++    Inactive,
++    /// A probe was intercepted or answered unexpectedly.
++    Active { probe_url: String, detail: String },
++    /// The probe failed at the network layer; say nothing about portals.
++    Unknown { detail: String },
++}
++
++impl PortalState {
++    pub fn is_active(&self) -> bool {
++        matches!(self, PortalState::Active { .. })
++    }
++
++    /// Persisted into the pause book as a `source`, so a portal pause is
++    /// distinguishable from a user pause and survives a restart.
++    pub fn as_source(&self) -> &'static str {
++        "captive-portal"
++    }
++}
++
++/// Probes the given URLs sequentially and stops at the first conclusive answer.
++pub async fn detect(probe_urls: &[String]) -> PortalState {
++    let client = match reqwest::Client::builder()
++        .timeout(Duration::from_secs(8))
++        // A portal's redirect must be visible, not silently followed.
++        .redirect(reqwest::redirect::Policy::none())
++        .build()
++    {
++        Ok(c) => c,
++        Err(e) => {
++            return PortalState::Unknown {
++                detail: format!("http client: {:#}", e),
++            }
++        }
++    };
++
++    let mut last: Option<PortalState> = None;
++    for url in probe_urls {
++        match client.get(url).send().await {
++            Ok(resp) => {
++                let status = resp.status();
++                let location = resp
++                    .headers()
++                    .get("location")
++                    .and_then(|v| v.to_str().ok())
++                    .map(str::to_string);
++                let body = resp.text().await.unwrap_or_default();
++                if status.is_redirection() {
++                    return PortalState::Active {
++                        probe_url: url.clone(),
++                        detail: format!(
++                            "HTTP {} redirect to {}",
++                            status.as_u16(),
++                            location.as_deref().unwrap_or("(no Location)")
++                        ),
++                    };
++                }
++                if !status.is_success() {
++                    return PortalState::Active {
++                        probe_url: url.clone(),
++                        detail: format!("HTTP {}", status.as_u16()),
++                    };
++                }
++                if body.trim() != EXPECTED_BODY {
++                    return PortalState::Active {
++                        probe_url: url.clone(),
++                        detail: format!("unexpected body {:?}", truncate(&body, 80)),
++                    };
++                }
++                return PortalState::Inactive;
++            }
++            Err(e) => {
++                last = Some(PortalState::Unknown {
++                    detail: format!("{}: {:#}", url, e),
++                });
++            }
++        }
++    }
++    last.unwrap_or(PortalState::Unknown {
++        detail: "no probe URL configured".to_string(),
++    })
++}
++
++fn truncate(s: &str, n: usize) -> String {
++    let clean = s.trim();
++    if clean.chars().count() <= n {
++        return clean.to_string();
++    }
++    clean.chars().take(n).collect::<String>() + "…"
++}
++
++/// Probes for the configured URLs, falling back to the Windows defaults.
++pub async fn default_probes(configured: Option<&str>) -> PortalState {
++    let urls: Vec<String> = match configured {
++        Some(c) if !c.trim().is_empty() => c
++            .split(',')
++            .map(|s| s.trim().to_string())
++            .filter(|s| !s.is_empty())
++            .collect(),
++        _ => vec![PROBE_URL.to_string(), PROBE_URL_V6.to_string()],
++    };
++    detect(&urls).await
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn active_state_is_reported_as_active() {
++        let s = PortalState::Active {
++            probe_url: PROBE_URL.to_string(),
++            detail: "HTTP 302".to_string(),
++        };
++        assert!(s.is_active());
++        assert!(!PortalState::Inactive.is_active());
++        assert!(!PortalState::Unknown {
++            detail: String::new()
++        }
++        .is_active());
++    }
++
++    #[test]
++    fn body_truncation_is_char_safe() {
++        let long = "é".repeat(200);
++        let t = truncate(&long, 80);
++        assert_eq!(t.chars().count(), 81); // 80 + ellipsis
++    }
++}
+diff --git a/src/dataplane/flowlog.rs b/src/dataplane/flowlog.rs
+new file mode 100644
+index 0000000..ada66ef
+--- /dev/null
++++ b/src/dataplane/flowlog.rs
+@@ -0,0 +1,558 @@
++//! Compact JSONL flow log with process attribution.
++//!
++//! The official agent writes a 55-column SQLite flow log (`FlowLogSql`,
++//! `FlowLogWriter`) whose most useful columns are the ones we cannot get from
++//! `tracing`: which **process** opened a flow, which rule matched, what the
++//! verdict was, and a correlatable `traceparent`.
++//!
++//! This module writes one JSON object per line instead of a database, for two
++//! reasons: no new dependency (and therefore no C toolchain in the build), and
++//! `diag export` can `grep`/`jq` it without a SQLite shell. Fields follow the
++//! official names where they exist (`process_name`, `process_pid`, `dest_fqdn`,
++//! `dest_port`, `synthetic_ip_address`, `verdict`, `match_rule_type`,
++//! `tunnel_type`, `upload_bytes`, `download_bytes`, `error`, `traceparent`).
++//!
++//! Writes are dropped rather than queued without bound: a full disk or a slow
++//! consumer must never stall the data plane, so every entry goes through a
++//! bounded channel and overflow increments `dropped_entries`.
++
++use std::io::Write;
++use std::net::{IpAddr, SocketAddr};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::OnceLock;
++use std::time::{SystemTime, UNIX_EPOCH};
++use tokio::sync::mpsc;
++
++/// Environment switch: `1` enables the flow log, `0` disables it. Absent means
++/// enabled on Windows/Linux where the TUN path runs.
++pub const ENABLE_ENV: &str = "ZTA_FLOWLOG";
++/// Overrides the log directory (default `<config dir>/flowlog`).
++pub const DIR_ENV: &str = "ZTA_FLOWLOG_DIR";
++/// File name inside the log directory.
++pub const FILE_NAME: &str = "flows.jsonl";
++/// Rotate once the active file passes this size.
++const MAX_BYTES_PER_FILE: u64 = 32 * 1024 * 1024;
++/// Keep this many rotated files.
++const MAX_ROTATED: usize = 3;
++const CHANNEL_DEPTH: usize = 4096;
++
++static DROPPED: AtomicU64 = AtomicU64::new(0);
++static SENDER: OnceLock<mpsc::Sender<Entry>> = OnceLock::new();
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Verdict {
++    /// Tunnelled through ZTNA.
++    Tunnelled,
++    /// Policy allows a direct connection.
++    Direct,
++    /// Blocked (no matching rule, paused config, or proxy refusal).
++    Blocked,
++    /// Policy matched but the flow never established.
++    Failed,
++}
++
++impl Verdict {
++    fn as_str(self) -> &'static str {
++        match self {
++            Verdict::Tunnelled => "tunnelled",
++            Verdict::Direct => "direct",
++            Verdict::Blocked => "blocked",
++            Verdict::Failed => "failed",
++        }
++    }
++}
++
++#[derive(Debug, Clone, serde::Serialize)]
++pub struct Entry {
++    pub ts_unix: u64,
++    /// `tcp` or `udp`.
++    pub protocol: &'static str,
++    /// `h2-connect` or `connect-udp`.
++    pub tunnel_type: &'static str,
++    pub verdict: &'static str,
++    /// The original destination as the application asked for it.
++    pub dest_fqdn: Option<String>,
++    pub dest_ip: Option<IpAddr>,
++    pub dest_port: u16,
++    /// Our allocated 198.18/15 or fd00:64::/96 address, when relevant.
++    pub synthetic_ip_address: Option<IpAddr>,
++    pub src_port: u16,
++    /// `fqdn`, `cidr`, or `default` — the rule family that matched.
++    pub match_rule_type: &'static str,
++    pub process_name: Option<String>,
++    pub process_pid: Option<u32>,
++    pub upload_bytes: u64,
++    pub download_bytes: u64,
++    pub duration_ms: u64,
++    pub error: Option<String>,
++    /// Same-format random 128-bit id, correlatable with a proxy request id.
++    pub traceparent: String,
++}
++
++impl Entry {
++    pub fn new(protocol: &'static str, tunnel_type: &'static str) -> Self {
++        Self {
++            ts_unix: SystemTime::now()
++                .duration_since(UNIX_EPOCH)
++                .map(|d| d.as_secs())
++                .unwrap_or(0),
++            protocol,
++            tunnel_type,
++            verdict: Verdict::Blocked.as_str(),
++            dest_fqdn: None,
++            dest_ip: None,
++            dest_port: 0,
++            synthetic_ip_address: None,
++            src_port: 0,
++            match_rule_type: "default",
++            process_name: None,
++            process_pid: None,
++            upload_bytes: 0,
++            download_bytes: 0,
++            duration_ms: 0,
++            error: None,
++            traceparent: new_traceparent(),
++        }
++    }
++
++    pub fn verdict(mut self, v: Verdict) -> Self {
++        self.verdict = v.as_str();
++        self
++    }
++
++    pub fn dest(mut self, ip: Option<IpAddr>, port: u16) -> Self {
++        self.dest_ip = ip;
++        self.dest_port = port;
++        self
++    }
++
++    pub fn src(mut self, src: SocketAddr) -> Self {
++        self.src_port = src.port();
++        self
++    }
++
++    pub fn bytes(mut self, up: u64, down: u64) -> Self {
++        self.upload_bytes = up;
++        self.download_bytes = down;
++        self
++    }
++
++    pub fn error(mut self, e: impl ToString) -> Self {
++        self.error = Some(e.to_string());
++        self
++    }
++
++    pub fn process(mut self, p: Option<ProcessId>) -> Self {
++        if let Some(p) = p {
++            self.process_name = p.name;
++            self.process_pid = Some(p.pid);
++        }
++        self
++    }
++
++    pub fn match_rule(mut self, rule_type: &'static str) -> Self {
++        self.match_rule_type = rule_type;
++        self
++    }
++
++    pub fn fqdn(mut self, fqdn: Option<String>) -> Self {
++        self.dest_fqdn = fqdn;
++        self
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ProcessId {
++    pub pid: u32,
++    pub name: Option<String>,
++}
++
++/// `00-<32 hex>-<16 hex>-01`, i.e. a W3C-traceparent-compatible prefix without
++/// the flags being meaningful (we are not in a trace context).
++fn new_traceparent() -> String {
++    let mut buf = [0u8; 24];
++    if openssl::rand::rand_bytes(&mut buf).is_err() {
++        for b in buf.iter_mut() {
++            *b = rand::random();
++        }
++    }
++    let hex: String = buf.iter().map(|b| format!("{:02x}", b)).collect();
++    format!("00-{}-{}-01", &hex[..32], &hex[32..])
++}
++
++fn enabled() -> bool {
++    match std::env::var(ENABLE_ENV).ok().as_deref() {
++        Some("0") | Some("false") => false,
++        Some("1") | Some("true") => true,
++        _ => cfg!(any(target_os = "linux", target_os = "windows")),
++    }
++}
++
++/// Starts the writer task. Idempotent; a second call is a no-op.
++pub fn init(base_dir: &Path) -> bool {
++    if !enabled() {
++        tracing::info!("flow log disabled ({}=0)", ENABLE_ENV);
++        return false;
++    }
++    if SENDER.get().is_some() {
++        return true;
++    }
++    let dir = std::env::var(DIR_ENV)
++        .map(PathBuf::from)
++        .unwrap_or_else(|_| base_dir.join("flowlog"));
++    if let Err(e) = std::fs::create_dir_all(&dir) {
++        tracing::warn!("flow log disabled: cannot create {:?}: {}", dir, e);
++        return false;
++    }
++    let (tx, mut rx) = mpsc::channel::<Entry>(CHANNEL_DEPTH);
++    if SENDER.set(tx).is_err() {
++        return true;
++    }
++
++    tracing::info!(
++        "flow log: {:?} (max {} MiB x {})",
++        dir.join(FILE_NAME),
++        MAX_BYTES_PER_FILE / 1048576,
++        MAX_ROTATED
++    );
++
++    tokio::spawn(async move {
++        let mut file = None;
++        while let Some(entry) = rx.recv().await {
++            if file.is_none() {
++                match open_active(&dir) {
++                    Ok(f) => file = Some(f),
++                    Err(e) => {
++                        tracing::warn!("flow log: cannot open {:?}: {}", dir, e);
++                        continue;
++                    }
++                }
++            }
++            let Some(f) = file.as_mut() else { continue };
++            match serde_json::to_string(&entry) {
++                Ok(line) => {
++                    if writeln!(f, "{}", line).is_err() || f.flush().is_err() {
++                        // Most likely a full disk: close and try a fresh file
++                        // on the next entry rather than dropping everything.
++                        tracing::warn!("flow log write failed; rotating");
++                        file = None;
++                    } else if f.metadata().map(|m| m.len() > MAX_BYTES_PER_FILE).unwrap_or(false) {
++                        file = None;
++                        rotate(&dir);
++                    }
++                }
++                Err(e) => tracing::debug!("flow log serialization failed: {}", e),
++            }
++        }
++    });
++
++    true
++}
++
++fn open_active(dir: &Path) -> std::io::Result<std::fs::File> {
++    std::fs::OpenOptions::new()
++        .create(true)
++        .append(true)
++        .open(dir.join(FILE_NAME))
++}
++
++fn rotate(dir: &Path) {
++    for i in (1..MAX_ROTATED).rev() {
++        let from = dir.join(format!("{}.{}", FILE_NAME, i));
++        let to = dir.join(format!("{}.{}", FILE_NAME, i + 1));
++        let _ = std::fs::rename(from, to);
++    }
++    let _ = std::fs::rename(dir.join(FILE_NAME), dir.join(format!("{}.1", FILE_NAME)));
++}
++
++/// Records a flow. Never blocks and never fails the caller.
++pub fn record(entry: Entry) {
++    let Some(tx) = SENDER.get() else { return };
++    if tx.try_send(entry).is_err() {
++        let n = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
++        if n == 1 || n % 1000 == 0 {
++            tracing::warn!("flow log backlog: {} entries dropped", n);
++        }
++    }
++}
++
++pub fn dropped_entries() -> u64 {
++    DROPPED.load(Ordering::Relaxed)
++}
++
++/// Counts derived from the current process lifetime, used by `status`.
++#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
++pub struct FlowCounters {
++    pub tunnelled_tcp: u64,
++    pub tunnelled_udp: u64,
++    pub direct_tcp: u64,
++    pub blocked_tcp: u64,
++    pub blocked_udp: u64,
++    pub failed: u64,
++}
++
++static COUNTERS: OnceLock<std::sync::Mutex<FlowCounters>> = OnceLock::new();
++
++fn counters() -> &'static std::sync::Mutex<FlowCounters> {
++    COUNTERS.get_or_init(|| std::sync::Mutex::new(FlowCounters::default()))
++}
++
++pub fn bump(protocol: &str, verdict: Verdict) {
++    let Ok(mut c) = counters().lock() else { return };
++    match (protocol, verdict) {
++        ("tcp", Verdict::Tunnelled) => c.tunnelled_tcp += 1,
++        ("udp", Verdict::Tunnelled) => c.tunnelled_udp += 1,
++        ("tcp", Verdict::Direct) => c.direct_tcp += 1,
++        ("tcp", Verdict::Blocked) => c.blocked_tcp += 1,
++        ("udp", Verdict::Blocked) => c.blocked_udp += 1,
++        (_, Verdict::Failed) => c.failed += 1,
++        _ => {}
++    }
++}
++
++pub fn counters_snapshot() -> FlowCounters {
++    counters().lock().map(|c| c.clone()).unwrap_or_default()
++}
++
++/// Best-effort process attribution for a local socket.
++pub fn lookup_process(local: SocketAddr) -> Option<ProcessId> {
++    #[cfg(target_os = "windows")]
++    {
++        return windows::lookup_process(local);
++    }
++    #[cfg(target_os = "linux")]
++    {
++        return linux::lookup_process(local);
++    }
++    #[allow(unreachable_code)]
++    {
++        let _ = local;
++        None
++    }
++}
++
++/// `lookup_process` for a `SocketAddr` that may be absent.
++pub fn lookup_process_opt(local: Option<SocketAddr>) -> Option<ProcessId> {
++    local.and_then(lookup_process)
++}
++
++#[cfg(target_os = "windows")]
++mod windows {
++    use super::ProcessId;
++    use std::net::SocketAddr;
++    use windows_sys::Win32::NetworkManagement::IpHelper::{
++        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
++    };
++    use windows_sys::Win32::Networking::WinSock::AF_INET;
++
++    struct Table(Vec<u8>);
++
++    impl Table {
++        fn load() -> Option<Self> {
++            let mut size: u32 = 0;
++            // First call sizes the buffer; ERROR_INSUFFICIENT_BUFFER (122) is
++            // the expected "success" here.
++            unsafe {
++                GetExtendedTcpTable(
++                    std::ptr::null_mut(),
++                    &mut size,
++                    0,
++                    AF_INET as u32,
++                    TCP_TABLE_OWNER_PID_ALL,
++                    0,
++                );
++            }
++            if size == 0 {
++                return None;
++            }
++            let mut buf = vec![0u8; size as usize];
++            let rc = unsafe {
++                GetExtendedTcpTable(
++                    buf.as_mut_ptr() as *mut _,
++                    &mut size,
++                    0,
++                    AF_INET as u32,
++                    TCP_TABLE_OWNER_PID_ALL,
++                    0,
++                )
++            };
++            if rc != 0 {
++                return None;
++            }
++            Some(Self(buf))
++        }
++
++        fn rows(&self) -> (u32, *const MIB_TCPROW_OWNER_PID) {
++            let table = self.0.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
++            unsafe {
++                (
++                    (*table).dwNumEntries,
++                    std::ptr::addr_of!((*table).table) as *const MIB_TCPROW_OWNER_PID,
++                )
++            }
++        }
++    }
++
++    /// Windows stores addresses in network byte order inside a `u32` and ports
++    /// in the **low** two bytes, already big-endian.
++    fn decode_port(raw: u32) -> u16 {
++        u16::from_be((raw & 0xFFFF) as u16)
++    }
++
++    fn decode_ip(raw: u32) -> std::net::Ipv4Addr {
++        std::net::Ipv4Addr::from(raw.to_be())
++    }
++
++    pub fn lookup_process(local: SocketAddr) -> Option<ProcessId> {
++        let std::net::IpAddr::V4(want) = local.ip() else {
++            return None;
++        };
++        let want_port = local.port();
++        let table = Table::load()?;
++        let (n, rows) = table.rows();
++        for i in 0..n as usize {
++            let row = unsafe { &*rows.add(i) };
++            if decode_port(row.dwLocalPort) == want_port && decode_ip(row.dwLocalAddr) == want {
++                let pid = row.dwOwningPid;
++                return Some(ProcessId {
++                    pid,
++                    name: process_name(pid),
++                });
++            }
++        }
++        None
++    }
++
++    fn process_name(pid: u32) -> Option<String> {
++        use windows_sys::Win32::Foundation::CloseHandle;
++        use windows_sys::Win32::System::Threading::{
++            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
++        };
++        if pid == 0 {
++            return None;
++        }
++        unsafe {
++            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
++            if handle.is_null() {
++                return None;
++            }
++            let mut buf = [0u16; 512];
++            let mut len = buf.len() as u32;
++            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
++            CloseHandle(handle);
++            if ok == 0 {
++                return None;
++            }
++            let path = String::from_utf16_lossy(&buf[..len as usize]);
++            Some(
++                path.rsplit(['\\', '/'])
++                    .next()
++                    .unwrap_or(&path)
++                    .to_string(),
++            )
++        }
++    }
++}
++
++#[cfg(target_os = "linux")]
++mod linux {
++    use super::ProcessId;
++    use std::net::SocketAddr;
++
++    /// Walks `/proc/net/tcp{,6}` and maps the inode to a pid via `/proc/*/fd`.
++    /// Deliberately best-effort: a missing entry is `None`, never an error.
++    pub fn lookup_process(local: SocketAddr) -> Option<ProcessId> {
++        let port_hex = format!("{:04X}", local.port());
++        let ip_hex = match local.ip() {
++            std::net::IpAddr::V4(v4) => v4
++                .octets()
++                .iter()
++                .rev()
++                .map(|b| format!("{:02X}", b))
++                .collect::<String>(),
++            std::net::IpAddr::V6(v6) => v6
++                .segments()
++                .iter()
++                .map(|s| format!("{:04X}", s))
++                .collect::<String>(),
++        };
++        let path = if local.is_ipv4() {
++            "/proc/net/tcp"
++        } else {
++            "/proc/net/tcp6"
++        };
++        let table = std::fs::read_to_string(path).ok()?;
++        let inode = table.lines().skip(1).find_map(|line| {
++            let mut cols = line.split_whitespace();
++            let local_field = cols.next()?;
++            let _remote = cols.next()?;
++            let (addr, port) = local_field.split_once(':')?;
++            if !port.eq_ignore_ascii_case(&port_hex) || !addr.eq_ignore_ascii_case(&ip_hex) {
++                return None;
++            }
++            // `inode` is the 10th column (1-based) of /proc/net/tcp.
++            line.split_whitespace().nth(9).map(|s| s.to_string())
++        })?;
++
++        let needle = format!("socket:[{}]", inode);
++        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
++            let name = entry.file_name();
++            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
++                continue;
++            };
++            let fd_dir = entry.path().join("fd");
++            let Ok(fds) = std::fs::read_dir(&fd_dir) else {
++                continue;
++            };
++            for fd in fds.flatten() {
++                if std::fs::read_link(fd.path())
++                    .map(|p| p.to_string_lossy() == needle)
++                    .unwrap_or(false)
++                {
++                    return Some(ProcessId {
++                        pid,
++                        name: std::fs::read_to_string(entry.path().join("comm"))
++                            .ok()
++                            .map(|s| s.trim().to_string()),
++                    });
++                }
++            }
++        }
++        None
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn traceparent_has_w3c_shape() {
++        let t = new_traceparent();
++        let parts: Vec<_> = t.split('-').collect();
++        assert_eq!(parts.len(), 4);
++        assert_eq!(parts[0], "00");
++        assert_eq!(parts[1].len(), 32);
++        assert_eq!(parts[2].len(), 16);
++        assert!(parts[1].chars().all(|c| c.is_ascii_hexdigit()));
++        assert_ne!(new_traceparent(), t);
++    }
++
++    #[test]
++    fn verdict_serializes_as_snake_case() {
++        let e = Entry::new("tcp", "h2-connect").verdict(Verdict::Tunnelled);
++        let s = serde_json::to_string(&e).unwrap();
++        assert!(s.contains("\"verdict\":\"tunnelled\""), "{s}");
++        assert!(s.contains("\"protocol\":\"tcp\""));
++    }
++
++    #[test]
++    fn counters_accumulate() {
++        let before = counters_snapshot();
++        bump("tcp", Verdict::Blocked);
++        let after = counters_snapshot();
++        assert_eq!(after.blocked_tcp, before.blocked_tcp + 1);
++    }
++}
+diff --git a/src/dataplane/mod.rs b/src/dataplane/mod.rs
+index c8d2873..28131e1 100644
+--- a/src/dataplane/mod.rs
++++ b/src/dataplane/mod.rs
+@@ -1,3 +1,6 @@
++pub mod block_alert;
++pub mod captive_portal;
++pub mod flowlog;
+ pub mod masque;
+ pub mod mux;
+ 
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 2e4fa7e..55487fb 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -814,10 +814,31 @@ impl Http2MuxTransport {
+                 );
+                 continue;
+             } else if status == http::StatusCode::FORBIDDEN {
++                // The 403 carries a structured alert (category/code) that the
++                // official agent surfaces in the UI and the flow log; keep it
++                // instead of collapsing the block to a bare status code.
++                let alert = crate::dataplane::block_alert::parse_headers(response.headers());
++                if let Some(ref a) = alert {
++                    crate::dataplane::block_alert::record(a.clone());
++                    tracing::warn!(
++                        "ZTNA policy blocked {} ({}): {}",
++                        authority,
++                        a.code,
++                        a.short_message
++                            .as_deref()
++                            .or(a.title.as_deref())
++                            .unwrap_or("(no message)")
++                    );
++                }
++                let detail = alert
++                    .as_ref()
++                    .map(|a| format!(": {} ({} / {})", a.summary(), a.category, a.code))
++                    .unwrap_or_default();
+                 bail!(
+-                    "HTTP/2 {} forbidden (403) by Cisco ZTNA policy for {}",
++                    "HTTP/2 {} forbidden (403) by Cisco ZTNA policy for {}{}",
+                     proto_label,
+-                    authority
++                    authority,
++                    detail
+                 );
+             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                 // Capture the token the proxy just rejected before the
+diff --git a/src/dataplane/steering.rs b/src/dataplane/steering.rs
+index 65cb4bd..4935d28 100644
+--- a/src/dataplane/steering.rs
++++ b/src/dataplane/steering.rs
+@@ -13,6 +13,7 @@
+ //! 407 realm are per headend.
+ 
+ use crate::config::schema::{ProxyConfig, ProxyServer, ResourceConfig, ZtnaConfig};
++use crate::dataplane::flowlog::{self, Entry, Verdict};
+ use crate::dataplane::masque::H2UdpStream;
+ use crate::dataplane::mux::Http2MuxTransport;
+ use crate::dataplane::router::DomainPattern;
+@@ -23,7 +24,7 @@ use std::collections::HashMap;
+ use std::net::{IpAddr, SocketAddr};
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+-use std::time::{SystemTime, UNIX_EPOCH};
++use std::time::{Instant, SystemTime, UNIX_EPOCH};
+ use tokio::io::{AsyncRead, AsyncWrite};
+ use tokio::sync::RwLock;
+ 
+@@ -544,14 +545,30 @@ impl MuxSet {
+         authority: &str,
+         src_addr: Option<SocketAddr>,
+     ) -> Result<H2TunnelStream> {
+-        let (mux, choice) = self.resolve(authority).await?;
+-        tracing::debug!(
+-            "CONNECT {} -> headend {} ({})",
+-            authority,
+-            choice.endpoint.authority(),
+-            choice.reason
+-        );
+-        mux.open_tcp_tunnel(authority, src_addr).await
++        match self.resolve(authority).await {
++            Ok((mux, choice)) => {
++                tracing::debug!(
++                    "CONNECT {} -> headend {} ({})",
++                    authority,
++                    choice.endpoint.authority(),
++                    choice.reason
++                );
++                let result = mux.open_tcp_tunnel(authority, src_addr).await;
++                self.log_open_result(
++                    "tcp",
++                    "h2-connect",
++                    authority,
++                    src_addr,
++                    &choice,
++                    result.as_ref().err().map(|e| format!("{:#}", e)),
++                );
++                result
++            }
++            Err(e) => {
++                self.log_refused("tcp", "h2-connect", authority, src_addr, &e);
++                Err(e)
++            }
++        }
+     }
+ 
+     pub async fn relay_tcp_stream<A>(
+@@ -564,17 +581,30 @@ impl MuxSet {
+     where
+         A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+     {
+-        let mux = self
+-            .select(
+-                authority
+-                    .rsplit_once(':')
+-                    .map(|(h, _)| h)
+-                    .unwrap_or(authority),
+-            )
++        let choice = self.select(flow_host(authority)).await;
++        let mux = self.mux_for(&choice.endpoint.id);
++        let started = Instant::now();
++        let result = mux
++            .relay_tcp_stream(local, initial_tunnel, authority, src_addr)
+             .await;
+-        let mux = self.mux_for(&mux.endpoint.id);
+-        mux.relay_tcp_stream(local, initial_tunnel, authority, src_addr)
+-            .await
++        let (up, down) = result.as_ref().copied().unwrap_or((0, 0));
++        let (dest_fqdn, dest_ip) = split_authority(authority);
++        let mut entry = self
++            .entry("tcp", "h2-connect", &choice, src_addr)
++            .bytes(up, down)
++            .dest(dest_ip, dest_port(authority))
++            .process(flowlog::lookup_process_opt(src_addr));
++        entry.dest_fqdn = dest_fqdn;
++        entry.duration_ms = started.elapsed().as_millis() as u64;
++        if let Err(ref e) = result {
++            entry = entry.verdict(Verdict::Failed).error(e);
++            flowlog::bump("tcp", Verdict::Failed);
++        } else {
++            entry = entry.verdict(Verdict::Tunnelled);
++            flowlog::bump("tcp", Verdict::Tunnelled);
++        }
++        flowlog::record(entry);
++        result
+     }
+ 
+     pub async fn open_udp_tunnel(
+@@ -582,14 +612,30 @@ impl MuxSet {
+         authority: &str,
+         src_addr: Option<SocketAddr>,
+     ) -> Result<H2UdpStream> {
+-        let (mux, choice) = self.resolve(authority).await?;
+-        tracing::debug!(
+-            "CONNECT-UDP {} -> headend {} ({})",
+-            authority,
+-            choice.endpoint.authority(),
+-            choice.reason
+-        );
+-        mux.open_udp_tunnel(authority, src_addr).await
++        match self.resolve(authority).await {
++            Ok((mux, choice)) => {
++                tracing::debug!(
++                    "CONNECT-UDP {} -> headend {} ({})",
++                    authority,
++                    choice.endpoint.authority(),
++                    choice.reason
++                );
++                let result = mux.open_udp_tunnel(authority, src_addr).await;
++                self.log_open_result(
++                    "udp",
++                    "connect-udp",
++                    authority,
++                    src_addr,
++                    &choice,
++                    result.as_ref().err().map(|e| format!("{:#}", e)),
++                );
++                result
++            }
++            Err(e) => {
++                self.log_refused("udp", "connect-udp", authority, src_addr, &e);
++                Err(e)
++            }
++        }
+     }
+ 
+     pub async fn reset_connections(&self, reason: &str) {
+@@ -597,6 +643,111 @@ impl MuxSet {
+             mux.reset_connections(reason).await;
+         }
+     }
++
++    // -- flow log helpers ---------------------------------------------------
++
++    fn entry(
++        &self,
++        protocol: &'static str,
++        tunnel_type: &'static str,
++        choice: &HeadendChoice,
++        src_addr: Option<SocketAddr>,
++    ) -> Entry {
++        let mut e = Entry::new(protocol, tunnel_type).match_rule(choice.match_rule_type);
++        if let Some(src) = src_addr {
++            e = e.src(src);
++        }
++        e
++    }
++
++    fn log_open_result(
++        &self,
++        protocol: &'static str,
++        tunnel_type: &'static str,
++        authority: &str,
++        src_addr: Option<SocketAddr>,
++        choice: &HeadendChoice,
++        err: Option<String>,
++    ) {
++        let (dest_fqdn, dest_ip) = split_authority(authority);
++        let mut entry = self
++            .entry(protocol, tunnel_type, choice, src_addr)
++            .dest(dest_ip, dest_port(authority))
++            .process(flowlog::lookup_process_opt(src_addr));
++        entry.dest_fqdn = dest_fqdn;
++        match err {
++            Some(e) => {
++                entry = entry.verdict(Verdict::Failed).error(e);
++                flowlog::bump(protocol, Verdict::Failed);
++            }
++            None => {
++                entry = entry.verdict(Verdict::Tunnelled);
++                flowlog::bump(protocol, Verdict::Tunnelled);
++            }
++        }
++        flowlog::record(entry);
++    }
++
++    fn log_refused(
++        &self,
++        protocol: &'static str,
++        tunnel_type: &'static str,
++        authority: &str,
++        src_addr: Option<SocketAddr>,
++        err: &anyhow::Error,
++    ) {
++        let choice = HeadendChoice {
++            endpoint: self.selector.fallback().clone(),
++            proxy_config_id: None,
++            reason: String::new(),
++            paused_reason: None,
++            match_rule_type: "default",
++        };
++        let (dest_fqdn, dest_ip) = split_authority(authority);
++        let mut entry = self
++            .entry(protocol, tunnel_type, &choice, src_addr)
++            .verdict(Verdict::Blocked)
++            .dest(dest_ip, dest_port(authority))
++            .error(err)
++            .process(flowlog::lookup_process_opt(src_addr));
++        entry.dest_fqdn = dest_fqdn;
++        flowlog::record(entry);
++        flowlog::bump(protocol, Verdict::Blocked);
++    }
++}
++
++/// Host portion of an `authority`, tolerating bare and bracketed IPv6.
++fn flow_host(authority: &str) -> &str {
++    let trimmed = authority.trim();
++    if let Some(rest) = trimmed.strip_prefix('[') {
++        return rest.split_once(']').map(|(h, _)| h).unwrap_or(rest);
++    }
++    match trimmed.rsplit_once(':') {
++        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
++        _ => trimmed,
++    }
++}
++
++fn dest_port(authority: &str) -> u16 {
++    let trimmed = authority.trim();
++    let tail = if let Some(rest) = trimmed.strip_prefix('[') {
++        rest.split_once(']').map(|(_, p)| p.trim_start_matches(':')).unwrap_or("")
++    } else if trimmed.matches(':').count() > 1 && trimmed.parse::<IpAddr>().is_ok() {
++        ""
++    } else {
++        trimmed.rsplit_once(':').map(|(_, p)| p).unwrap_or("")
++    };
++    tail.parse().unwrap_or(0)
++}
++
++/// Splits `authority` into `(fqdn, ip)`.
++fn split_authority(authority: &str) -> (Option<String>, Option<IpAddr>) {
++    let host = flow_host(authority);
++    match host.parse::<IpAddr>() {
++        Ok(ip) => (None, Some(ip)),
++        Err(_) if host.is_empty() => (None, None),
++        Err(_) => (Some(host.to_string()), None),
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/main.rs b/src/main.rs
+index 555f183..c3bf4ea 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -173,6 +173,13 @@ async fn main() -> Result<()> {
+         } => {
+             commands::policy::cmd_reenroll(&config_mgr, token, os_profile, allow_root, dry_run).await
+         }
++        Commands::DiagExport {
++            output,
++            flowlog_bytes,
++            log_tail_lines,
++        } => {
++            commands::diag::cmd_diag_export(&config_mgr, output, flowlog_bytes, log_tail_lines).await
++        }
+     };
+ 
+     // Allow a brief window (up to 400ms) for background update task to finish saving cache if pending

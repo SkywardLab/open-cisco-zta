@@ -10,5 +10,5 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "release".to_string());
 
-    println!("cargo:rustc-env=OPEN_CISCO_ZTA_GIT_HASH={}", git_hash);
+    println!("cargo:rustc-env=ZTA_GIT_HASH={}", git_hash);
 }

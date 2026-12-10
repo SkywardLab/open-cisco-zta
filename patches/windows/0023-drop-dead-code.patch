@@ -1,0 +1,24 @@
+diff --git a/src/control/auto_reauth.rs b/src/control/auto_reauth.rs
+index f84e72b..a4d01be 100644
+--- a/src/control/auto_reauth.rs
++++ b/src/control/auto_reauth.rs
+@@ -112,10 +112,6 @@ impl ReauthGate {
+ 
+     /// The proxy accepted the refreshed token: clear demand and schedule the
+     /// next proactive refresh.
+-    pub(crate) fn on_success(&mut self, now: Instant) {
+-        self.on_success_with(now, PROACTIVE_DEFAULT);
+-    }
+-
+     pub(crate) fn on_success_with(&mut self, now: Instant, interval: Duration) {
+         self.demand = false;
+         self.failures = 0;
+@@ -538,7 +534,7 @@ mod tests {
+     fn success_clears_demand_and_keeps_quiet() {
+         let mut gate = ReauthGate::default();
+         gate.note_demand();
+-        gate.on_success(at(0));
++        gate.on_success_with(at(0), PROACTIVE_DEFAULT);
+         assert!(!gate.ready(at(0)));
+         assert!(!gate.ready(at(600)));
+         assert_eq!(gate.failures(), 0);

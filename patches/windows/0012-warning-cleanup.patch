@@ -1,0 +1,134 @@
+From 632a4afa723ee2b9900224d28c008a8fe8bf3b91 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Wed, 9 Dec 2026 04:26:51 +0800
+Subject: [PATCH] chore(build): silence the remaining compiler warnings
+
+Drop dead code and unused imports left over from the ACME/posture
+experiments, and annotate the Win32 SYSTEMTIME structs so the tree
+builds warning-free.
+---
+ src/control/enroll.rs           | 16 ----------------
+ src/crypto/cng_sign.rs          |  3 +--
+ src/crypto/dpop.rs              |  2 +-
+ src/dataplane/posture_report.rs |  5 +++--
+ src/main.rs                     | 15 ---------------
+ 5 files changed, 5 insertions(+), 36 deletions(-)
+
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index c5c394c..c894bb7 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -515,7 +515,6 @@ impl EnrollmentService {
+         reg_sig_key: &str,
+     ) -> Result<String> {
+         use base64::engine::general_purpose::STANDARD;
+-        use p256::ecdsa::signature::Signer as _;
+         use sha2::{Digest, Sha256};
+ 
+         // 1. Key material — semantics verified instruction-by-instruction from
+@@ -627,21 +626,6 @@ impl EnrollmentService {
+         //   12 earlier signature variants fail (we sent "enroll_json_web_token"
+         //   which does not exist; EnrollJsonWebToken's JSON name is
+         //   "dha_enroll_jwt").
+-        let inner = serde_json::json!({
+-            "device_public_key": device_pub_pem,
+-            "dha_enroll_jwt": init_jwt,
+-            "reporting_identifiers": {
+-                "akey": serde_json::Value::Null,
+-                "compkey": serde_json::Value::Null,
+-                "dakey": serde_json::Value::Null,
+-                "duo_device_id": duo_device_id,
+-                "org_id": org_id.parse::<u64>().unwrap_or(0),
+-                "ukey": serde_json::Value::Null,
+-                "user_id": user_id.parse::<u64>().unwrap_or(0),
+-                "ztna_device_id": ztna_id,
+-            },
+-            "txid": txid,
+-        });
+         let inner_json = if let Ok(raw) = std::env::var("OPEN_CISCO_ZTA_PAYLOAD_JSON") {
+             raw
+         } else if std::env::var("OPEN_CISCO_ZTA_EMPTY_PAYLOAD").is_ok() {
+diff --git a/src/crypto/cng_sign.rs b/src/crypto/cng_sign.rs
+index 7a20c74..6bb92c7 100644
+--- a/src/crypto/cng_sign.rs
++++ b/src/crypto/cng_sign.rs
+@@ -182,8 +182,7 @@ pub fn export_pubkey_coords_prov(
+     provider: &str,
+ ) -> Result<(Vec<u8>, Vec<u8>)> {
+     use windows_sys::Win32::Security::Cryptography::{
+-        NCryptExportKey, NCryptFreeObject, NCRYPT_FLAGS, NCRYPT_KEY_HANDLE,
+-        NCRYPT_PROV_HANDLE,
++        NCryptExportKey, NCryptFreeObject, NCRYPT_FLAGS,
+     };
+ 
+     unsafe {
+diff --git a/src/crypto/dpop.rs b/src/crypto/dpop.rs
+index 8a4b9e2..a00a55f 100644
+--- a/src/crypto/dpop.rs
++++ b/src/crypto/dpop.rs
+@@ -376,7 +376,7 @@ impl DpopSigner {
+         let clean_url = url.split(&['?', '#'][..]).next().unwrap_or(url);
+         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+ 
+-        let mut hash = |input: &str| {
++        let hash = |input: &str| {
+             let mut hasher = Sha256::new();
+             hasher.update(input.as_bytes());
+             URL_SAFE_NO_PAD.encode(hasher.finalize())
+diff --git a/src/dataplane/posture_report.rs b/src/dataplane/posture_report.rs
+index 0d2cb55..0116105 100644
+--- a/src/dataplane/posture_report.rs
++++ b/src/dataplane/posture_report.rs
+@@ -429,8 +429,8 @@ fn frozen_payload_str(payload_path: &Path) -> Result<String> {
+ /// the Windows local-time API. No external timestamp crate needed.
+ #[cfg(target_os = "windows")]
+ fn local_timestamp_string() -> String {
+-    
+     #[repr(C)]
++    #[allow(non_snake_case)] // Win32 SYSTEMTIME field names
+     struct SYSTEMTIME {
+         wYear: u16,
+         wMonth: u16,
+@@ -479,6 +479,7 @@ fn posture_regen_enabled() -> bool {
+ #[cfg(target_os = "windows")]
+ fn utc_timestamp_string() -> String {
+     #[repr(C)]
++    #[allow(non_snake_case)] // Win32 SYSTEMTIME field names
+     struct SYSTEMTIME {
+         wYear: u16,
+         wMonth: u16,
+@@ -852,7 +853,7 @@ fn sign_payload(
+         use sha2::Digest;
+         let digest = sha2::Sha256::digest(&sha2::Sha256::digest(&payload_bytes));
+         let sig: p256::ecdsa::Signature = signing_key
+-            .sign_prehash(digest.as_slice())
++            .sign_prehash(&digest[..])
+             .context("software ECDSA sign failed")?;
+         let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_der());
+         return Ok((sig_b64, "software"));
+diff --git a/src/main.rs b/src/main.rs
+index 0188ff2..14d0731 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1658,21 +1658,6 @@ async fn cmd_enroll(
+     fs::write(dir.join("dpop_key.pem"), dpop.private_key_pem()?)?;
+     println!("  Saved SSO/DR/DPoP credentials to {:?}", dir);
+ 
+-    // The enrollment GUID from the DR JWT module_device_key — this is the
+-    // identity the ACME server binds authorizations to (x-zta-enrollment-id).
+-    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+-    use base64::Engine as _;
+-    let enrollment_id_guid: String = {
+-        let b64 = dr_jwt.split('.').nth(1).unwrap_or("");
+-        let v: serde_json::Value =
+-            serde_json::from_slice(&B64.decode(b64).unwrap_or_default()).unwrap_or_default();
+-        v["module_device_key"]
+-            .as_str()
+-            .and_then(|s| s.split("::").next())
+-            .unwrap_or(&dev_reg_device_id)
+-            .to_string()
+-    };
+-
+     let (auth_jwt, device_id, user_id, duo_device_id, dha_base_url, san_map, auth_dpop) =
+         if let Some(ref dha_reg_url) = claims.dha_reg_url {
+             println!("  DHA Registration URL : {}", dha_reg_url);

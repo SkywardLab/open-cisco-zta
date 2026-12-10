@@ -144,7 +144,7 @@ The `ConfigSync` service keeps corporate routing rules up-to-date:
 - Uses GitHub redirect inspection (`/releases/latest`) to bypass strict GitHub API rate limits.
 - Persists release status in a 24-hour cache file (`.update_cache.json`).
 - Compares SemVer versions and prints an unobtrusive notification banner to `stderr` upon process completion.
-- Can be suppressed via `OPEN_CISCO_ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
+- Can be suppressed via `ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
 
 ---
 
@@ -186,6 +186,7 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
 - On Windows (where statically linked `vendored-openssl` has no default trust store), loads trusted root certificates from the Windows system certificate stores (`ROOT` for `CurrentUser` and `LocalMachine` via `schannel`).
 - Automatically loads client certificate chains and P-256 private keys from the configuration directory.
 - Inspects client certificates to verify expiration dates, issuer CAs, and Subject Alternative Names (`SAN URIs`).
+- **Server-certificate policy (`server_policy.rs`).** `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI) are enforced by wrapping the rustls `WebPkiServerVerifier`, never replacing it: full chain + hostname validation runs first, so a matching DN or a pin can only reject, never admit. On the Windows-store identity path the same policy is applied through `connect_with_policy`, so both TLS backends agree. Subject DNs are parsed with escaping-aware helpers — `O=Cisco Systems, Inc.` contains a comma and must not be split on it.
 
 ---
 
@@ -194,12 +195,14 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
 ### 3.1 Embedded Fake-IP DNS Engine (`fakeip.rs`)
 
 The Fake-IP engine allows transparent interception of corporate domain traffic without waiting for remote cloud DNS resolution:
-- **Address Space:** `198.18.0.0/15` (benchmarking network reserved by RFC 2544 / RFC 5735, range `0xc6120001` through `0xc613fffe`).
+- **Address Space:** `198.18.0.0/15` for IPv4 (benchmarking network reserved by RFC 2544 / RFC 5735, range `0xc6120001` through `0xc613fffe`) and `fd00:64::/96` for IPv6. The IPv6 synthetic address embeds the IPv4 fake-IP number in its low 32 bits (`198.18.0.1` ↔ `fd00:64::c612:1`), so one allocation map serves both families and the TUN only needs a single `/96` route.
 - **Domain Matching:** Evaluates queries using `RouteMatcher`.
 - **Resolution Strategy:**
   - **Corporate `A` record queries:** Instantly assigned a synthetic IPv4 from the Fake-IP pool with a short TTL (`5s`).
-  - **Corporate Non-A queries (`AAAA`, `HTTPS` Type 65, `TXT`, `MX`):** Returned immediately with an empty `NOERROR` (NODATA) response. This is critical: forwarding corporate queries upstream causes timeouts and leaks corporate hostnames, while returning `NXDOMAIN` can break applications attempting subsequent `A` queries.
-  - **Public domains:** Recursively forwarded to upstream public DNS resolvers (e.g. `1.1.1.1:53`).
+  - **Corporate `AAAA` record queries:** A synthetic IPv6 inside `fd00:64::/96`, mirroring the IPv4 allocation. Answering NODATA here was only a mitigation: an application with a cached AAAA, a browser resolving over DoH, or an IPv6 literal would reach the resource **outside** the tunnel, which is a policy hole rather than a performance question. `--no-ipv6` restores the old NODATA behaviour.
+  - **Corporate Non-A/AAAA queries (`HTTPS` Type 65, `TXT`, `MX`):** Returned immediately with an empty `NOERROR` (NODATA) response. This is critical: forwarding corporate queries upstream causes timeouts and leaks corporate hostnames, while returning `NXDOMAIN` can break applications attempting subsequent `A` queries.
+  - **Public domains:** Recursively forwarded to the upstream resolver. When `global_settings.doh_url` is set, resolution goes over RFC 8484 DoH (`POST application/dns-message`) with a TTL-aware cache (300 s cap, 15 s negative cache) first, falling back to the plain UDP resolver on a miss — so DoH keeps split-horizon answers consistent on networks that hijack port 53, without making resolution depend on it.
+- **Block alerts:** A `403` from the proxy carries a structured alert (`alert_category`, `alert_code`, `short_message`, ...). These are parsed from the response headers (plain or base64 JSON), de-duplicated by `(category, code)`, and surfaced by `status`; a bare `403` with no parseable alert degrades to the status code alone.
 - **EDNS0 Mirroring:** Request EDNS0 extensions are mirrored in DNS responses (`set_dnssec_ok(false)`) to ensure strict compatibility with `systemd-resolved`.
 - **Dual Transport:** Embedded DNS listens simultaneously on UDP and TCP.
 
@@ -230,6 +233,7 @@ When running with full system privileges on Linux (root / `CAP_NET_ADMIN`) or Wi
 #### Windows (`netsh`, PowerShell NRPT)
 - **System Routing (`netsh`):**
   - Adds active routes (`store=active`) for `198.18.0.0/15` and all policy-defined corporate IPv4 CIDRs via `netsh interface ipv4 add route prefix=<cidr> interface=ztna0 nexthop=0.0.0.0 store=active`.
+  - Assigns `fd00:64::1` to the interface (delete-then-add so re-running is idempotent) and routes `fd00:64::/96` plus policy IPv6 CIDRs via `netsh interface ipv6 add route ... nexthop=::`.
 - **Split-DNS via NRPT (`Add-DnsClientNrptRule`):**
   - Removes any stale NRPT rules tagged with `Comment -eq 'open-cisco-zta'` left by previous unclean exits.
   - Registers both suffix (`'.domain'`) and exact (`'domain'`) namespace rules pointing to `<tun_ip>` (`100.64.0.1`, as Windows NRPT requires a routable interface IP) and flushes the Windows DNS cache (`Clear-DnsClientCache`).
@@ -272,6 +276,52 @@ All corporate traffic is multiplexed across an mTLS HTTP/2 connection to the ass
     - QUIC varint length = `1 + payload.len()`
     - Context ID = `0x00`
 - **Flow Posture Injection:** Injects required `x-acidex-*` headers into every HTTP/2 stream request.
+
+### 4.1b Headend Steering, Pause State & Flow Log (`steering.rs`, `flowlog.rs`)
+
+**Steering (`steering.rs`).** A single headend derived from `config_sync_url`
+mis-routes every tenant with more than one `proxy_configs` entry. `HeadendSelector`
+instead builds, once per `ztnaConfig`:
+
+- a table of `HeadendEndpoint`s (one per `proxy_server`),
+- a `SteeringRule` per `proxy_config` carrying its FQDN patterns and CIDRs,
+- per-config `(pausable, max_pause_duration_s)` metadata.
+
+A flow is resolved by **most specific match**: exact FQDN (`1000 + len`) beats a
+wildcard (`100 + suffix len`), and a CIDR rule scores `2000 + prefix_len`; the
+config's optional `priority` is added as a tie-breaker. `HeadendChoice` also
+records `match_rule_type` (`fqdn` / `cidr` / `default`) for the flow log.
+
+`MuxSet` keeps **one `Http2MuxTransport` per endpoint**. This matters beyond
+connection pooling: the posture cookie and the `407` realm are per headend, so
+sharing a mux would replay headend A's cookie to headend B (`cookie_key` in
+`mux.rs` keeps the cookie buckets separate too).
+
+**Pause (`PauseBook`, `pause_state.json`).** Mirrors the official semantics:
+pauses are time-boxed and auto-expiring (expired entries are dropped lazily and
+persisted), a config with `pausable=false` refuses user pauses, and
+`"' already paused by higher priority mechanism:'"` — a source other than `user`
+(`mdm`, `policy`, `captive-portal`) cannot be overridden by a user pause. A
+paused config makes `MuxSet::resolve` fail the flow with a reason instead of
+silently tunnelling.
+
+**Flow log (`flowlog.rs`).** One JSON object per flow (verdict, `dest_fqdn`,
+`dest_ip`, `synthetic_ip_address`, `match_rule_type`, `process_name`/`process_pid`,
+byte counts, `duration_ms`, `traceparent`). Writes go through a bounded channel;
+overflow increments `dropped_entries` rather than blocking a data-plane task.
+Process attribution is `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_ALL`) +
+`QueryFullProcessImageNameW` on Windows and `/proc/net/tcp{,6}` inode →
+`/proc/*/fd` on Linux. **Captive portals** (`captive_portal.rs`) are detected with
+the Windows `connecttest.txt` probes; while one is active, every config is paused
+with source `captive-portal` so the login page is reachable, and the pause lifts
+automatically once the probe answers correctly again. **Block alerts**
+(`block_alert.rs`) recover the structured reason a proxy `403` carries
+(`alert_category`, `alert_code`, `short_message`, `long_message`, `url_label`,
+`show_to_user`, destinations). The value is either plain JSON in one header or a
+base64 JSON blob per header — `decode_payload` tries the four base64 engines
+rather than stripping `=`, which would corrupt the final quantum. Alerts are
+de-duplicated by `(category, code)` with a `count` and `MAX_ALERTS = 32`
+least-recently-seen eviction, and `status` lists them.
 
 ### 4.2 Local SOCKS5h Proxy Server (`socks5.rs`)
 
@@ -330,8 +380,8 @@ To maintain posture credibility with Cisco's identity checks, the selected OS pr
   - When `sudo open-cisco-zta run` is invoked, `ConfigManager::default_dir()` inspects `std::env::var("SUDO_USER")`.
   - It resolves the real user's home directory via `libc::getpwnam_r` and reads from `/home/<SUDO_USER>/.config/open-cisco-zta`.
   - This ensures users can enroll without `sudo` and run the tunnel with `sudo` without needing to duplicate keys or re-enroll as root.
-- **Environment override:** `OPEN_CISCO_ZTA_CONFIG_DIR` overrides the default path (evaluated after the `--config-dir` CLI option).
-- **Systemd background service:** When running as a system daemon ([`systemd/open-cisco-zta.service`](../systemd/open-cisco-zta.service)), the process runs as root directly where `SUDO_USER` is absent. A drop-in unit specifying `Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta` instructs the daemon to load the user's enrollment. The service includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet` so root can read the user's restricted private keys (`0600`) and write policy updates (`enrollment.json`, `ztna_config.json`) during background syncs.
+- **Environment override:** `ZTA_CONFIG_DIR` overrides the default path (evaluated after the `--config-dir` CLI option).
+- **Systemd background service:** When running as a system daemon ([`systemd/open-cisco-zta.service`](../systemd/open-cisco-zta.service)), the process runs as root directly where `SUDO_USER` is absent. A drop-in unit specifying `Environment=ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta` instructs the daemon to load the user's enrollment. The service includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet` so root can read the user's restricted private keys (`0600`) and write policy updates (`enrollment.json`, `ztna_config.json`) during background syncs.
 
 ---
 
@@ -350,7 +400,16 @@ open-cisco-zta/
 ├── scripts/                  # Build and release automation scripts
 ├── systemd/                  # Background systemd service unit template
 ├── src/
-│   ├── main.rs               # CLI entry point (subcommands: enroll, run, status, sync)
+│   ├── main.rs               # Binary entry point: parse args, init shared state, dispatch
+│   ├── cli.rs                # clap definition of the command surface (`--help` lives here)
+│   ├── commands/             # One module per workflow; every dispatch target lives here
+│   │   ├── acme.rs           # acme / acme-renew / acme-install / acme-create-key
+│   │   ├── auth.rs           # auth / reauth + the background SSO token watcher
+│   │   ├── diag.rs           # status / renewal-status / sync / posture-post / import-official / diag-export
+│   │   ├── policy.rs         # pause / unpause / pause-status / reenroll
+│   │   ├── enrollment.rs     # enroll / dev-reg / dha-init / dha-register / dha-done
+│   │   ├── run.rs            # run: TUN + SOCKS5 + Fake-IP DNS bootstrap
+│   │   └── tpm.rs            # tpm-create-key
 │   ├── lib.rs                # Library exports
 │   ├── config/               # Configuration management and data models
 │   │   ├── mod.rs            # ConfigManager (cross-platform path resolution)
@@ -358,22 +417,32 @@ open-cisco-zta/
 │   ├── control/              # Control plane operations
 │   │   ├── browser.rs        # Automated DevTools SSO token capture
 │   │   ├── enroll.rs         # Bootstrap, device registration, and DHA posture
+│   │   ├── cert_install.rs   # Backup + import a renewed pair into LocalMachine\MY
+│   │   ├── renewal.rs        # Expiry watch, ACME renewal, install, backoff state
 │   │   ├── sync.rs           # ConfigSync client with ETag validation
 │   │   ├── system_check.rs   # Pre-flight privilege and daemon conflict checks
 │   │   └── update_check.rs   # Background release check & caching
 │   ├── crypto/               # Cryptography and ACME client
 │   │   ├── acme.rs           # RFC 8555 client with ZtnaUriList & ztna-jwt
 │   │   ├── dpop.rs           # RFC 9449 DPoP proof generator (ES256)
+│   │   ├── server_policy.rs  # certMatchPolicy DN rules + SPKI pinning verifier
 │   │   └── mod.rs            # OpenSSL mTLS engine & certificate inspection
 │   ├── dataplane/            # Data plane tunneling and routing
+│   │   ├── block_alert.rs    # 403 policy-alert parsing (alert_category / alert_code)
+│   │   ├── captive_portal.rs # connecttest.txt probes; pauses interception behind a portal
+│   │   ├── flowlog.rs        # JSONL flow log + process attribution + verdict counters
 │   │   ├── masque.rs         # RFC 9297/9298 MASQUE DATAGRAM capsules & QUIC varint codec (H2UdpStream)
 │   │   ├── mux.rs            # Http2MuxTransport (h2 connection pool, CONNECT, CONNECT-UDP failover)
+│   │   ├── posture_health.rs # Posture freshness, stale detection and retry back-off
 │   │   ├── relay.rs          # Bidirectional stream relay with CLOSE-WAIT bound & initial handshake replay
 │   │   ├── router.rs         # CIDR and wildcard domain RouteMatcher (with live atomic policy updates)
 │   │   ├── socks5.rs         # Local SOCKS5h proxy server
+│   │   ├── steering.rs       # Multi-headend selection + per-proxy_config pause state (MuxSet)
 │   │   └── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
 │   ├── net/                  # Network stack and routing
-│   │   ├── fakeip.rs         # Fake-IP pool (198.18.0.0/15) & micro-DNS server
+│   │   ├── doh.rs            # RFC 8484 DoH resolver + TTL/negative DNS cache
+│   │   ├── fakeip.rs         # Fake-IP pools (198.18.0.0/15, fd00:64::/96) & micro-DNS server
+│   │   ├── netwatch.rs       # Interface-change, suspend/resume and clock-jump notifications
 │   │   ├── sys_route.rs      # System route & Split-DNS manager (Linux systemd-resolved/ip, Windows NRPT/netsh)
 │   │   └── tun_device.rs     # Virtual TUN interface (Linux TUN / Windows Wintun) & netstack-smoltcp bridge
 │   └── plugins/              # Posture and metadata plugins

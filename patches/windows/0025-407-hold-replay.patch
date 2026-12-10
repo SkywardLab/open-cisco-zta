@@ -1,0 +1,570 @@
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 41bc542..9992cb4 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -262,6 +262,42 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
+ 
+ ---
+ 
++### 7. `token-grant`
++
++Diagnostic experiment (Windows only). Sends a token request to the ZTNA token endpoint over the device mTLS identity with a **grant type you choose**, and prints the HTTP status plus the endpoint's answer. It never stores or uses the returned token.
++
++Why it exists: the normal exchange is `authorization_code`, which needs a browser leg to produce the code. If the endpoint also honoured `client_credentials` for the device certificate, renewal would no longer depend on a `407` at all. This command answers that question in one run instead of by speculation.
++
++```bash
++open-cisco-zta token-grant [OPTIONS]
++```
++
++#### Options & Flags
++
++| Flag / Option | Type | Default | Description |
++| :--- | :--- | :--- | :--- |
++| `--grant <TYPE>` | String | `client_credentials` | OAuth2 `grant_type` to attempt. |
++| `--code <VALUE>` | String | *None* | Required when `--grant authorization_code`. |
++| `--host <HOST>` | String | from the stored 407 challenge | Token endpoint host override. |
++| `--path <PATH>` | String | from the stored 407 challenge | Token endpoint path override. |
++
++#### Reading the result
++
++| Answer | Meaning |
++| :--- | :--- |
++| `200` with `access_token` | Browser-free renewal is possible; a `407` need not be the trigger. |
++| `400 unsupported_grant_type` | That grant is closed; keep `407`/`authorization_code`. |
++| `400 invalid_grant` / `invalid_client` | The grant exists but rejects a device-only request. |
++| TLS handshake failure | The identity/certificate path is broken (check `status`). |
++
++#### Example
++
++```powershell
++open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" token-grant --grant client_credentials
++```
++
++---
++
+ ## 🌐 Environment Variables
+ 
+ > **Naming (r1+)**: every runtime knob is `ZTA_*`. The earlier
+@@ -279,6 +315,7 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
+ | `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
+ | `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
+ | `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the token's JWT `exp` at which a refresh fires (default `5`). After each successful auth the next refresh is scheduled from that token's own `exp` minus this margin — no fixed interval. Cisco tokens carry `exp` ~1 year out but are revoked early via `reauth-trigger: policy-based`, so in practice most renewals are still driven by a `407`; the exp timer mainly covers long-lived tokens. A token without a readable `exp` stays strictly reactive. |
++| `ZTA_REPLAY_HOLD_SECS` | How long a request that hit a proxy `407` is held while the auto-reauth supervisor fetches a fresh token, after which the same request is replayed transparently (default `90`, covering the observed full browser re-auth). `0` disables holding — the request fails immediately as in older builds. Only effective when `ZTA_AUTO_REAUTH` is on. |
+ | `CI` | When set to `1` or `true`, automatically disables release update checks. |
+ | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
+ | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |
+diff --git a/docs/uninstall-identity-sop.md b/docs/uninstall-identity-sop.md
+index ada9e5d..65a6e3f 100644
+--- a/docs/uninstall-identity-sop.md
++++ b/docs/uninstall-identity-sop.md
+@@ -169,6 +169,7 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过
+ r1 起有两层自动机制：
+ 
+ - **auto-reauth**（`src/control/auto_reauth.rs`，默认开，`ZTA_AUTO_REAUTH=0` 关闭）：数据面收到 407 后自己去重、退避（5/10/20/30 分钟），并用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把 `open-cisco-zta.exe reauth --timeout 300` 投递到已登录用户会话执行。服务本身在 session 0 没有桌面，所以浏览器这一步必须在用户会话里跑；持久化 profile 里的 IdP 会话通常能让它静默完成，需要 MFA 时会在用户桌面弹出登录页。
++- **hold + replay**（`src/dataplane/mux.rs`，`ZTA_REPLAY_HOLD_SECS` 控制挂起时长，默认 90s）：收到 407 时不再立即把用户的 CONNECT 打断，而是把这次请求挂住，等 auto-reauth 换到新 token 后**用新 token 自动重放同一请求**——成功后用户根本感知不到发生过 407。仅当 `ZTA_AUTO_REAUTH` 开启、且还有重试预算时生效；挂起超时或无交互会话才如实报错。`ZTA_REPLAY_HOLD_SECS=0` 回到旧的"立即失败"行为。每次重试的请求头都从当前 token 重建，所以重放一定带的是刷新后的 `Proxy-Authorization`。
+ - **exp-based refresh**（提前量默认 5 分钟，`ZTA_REAUTH_MARGIN_MINS` 改分钟数）：成功认证后读取新 token 的 JWT `exp`，在 `exp - 提前量` 的时刻排一次静默 reauth，按 token 自身寿命走，不用固定周期。注意 Cisco 当前下发的 token `exp` 约一年后（如 2027-12-09），但实际撤销由 `data.reauth-trigger=policy-based` 提前触发、与 exp 无关，因此近期基本还是靠 407 驱动刷新；exp 定时器主要覆盖长寿命 token。没有可读 `exp` 的 token 保持纯被动（仅 407）。407 始终立即触发、优先级高于 exp 定时器；失败沿用同一退避链。日志里到期刷新记为 `token reached exp`，与 `407 detected` 区分。
+ - **auth-watch**：`run` 模式下 spawn 的后台任务，每 3s 轮询配置目录下的 `proxy_auth_token_inbox.txt`，用于手工兜底：
+ 
+diff --git a/src/cli.rs b/src/cli.rs
+index 1759580..7db1f91 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -145,6 +145,25 @@ pub(crate) enum Commands {
+         device_id: Option<String>,
+     },
+ 
++    #[command(about = "Probe the ZTNA token endpoint with an arbitrary OAuth2 grant over the device mTLS identity (read-only experiment: can a token be minted without a browser?)")]
++    TokenGrant {
++        /// OAuth2 grant_type to attempt (e.g. client_credentials)
++        #[arg(long, default_value = "client_credentials")]
++        grant: String,
++
++        /// authorization_code value, required when --grant authorization_code
++        #[arg(long, default_value = None)]
++        code: Option<String>,
++
++        /// Token endpoint host override (default: parsed from the stored 407 challenge)
++        #[arg(long, default_value = None)]
++        host: Option<String>,
++
++        /// Token endpoint path override (default: parsed from the stored 407 challenge)
++        #[arg(long, default_value = None)]
++        path: Option<String>,
++    },
++
+     #[command(about = "Run the ZTNA daemon (TUN interface and/or local SOCKS5h proxy)")]
+     Run {
+         #[arg(
+diff --git a/src/commands/diag.rs b/src/commands/diag.rs
+index ffd1740..de59a15 100644
+--- a/src/commands/diag.rs
++++ b/src/commands/diag.rs
+@@ -288,3 +288,77 @@ pub(crate) async fn cmd_import_official(
+     println!("       open-cisco-zta status | sync | run\n");
+     Ok(())
+ }
++
++/// Probe the ZTNA token endpoint with an arbitrary OAuth2 grant over the device
++/// mTLS identity.
++///
++/// Purpose: decide whether silent token renewal can bypass the `407` round-trip.
++/// The production exchange uses `authorization_code`, which needs a browser to
++/// produce the code. `client_credentials` would not. This command just prints
++/// what the endpoint answers — it never stores or uses the returned token.
++pub(crate) async fn cmd_token_grant(
++    mgr: &ConfigManager,
++    grant: &str,
++    code: Option<&str>,
++    host: Option<&str>,
++    path: Option<&str>,
++) -> Result<()> {
++    use open_cisco_zta::dataplane::proxy_auth;
++
++    let (default_host, default_path, callback) = proxy_auth::stored_token_endpoint();
++    let host = host.unwrap_or(&default_host);
++    let path = path.unwrap_or(&default_path);
++    let enrollment = mgr
++        .load_enrollment()
++        .map(|e| e.ztna_device_id)
++        .unwrap_or_default();
++    let enrollment = if enrollment.is_empty() {
++        "00000000-0000-0000-0000-000000000000".to_string()
++    } else {
++        enrollment
++    };
++
++    println!("=== Token grant probe (read-only) ===");
++    println!("  Endpoint   : https://{}{}", host, path);
++    println!("  Grant      : {}", grant);
++    println!("  Enrollment : {}", enrollment);
++    println!("  Transport  : mTLS via the Windows CNG (TPM) device identity");
++    println!();
++
++    if grant == "authorization_code" && code.is_none() {
++        anyhow::bail!("--grant authorization_code needs --code <value>");
++    }
++
++    let (status, body) = proxy_auth::probe_grant(
++        host,
++        path,
++        &enrollment,
++        grant,
++        code,
++        code.map(|_| callback.as_str()),
++    )
++    .await?;
++
++    println!("  HTTP status: {}", status);
++    if status == 200 && body.contains("access_token") {
++        // Never echo a live token: report field names only.
++        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) {
++            if let Some(obj) = json.as_object() {
++                let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
++                keys.sort_unstable();
++                println!("  Body fields: {}", keys.join(","));
++            }
++        }
++        println!();
++        println!("[+] The endpoint minted a token for this grant.");
++        println!("    => browser-free renewal is possible; 407 need not be the trigger.");
++    } else {
++        // Error documents are short and the exact `error` code is the whole point
++        // (unsupported_grant_type / invalid_grant / invalid_client / ...).
++        println!("  Body       : {}", body.trim());
++        println!();
++        println!("[!] No access_token returned for this grant.");
++        println!("    => this grant is not a usable browser-free renewal path.");
++    }
++    Ok(())
++}
+diff --git a/src/control/auto_reauth.rs b/src/control/auto_reauth.rs
+index 9e28f2b..b6129af 100644
+--- a/src/control/auto_reauth.rs
++++ b/src/control/auto_reauth.rs
+@@ -17,6 +17,9 @@
+ //! * after every success a refresh is scheduled from the token's own `exp`
+ //!   claim (minus a small margin), so renewal tracks the real lifetime rather
+ //!   than a fixed wall-clock timer;
++//! * the data plane holds the `407`ed request for a bounded time and replays it
++//!   with the refreshed token (`ZTA_REPLAY_HOLD_SECS`), so a renewal is
++//!   invisible to the user instead of surfacing as a failed connection;
+ //! * `ZTA_AUTO_REAUTH=0` restores the old manual-only behaviour.
+ //!   `ZTA_REAUTH_MARGIN_MINS` tunes how long before `exp` to refresh; a token
+ //!   with no readable `exp` leaves refresh purely reactive.
+@@ -188,6 +191,13 @@ fn disabled_by_env() -> bool {
+     }
+ }
+ 
++/// Whether the supervisor is active. The data plane consults this before it
++/// holds a `407`ed request to wait for a replay: holding is pointless when
++/// nothing will refresh the token.
++pub fn enabled() -> bool {
++    !disabled_by_env()
++}
++
+ /// Order candidate sessions for the user-token hand-off.
+ ///
+ /// `WTSGetActiveConsoleSessionId()` alone is not reliable on RDP-only hosts:
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 6581dc5..ed13d6c 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -69,6 +69,21 @@ fn retry_backoff(attempt: usize) -> Duration {
+     Duration::from_millis(250u64 << shift)
+ }
+ 
++/// How long a `407`ed request is held while waiting for the supervisor to
++/// land a fresh token, from `ZTA_REPLAY_HOLD_SECS`. Defaults to 90s, which
++/// covers the observed full browser re-auth (~77s); unparseable values fall
++/// back to the default. `0` disables holding (fail fast as before).
++fn replay_hold_timeout() -> Duration {
++    const DEFAULT_SECS: u64 = 90;
++    match std::env::var("ZTA_REPLAY_HOLD_SECS") {
++        Ok(v) => match v.trim().parse::<u64>() {
++            Ok(secs) => Duration::from_secs(secs),
++            Err(_) => Duration::from_secs(DEFAULT_SECS),
++        },
++        Err(_) => Duration::from_secs(DEFAULT_SECS),
++    }
++}
++
+ /// Headers whose values must never reach a log or debug dump.
+ const SENSITIVE_HEADERS: &[&str] = &[
+     "authorization",
+@@ -748,7 +763,39 @@ impl Http2MuxTransport {
+                     authority
+                 );
+             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
++                // Capture the token the proxy just rejected before the
++                // supervisor overwrites it, then trigger re-auth.
++                let rejected = crate::dataplane::proxy_auth::current();
+                 crate::dataplane::proxy_auth::handle_challenge(response.headers());
++                // Hold the user's request instead of failing it: wait for the
++                // supervisor to land a fresh token, then replay on the next
++                // attempt (the request closure rebuilds headers from the new
++                // token). Only worth it when a refresh will actually happen.
++                if crate::control::auto_reauth::enabled() && has_more_attempts {
++                    let hold = replay_hold_timeout();
++                    if !hold.is_zero() {
++                        tracing::warn!(
++                            "HTTP/2 {} for {} got 407; holding the request up to {:?} for a refreshed token, then replaying",
++                            proto_label,
++                            authority,
++                            hold
++                        );
++                        if crate::dataplane::proxy_auth::hold_until_refreshed(rejected, hold).await {
++                            tracing::info!(
++                                "token refreshed after 407; replaying {} for {}",
++                                proto_label,
++                                authority
++                            );
++                            continue;
++                        }
++                        bail!(
++                            "HTTP/2 {} proxy authentication required (407) for {}; no refreshed token within {:?}",
++                            proto_label,
++                            authority,
++                            hold
++                        );
++                    }
++                }
+                 bail!(
+                     "HTTP/2 {} proxy authentication required (407) for {}",
+                     proto_label,
+@@ -772,10 +819,12 @@ impl Http2MuxTransport {
+         authority: &str,
+         src_addr: Option<SocketAddr>,
+     ) -> Result<H2TunnelStream> {
+-        let (_, _, headers) = self.build_flow_headers(authority, 443, src_addr);
+         tracing::info!("Sending HTTP/2 CONNECT to authority {}", authority);
+ 
+         self.open_h2_stream(authority, "CONNECT", || {
++            // Rebuild headers per attempt so a replay after `407` carries the
++            // freshly refreshed `Proxy-Authorization` token.
++            let (_, _, headers) = self.build_flow_headers(authority, 443, src_addr);
+             let mut req = Request::builder().method(Method::CONNECT).uri(authority);
+             for (k, v) in headers.iter() {
+                 req = req.header(k, v);
+@@ -810,19 +859,22 @@ impl Http2MuxTransport {
+         authority: &str,
+         src_addr: Option<SocketAddr>,
+     ) -> Result<H2UdpStream> {
+-        let (host_str, port_num, headers) = self.build_flow_headers(authority, 53, src_addr);
+-        let masque_uri = format!(
+-            "https://{}/.well-known/masque/udp/{}/{}/",
+-            self.proxy_host, host_str, port_num
+-        );
+         tracing::info!(
+-            "Sending HTTP/2 Extended CONNECT (CONNECT-UDP) for {} via {}",
++            "Sending HTTP/2 Extended CONNECT (CONNECT-UDP) for {} via proxy {}",
+             authority,
+-            masque_uri
++            self.proxy_host
+         );
+ 
+         let stream = self
+             .open_h2_stream(authority, "CONNECT-UDP", || {
++                // Rebuild the MASQUE URI and headers per attempt so a replay
++                // after `407` carries the freshly refreshed token.
++                let (host_str, port_num, headers) =
++                    self.build_flow_headers(authority, 53, src_addr);
++                let masque_uri = format!(
++                    "https://{}/.well-known/masque/udp/{}/{}/",
++                    self.proxy_host, host_str, port_num
++                );
+                 let mut req = Request::builder()
+                     .method(Method::CONNECT)
+                     .uri(&masque_uri)
+diff --git a/src/dataplane/proxy_auth.rs b/src/dataplane/proxy_auth.rs
+index 265c59e..02e5c36 100644
+--- a/src/dataplane/proxy_auth.rs
++++ b/src/dataplane/proxy_auth.rs
+@@ -59,6 +59,55 @@ pub fn apply(headers: &mut HeaderMap) {
+     }
+ }
+ 
++/// True when `current` is a usable token that differs from the one the proxy
++/// just rejected — i.e. a refresh has landed and a replay is worth trying.
++pub(crate) fn refreshed(current: Option<&str>, rejected: Option<&str>) -> bool {
++    matches!(current, Some(t) if !t.is_empty() && Some(t) != rejected)
++}
++
++/// Poll `read` every `interval` until it yields a token different from
++/// `rejected`, or `timeout` elapses. Returns true when a fresh token appeared.
++///
++/// Kept generic over `read` so the loop is unit-tested without touching the
++/// real token file or the global state.
++pub(crate) async fn wait_for_refresh<F>(
++    mut read: F,
++    rejected: Option<String>,
++    timeout: std::time::Duration,
++    interval: std::time::Duration,
++) -> bool
++where
++    F: FnMut() -> Option<String>,
++{
++    let deadline = tokio::time::Instant::now() + timeout;
++    loop {
++        if refreshed(read().as_deref(), rejected.as_deref()) {
++            return true;
++        }
++        if tokio::time::Instant::now() >= deadline {
++            return false;
++        }
++        tokio::time::sleep(interval).await;
++    }
++}
++
++/// Hold the caller until the on-disk token changes from `rejected`, re-reading
++/// the token file on every poll. Used by the data plane to replay a `407`ed
++/// request once the supervisor has refreshed the token, so the user sees no
++/// failure. Returns true on a fresh token, false on timeout.
++pub async fn hold_until_refreshed(rejected: Option<String>, timeout: std::time::Duration) -> bool {
++    wait_for_refresh(
++        || {
++            reload_from_disk();
++            current()
++        },
++        rejected,
++        timeout,
++        std::time::Duration::from_millis(500),
++    )
++    .await
++}
++
+ fn challenge_field<'a>(challenge: &'a str, key: &str) -> Option<&'a str> {
+     challenge.split(',').find_map(|part| {
+         let p = part.trim();
+@@ -290,6 +339,94 @@ pub async fn exchange_auth_code(
+     Ok(access)
+ }
+ 
++/// Build the form body for a token request. Pure so the shape can be asserted
++/// without a network round-trip.
++pub(crate) fn grant_body(
++    grant_type: &str,
++    code: Option<&str>,
++    redirect_uri: Option<&str>,
++) -> String {
++    let mut body = format!("grant_type={}&client_id=ztna", urlencode(grant_type));
++    if let Some(c) = code {
++        body.push_str(&format!("&code={}", urlencode(c)));
++    }
++    if let Some(r) = redirect_uri {
++        body.push_str(&format!("&redirect_uri={}", urlencode(r)));
++    }
++    body
++}
++
++/// Diagnostic: POST an arbitrary `grant_type` to the token endpoint over the
++/// device mTLS identity and return `(status, body)`.
++///
++/// **Read-only experiment, not a production path.** The production flow always
++/// uses `authorization_code`, which needs a browser leg. This exists to answer
++/// one question: can the endpoint mint a token from the device certificate
++/// alone (`client_credentials`)? If it can, silent renewal stops depending on
++/// a `407` at all. If it answers `unsupported_grant_type` / `400`, that door is
++/// closed and `407` stays the only reliable trigger.
++pub async fn probe_grant(
++    host: &str,
++    path: &str,
++    enrollment_id: &str,
++    grant_type: &str,
++    code: Option<&str>,
++    redirect_uri: Option<&str>,
++) -> Result<(u16, String)> {
++    use std::time::Duration;
++
++    const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
++
++    let body_str = grant_body(grant_type, code, redirect_uri);
++    let request_id = uuid::Uuid::new_v4().to_string();
++    let host_owned = host.to_string();
++    let path_owned = path.to_string();
++    let enrollment = enrollment_id.to_string();
++
++    let response_bytes = tokio::time::timeout(PROBE_TIMEOUT, async move {
++        let tcp = tokio::net::TcpStream::connect((host_owned.as_str(), 443))
++            .await
++            .with_context(|| format!("Failed to connect to {host_owned}:443"))?;
++        let _ = tcp.set_nodelay(true);
++        #[cfg(target_os = "windows")]
++        {
++            let header_block = format!(
++                "POST {} HTTP/1.1\r\n\
++                 Host: {}\r\n\
++                 Content-Type: application/x-www-form-urlencoded\r\n\
++                 Content-Length: {}\r\n\
++                 Accept: application/json\r\n\
++                 x-request-id: {}\r\n\
++                 x-zta-enrollment-id: {}\r\n\
++                 Connection: close\r\n\r\n",
++                path_owned,
++                host_owned,
++                body_str.len(),
++                request_id,
++                enrollment
++            );
++            let mut tls =
++                crate::crypto::rustls_cng::connect(&host_owned, tcp, b"http/1.1").await?;
++            tls.write_all(header_block.as_bytes()).await?;
++            tls.write_all(body_str.as_bytes()).await?;
++            tls.flush().await?;
++            let mut buf = Vec::new();
++            tls.read_to_end(&mut buf).await?;
++            Ok::<Vec<u8>, anyhow::Error>(buf)
++        }
++        #[cfg(not(target_os = "windows"))]
++        {
++            let _ = (&path_owned, &host_owned, &body_str, &request_id, &enrollment);
++            anyhow::bail!("token grant probe requires the Windows CNG identity path")
++        }
++    })
++    .await
++    .context("Timed out during token grant probe")??;
++
++    let parsed = parse_http1(&response_bytes)?;
++    Ok((parsed.status, parsed.body))
++}
++
+ struct RawHttp1 {
+     status: u16,
+     content_type: Option<String>,
+@@ -433,6 +570,20 @@ pub fn stored_token_endpoint() -> (String, String, String) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn grant_body_shapes_both_grants() {
++        // client_credentials carries neither a code nor a redirect target.
++        assert_eq!(
++            grant_body("client_credentials", None, None),
++            "grant_type=client_credentials&client_id=ztna"
++        );
++        // authorization_code adds the code and the original callback.
++        assert_eq!(
++            grant_body("authorization_code", Some("a b+c"), Some("https://x/cb")),
++            "grant_type=authorization_code&client_id=ztna&code=a%20b%2Bc&redirect_uri=https%3A%2F%2Fx%2Fcb"
++        );
++    }
++
+     #[test]
+     fn parse_http1_extracts_status_and_content_type() {
+         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+@@ -441,4 +592,50 @@ mod tests {
+         assert_eq!(parsed.content_type.as_deref(), Some("application/json"));
+         assert_eq!(parsed.body, "{}");
+     }
++
++    #[test]
++    fn refreshed_only_on_a_new_nonempty_token() {
++        assert!(refreshed(Some("new"), Some("old")));
++        assert!(!refreshed(Some("old"), Some("old")));
++        assert!(!refreshed(Some(""), Some("old")));
++        assert!(!refreshed(None, Some("old")));
++        assert!(refreshed(Some("t"), None));
++    }
++
++    #[tokio::test]
++    async fn wait_for_refresh_returns_when_token_changes() {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        use std::sync::Arc;
++        let calls = Arc::new(AtomicUsize::new(0));
++        let c = calls.clone();
++        let read = move || {
++            let n = c.fetch_add(1, Ordering::SeqCst);
++            if n >= 2 {
++                Some("new".to_string())
++            } else {
++                Some("old".to_string())
++            }
++        };
++        let ok = wait_for_refresh(
++            read,
++            Some("old".to_string()),
++            std::time::Duration::from_secs(2),
++            std::time::Duration::from_millis(5),
++        )
++        .await;
++        assert!(ok);
++    }
++
++    #[tokio::test]
++    async fn wait_for_refresh_times_out_without_change() {
++        let read = || Some("old".to_string());
++        let ok = wait_for_refresh(
++            read,
++            Some("old".to_string()),
++            std::time::Duration::from_millis(50),
++            std::time::Duration::from_millis(10),
++        )
++        .await;
++        assert!(!ok);
++    }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index e513d76..13d6681 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -75,6 +75,21 @@ async fn main() -> Result<()> {
+         Commands::PosturePost { device_id } => {
+             commands::diag::cmd_posture_post(&config_mgr, device_id.as_deref()).await
+         }
++        Commands::TokenGrant {
++            grant,
++            code,
++            host,
++            path,
++        } => {
++            commands::diag::cmd_token_grant(
++                &config_mgr,
++                &grant,
++                code.as_deref(),
++                host.as_deref(),
++                path.as_deref(),
++            )
++            .await
++        }
+         Commands::Run {
+             proxy_only,
+             socks_addr,

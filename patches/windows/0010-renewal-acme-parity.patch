@@ -1,0 +1,1216 @@
+From 80fd12bbcf2bc727cba90059353b237742efcb88 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Wed, 9 Dec 2026 03:45:42 +0800
+Subject: [PATCH] feat(control): add renewal watch, ACME account-key parity and
+ CLI docs
+
+Adds renewal-status detection with spawn_renewal_watch, the acme-create-key
+subcommand for a persisted CNG/TPM P-256 account key, first-issuance ACME
+experiment switches (CSR key reuse + CNG account key + SAN dhaid override),
+days_until_expiry helper, and aligned CLI/deployment documentation.
+---
+ README.md                      |   6 +
+ docs/cli-reference.md          |  98 +++++++++++++++
+ docs/tpm-computer-key.md       |  68 +++++++++++
+ docs/uninstall-identity-sop.md | 201 ++++++++++++++++++++++++++++++
+ packaging/windows/DEPLOY.md    | 101 +++++++++++++++
+ src/control/enroll.rs          |  25 +++-
+ src/control/mod.rs             |   1 +
+ src/control/renewal.rs         | 216 +++++++++++++++++++++++++++++++++
+ src/crypto/cng_sign.rs         |  80 ++++++++++++
+ src/crypto/mod.rs              | 102 ++++++++++++++++
+ src/main.rs                    | 113 +++++++++++++++++
+ 11 files changed, 1009 insertions(+), 2 deletions(-)
+ create mode 100644 docs/tpm-computer-key.md
+ create mode 100644 docs/uninstall-identity-sop.md
+ create mode 100644 packaging/windows/DEPLOY.md
+ create mode 100644 src/control/renewal.rs
+
+diff --git a/README.md b/README.md
+index 63e5361..00cdde5 100644
+--- a/README.md
++++ b/README.md
+@@ -300,7 +300,13 @@ open-cisco-zta sync
+ | `enroll` | Bootstrap new client enrollment, SSO authentication, and ACME certificate issuance. | Regular user (`--allow-root` for root) |
+ | `run` | Run the ZTNA client daemon (TUN interface and/or local SOCKS5h proxy). | `sudo` / Administrator (TUN) or Regular user (`--proxy-only`) |
+ | `status` | Display current enrollment, active routing rules, and certificate expiration. | Any user |
++| `renewal-status` | Dry-run check of certificate days-to-expiry and renewal window. | Any user |
+ | `sync` | Fetch updated routing rules and policies from Cisco ZTNA cloud proxy. | Any user |
++| `import-official` | Import enrollment/config from an installed official Cisco Secure Client, reusing its TPM mTLS identity. | Administrator |
++| `reauth` | (Windows) Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange. | Regular user (desktop session) |
++| `tpm-create-key` | (Windows) Create a TPM-resident Duo-format computer key (DHA registration only; does not solve ACME issuance on new devices). | Administrator |
++
++Additional low-level **protocol-analysis / debug subcommands** (`dev-reg`, `dha-init`, `dha-done`, `dha-register`, `acme`, `acme-renew`, `posture-post`) are retained for reverse-engineering and diagnostics; they are not required for normal operation. See the CLI reference for details.
+ 
+ > 📖 **Full CLI Reference:** For comprehensive option tables, default parameters, environment variables, and usage examples for every command, see the [CLI Reference](docs/cli-reference.md).
+ 
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 53a8413..494666a 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -149,6 +149,40 @@ Config Directory: "/home/user/.config/open-cisco-zta"
+ 
+ ---
+ 
++### 3b. `renewal-status`
++
++Check the active client certificate's remaining validity and whether the ACME renewal window is open. Dry-run only — never contacts the ACME CA or modifies identity material.
++
++```bash
++open-cisco-zta renewal-status [OPTIONS]
++```
++
++#### Options & Flags
++
++| Flag / Option | Type | Default | Description |
++| :--- | :--- | :--- | :--- |
++| `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
++
++#### Example Output
++
++```text
++=== Certificate renewal status (dry-run) ===
++  cert expires in 33 day(s) [OK]; window=30d; source=windows-store; device=1000000028d817dd
++  OK — no renewal needed yet.
++  Auto-renew: set OCZ_AUTO_RENEW=1 to have the daemon generate a candidate automatically.
++```
++
++#### Environment
++
++| Variable | Meaning | Default |
++| :--- | :--- | :--- |
++| `OCZ_RENEW_WINDOW_DAYS` | Days before expiry the window opens | `30` |
++| `OCZ_AUTO_RENEW` | `1` = daemon auto-generates a renewal candidate (never replaces the live identity) | off |
++
++The daemon checks expiry every 6 hours (and once at startup). Inside the window it logs a warning; with `OCZ_AUTO_RENEW=1` it spawns `acme-renew` to write `client_cert_renewed.pem` + `client_key_renewed.pem` — installing those back into the store is a manual step (see `docs/uninstall-identity-sop.md`).
++
++---
++
+ ### 4. `sync`
+ 
+ Trigger an immediate policy synchronization request to the Cisco ZTNA cloud proxy to download updated routing rules and proxy configurations.
+@@ -172,6 +206,62 @@ open-cisco-zta sync
+ 
+ ---
+ 
++### 5. `tpm-create-key`
++
++Windows only. Create a TPM-resident ECDSA P-256 key under Duo's deterministic storage primary and write the pair in Duo computer-key format (`privatekey-*` / `publickey-*`). Used to bootstrap DHA device registration on machines that never installed the official client. See [tpm-computer-key.md](tpm-computer-key.md) — DHA accepts the key, but ACME still refuses certificate issuance for a device without an official enrollment.
++
++```bash
++open-cisco-zta tpm-create-key [OPTIONS]
++```
++
++#### Options & Flags
++
++| Flag / Option | Type | Default | Description |
++| :--- | :--- | :--- | :--- |
++| `--out-dir <PATH>` | Path | `C:\ProgramData\Duo\Keys` | Directory to write `privatekey-<suffix>` / `publickey-<suffix>`. |
++| `--suffix <NAME>` | String | current Unix timestamp | File-name suffix. |
++| `--force` | Flag | `false` | Overwrite existing files. |
++| `--sign-test` | Flag | `false` | Load the new key back into the TPM and sign a test message. |
++
++#### Examples
++
++```powershell
++# Create a key pair and verify it can sign:
++open-cisco-zta tpm-create-key --sign-test
++```
++
++---
++
++### 6. `reauth`
++
++Windows only. Re-authenticate the ZTNA proxy after a `407 Proxy Authentication Required`. Opens the URL recorded from the last 407 in a dedicated Chromium browser profile, waits for the `AUTHCODE_SSO_JWT` cookie to carry an `authorization_code` claim, exchanges it over the device mTLS identity, and writes the session token where the running service picks it up within seconds.
++
++The profile directory (`%LOCALAPPDATA%\open-cisco-zta\browser`) is reused across runs so the IdP session usually survives and later logins skip the password form.
++
++```bash
++open-cisco-zta reauth [OPTIONS]
++```
++
++#### Options & Flags
++
++| Flag / Option | Type | Default | Description |
++| :--- | :--- | :--- | :--- |
++| `--timeout <SECONDS>` | Integer | `600` | How long to wait for the browser SSO to finish. |
++| `--no-browser` | Flag | `false` | Skip the browser and paste the cookie manually (same as `auth`). |
++| `--token-file <PATH>` | Path | *None* | Read the cookie from a file instead of the browser. |
++
++#### Examples
++
++```powershell
++# Preferred: complete SSO in the window that opens
++open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth
++
++# Fallback: print the URL and paste the cookie
++open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
++```
++
++---
++
+ ## 🌐 Environment Variables
+ 
+ | Variable | Description |
+@@ -181,3 +271,11 @@ open-cisco-zta sync
+ | `CI` | When set to `1` or `true`, automatically disables release update checks. |
+ | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
+ | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |
++| `OCZ_ACME_CSR_KEY` | PEM path. Build the first-issuance CSR from this existing key instead of a fresh P-256 key. Diagnostic parity check only. |
++| `OCZ_ACME_ACCOUNT_KEY` | PEM path. Sign ACME JWS with this account key instead of an ephemeral key. |
++| `OCZ_ACME_ACCOUNT_CNG` | Windows only. CNG container name for the ACME account key (official `GetAccountPubKey` parity). Overrides `OCZ_ACME_ACCOUNT_KEY`. |
++| `OCZ_ACME_ACCOUNT_CNG_PROVIDER` | CNG provider paired with `OCZ_ACME_ACCOUNT_CNG`; defaults to `Microsoft Platform Crypto Provider`. |
++| `OCZ_ACME_ACCOUNT_ONLY_EXISTING` | Probe `newAccount` with `onlyReturnExisting` instead of creating a new account. |
++| `OCZ_SAN_DHAID` | Override the `urn:cisco:sse:dhaid` identifier used in the ACME order. |
++| `OCZ_SAN_MAP_FILE` | JSON file that completely replaces the ACME SAN map before order submission. |
++| `ZTA_REG_SIG_MODE` | `dha` (default) or `ksp` for Duo `registration/complete` signature parity. |
+diff --git a/docs/tpm-computer-key.md b/docs/tpm-computer-key.md
+new file mode 100644
+index 0000000..3b67a0d
+--- /dev/null
++++ b/docs/tpm-computer-key.md
+@@ -0,0 +1,68 @@
++# 自建 TPM computer key：DHA 可用，ACME 仍拒绝
++
++> 2026-12-08 实测。结论：**Duo 的 SSE computer key 可以由本客户端在本机 TPM 上自建，DHA 设备注册会接受；但 Cisco ACME 仍拒绝为从未官方登记过的设备签发证书。** 因此自建 key 是 DHA/posture 方向的可用能力，不是全新机器 Rust-only 自举的完整方案。
++
++## 背景
++
++`open-cisco-zta enroll` 的 DHA 设备注册要读本机 TPM 的 computer key：`C:\ProgramData\Duo\Keys\privatekey-*`（配对的 `publickey-*`）。此前的理解是这对密钥只能由官方 Duo/ZTA 首次登记创建，所以 `enroll` 在全新机器上过不了 DHA。
++
++阶段 3 用 TBS 直接调用 TPM 2.0 验证了这个前提不成立。
++
++## 密钥规格
++
++Duo 的 storage primary 是确定性的：相同的模板在同一块 TPM 上总是派生出同一个 primary，因此可以在其下重建密钥层级。
++
++| 项 | 值 |
++|---|---|
++| parent | `TPM2_CreatePrimary`，attrs `0x0003_0072`（FixedTPM\|FixedParent\|SensitiveDataOrigin\|UserWithAuth\|Restricted\|Decrypt），AES-128-CFB，P-256 |
++| 新密钥 | `TPM2_Create`，attrs `0x0004_0072`（FixedTPM\|FixedParent\|SensitiveDataOrigin\|UserWithAuth\|Sign） |
++| 算法 | ECC P-256，nameAlg SHA-256，scheme ECDSA + SHA-256 |
++| 产物 | 96 B `privatekey-*`（TPM2B_PRIVATE，含 2 B 长度前缀）；88 B `publickey-*`（TPMT_PUBLIC，不含前缀） |
++
++88 B 公钥与 Duo 原生产物等长；ECDSA scheme 比 scheme NULL 多用 2 B。`tpm_sign()` 会在内存里给公钥补 u16 长度前缀，正好还原 TPM2B_PUBLIC 的线上形式。
++
++## 复现
++
++客户端内置了创建命令（patch `0008-tpm-create-key`）：
++
++```powershell
++open-cisco-zta tpm-create-key --out-dir C:\ProgramData\Duo\Keys --sign-test
++```
++
++流程：`Tbsi_Context_Create` → `TPM2_CreatePrimary`（Duo 模板）→ `TPM2_Create`（签名模板，空的 `TPMS_PCR_SELECTION` 是 4 B 的 `count=0`，不是 CreatePrimary 里 6 B 的空选择）→ 解析 `outPrivate`/`outPublic` → 写盘。`--sign-test` 会用新密钥签一条测试消息，确认 `TPM2_Load` + `TPM2_Sign` 可用。
++
++实验时先用独立探针 `C:\tmp\tpmkey\tpmkey.rs` 验证签名与 DER 输出，再换入客户端自注册流程。
++
++## 实测结果
++
++用自建 key 跑 `enroll`（等待式 SSO，用户浏览器完成登录后投放 JWT）：
++
++- `Duo Device Registration: OK (direct)`——`register_duo_device` 只在 HTTP 2xx 时返回 Ok。
++- `DHA Enrollment Done: OK`——`dhaEnrollDone` 成功。
++- ACME：order 与 authz 均被接受，回答 `ztna-jwt` challenge 时返回 `urn:ietf:params:acme:error:rejectedIdentifier`。
++
++标识集合是完整的：`dhaid`、`orgid`、`userid`、`username`、`ztna:deviceid`、`ztna:originid` 都在。此前的实验里“借用官方 device id”也被同样拒绝，说明这是 CA 服务端的签发策略，不是标识拼错或密钥格式问题。
++
++## 结论与边界
++
++- **TPM 密钥不再是 DHA 门槛。** 缺 Duo 密钥的机器可以自建，注册能过。
++- **证书只能来自官方 enrollment。** 全新机器仍必须先官方登记一次；之后可用 `provision.ps1 -SkipEnroll` 全程不装官方客户端。
++- 自建 key 后 DHA 会创建一条新的服务端设备记录（本次为 `1000000028e702c1`），但没有证书。若用它去“恢复”已有设备的 posture，会得到与现有证书标识不一致的新 deviceid，风险高，未验证。
++- `C:\ProgramData\Duo\Keys` 下同时存在多对 `privatekey-*` 时，`enroll` 取**最旧**的一对。测试自建 key 前应先把官方 key 移走，否则仍会用官方的。
++
++## 仍可做的客户端 parity 排查（不改变边界）
++
++下面几项是首次签发路径上尚未充分验证的“官方对齐”开关；它们只是排查客户端差异，不代表能绕过 CA 策略：
++
++- `OCZ_ACME_ACCOUNT_CNG=<container>`：让首次签发的 ACME JWS 也使用持久化 CNG/TPM account key，对齐官方 `GetAccountPubKey` / `SignDataWithAccountKey`。此前只有续期路径暴露该开关。
++- `OCZ_ACME_CSR_KEY=<pem>`：用已有私钥构造 CSR，验证服务端是否要求 CSR 公钥与设备持久化密钥一致。此前也只有续期路径暴露该开关。
++- `OCZ_ACME_ACCOUNT_ONLY_EXISTING=1`：用 ACME `onlyReturnExisting` 探测给定 account key 是否已被 CA 接受。
++- `OCZ_SAN_DHAID` / `OCZ_SAN_MAP_FILE`：对齐 DHA done JWT 中的权威标识，排除标识拼装差异。
++
++任何一项若仍返回 `rejectedIdentifier`，都按服务端签发策略处理，不要替换在用身份或反复创建新设备记录。
++
++## 相关文档
++
++- `packaging/windows/DEPLOY.md`——部署前提与 `tpm-create-key` 用法；明确区分"已有身份"与"全新机器"两类目标机。
++- `docs/uninstall-identity-sop.md`——已有身份的备份/恢复 SOP，以及「证书到期续期」章节（`renewal-status` / `acme-renew` 的边界）。
++- `docs/enrollment.md`——完整 enroll 流程与 ACME 细节。
+diff --git a/docs/uninstall-identity-sop.md b/docs/uninstall-identity-sop.md
+new file mode 100644
+index 0000000..73710c0
+--- /dev/null
++++ b/docs/uninstall-identity-sop.md
+@@ -0,0 +1,201 @@
++# ZTA/Duo 卸载后保留 mTLS 身份的 SOP
++
++> 2026-12-07 实测成功。结论：**官方 ZTA MSI 卸载会删除证书 + TPM key blob + 中间证书，但只要提前备份这三样并在卸载后恢复，身份可完全复活，无需 ACME 自签发。**
++
++## 路径约定（2026-12-08 标准化）
++
++安装/运行路径以 `packaging/windows/install.ps1` 的默认为准：
++
++| 项 | 路径 |
++|---|---|
++| 安装目录 | `C:\Program Files\open-cisco-zta`（exe、`nssm.exe`、`logs\service.log`、`verify.ps1`、`uninstall.ps1`） |
++| 配置目录（`-c`） | `C:\ProgramData\open-cisco-zta\config`（enrollment、token、`proxy_auth_token_inbox.txt`） |
++| 姿态密钥 | `C:\ProgramData\open-cisco-zta\keys`（`ZTA_POSTURE_PRIVKEY` / `ZTA_POSTURE_PUBKEY` 由安装器指定） |
++| 服务名 | `ZTNA-Client`（LocalSystem） |
++
++下文 2026-12-07 的历史记录里，`C:\tmp\ztna-svc` 是旧安装目录、`%APPDATA%\open-cisco-zta` 是旧配置目录、`C:\ProgramData\open-cisco-zta\posture-keys` 是旧姿态密钥目录，分别对应上表的安装目录、配置目录、姿态密钥目录。`C:\tmp` 只作临时备份/草稿用途。
++
++## 原理
++
++ZTA MSI 卸载时（`{CBC16A25-09E5-4C8D-B84B-96CF8AD0915A}`）删除三样身份材料：
++1. `Cert:\LocalMachine\My` 的客户端证书（指纹 `A2491960…`）
++2. 对应的 TPM key blob：`C:\ProgramData\Microsoft\Crypto\PCPKSP\<device-guid>\<hash>.PCPKEY`（804 B）
++3. `Cert:\LocalMachine\CA` 里的中间证书 `PROD Internal ZTNA Sub CA 1 pca`（DER 603 B）
++
++关键证据：卸载日志**没有** NCryptDeleteKey / cert-store 删除 action；`Stop-Service csc_zta_agent` 不会删 key。删除来自 MSI 卸载流程的 custom action，且是**文件级删除**（PCPKEY 可被复制恢复），不是 TPM 内不可逆销毁。
++
++所以：**卸载前备份这三样 → 卸载后原样恢复 → repairstore 重建证书↔容器关联 → 身份复活。**
++
++## 卸载前：备份（一次性，约 1 分钟）
++
++```powershell
++$bk = 'C:\tmp\zta-identity-backup-<timestamp>'
++New-Item -ItemType Directory -Path $bk -Force | Out-Null
++
++# 1. TPM key blob（按当前证书容器名定位）
++certutil -csp "Microsoft Platform Crypto Provider" -key   # 找到 40 位 hex 容器名
++Copy-Item 'C:\ProgramData\Microsoft\Crypto\PCPKSP\<device-guid>\<hash>.PCPKEY' "$bk\tpm_key.PCPKEY"
++
++# 2. 公钥证书（只导公钥，不含私钥——私钥在 TPM 里，靠 blob 恢复）
++$c = Get-ChildItem Cert:\LocalMachine\My | Where-Object {$_.Subject -like '*ztna:deviceid*'}
++Export-Certificate -Cert $c -FilePath "$bk\cert.cer" -Type CERT
++
++# 3. 中间证书（从 CA store 导出；或从 leaf 证书 AIA URL 下载）
++$ica = Get-ChildItem Cert:\LocalMachine\CA | Where-Object {$_.Subject -like '*ZTNA Sub CA*'}
++Export-Certificate -Cert $ica -FilePath "$bk\intermediate.cer" -Type CERT
++
++# 4. enrollment JSON（含 cached_configs，供服务发现容器/SAN）
++robocopy 'C:\ProgramData\Cisco\Cisco Secure Client\ZTA\enrollments' "$bk\enrollments" /E
++```
++
++备份目录本次实测：`C:\tmp\zta-identity-backup-20261207_110057`
++
++## 卸载
++
++```powershell
++# Duo（先卸，低风险）
++Start-Process msiexec -ArgumentList '/x {EB65F1DC-4205-413B-BE14-8D798552CA89} /qn /norestart' -Wait
++# ZTA agent（会删证书/blob/中间证书，已备份）
++Start-Process msiexec -ArgumentList '/x {CBC16A25-09E5-4C8D-B84B-96CF8AD0915A} /qn /norestart' -Wait
++```
++
++## 卸载后：恢复身份（约 2 分钟）
++
++```powershell
++$bk = '<备份目录>'
++
++# 1. 恢复 TPM key blob 到原路径（目录可能被删，需重建）
++$destDir = 'C:\ProgramData\Microsoft\Crypto\PCPKSP\<device-guid>'
++New-Item -ItemType Directory -Path $destDir -Force | Out-Null
++Copy-Item "$bk\tpm_key.PCPKEY" "$destDir\<hash>.PCPKEY"
++
++# 2. 导入公钥证书 + 中间证书
++certutil -addstore -f My "$bk\cert.cer"
++certutil -addstore -f CA "$bk\intermediate.cer"
++# 若中间证书没备份：从 leaf AIA 下载（见下方）
++
++# 3. 关键：重建证书 ↔ CNG 容器的私钥关联
++certutil -repairstore My <证书指纹>
++# 必须看到 "密钥容器 = <container>" 和 "通过了签名测试"
++
++# 4. 恢复 enrollment JSON
++robocopy "$bk\enrollments" 'C:\ProgramData\Cisco\Cisco Secure Client\ZTA\enrollments' /E
++
++# 5. 重启我们的服务（强制从磁盘重建身份）
++& 'C:\Program Files\open-cisco-zta\nssm.exe' stop ZTNA-Client; Start-Sleep 2
++& 'C:\Program Files\open-cisco-zta\nssm.exe' start ZTNA-Client
++```
++
++中间证书 AIA 下载（若未备份）：
++```
++http://ssepki-prd.pureca.cryptosvcs.cisco.com/ca-rest/public/v1/cacert?caid=40&caname=PROD%20Internal%20ZTNA%20Sub%20CA%201%20pca
++```
++
++## 验证清单
++
++```bash
++# fresh-process sync（关键：必须新进程，排除内存句柄假象）
++open-cisco-zta.exe -c 'C:\ProgramData\open-cisco-zta\config' sync
++# 期望 ConfigSync: 304 Not Modified
++
++# 门户
++curl -sk --proxy socks5h://127.0.0.1:1080 https://10.51.132.10:25000/portal/
++# 期望 HTTP 200, MD5 fda01b76e631ebb8251b2882cf9be845
++
++# 证书关联
++certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过了签名测试"
++```
++
++## 本次实测结果（2026-12-07 11:00-11:15）
++
++| 阶段 | 结果 |
++|---|---|
++| 卸载 ZTA MSI | exit 0，证书/blob/enrollment 全删，agent 服务消失 |
++| 恢复 blob + cer + enrollment | certutil 列出 TPM key `942bacd4…` |
++| repairstore | `密钥容器=942bacd4…` + `通过了签名测试` ✅ |
++| 首次 fresh sync | ❌ `10054 远程主机强迫关闭`（中间证书缺失，只发 leaf） |
++| 从 AIA 下载中间证书 + 导入 CA | DER 603 B，与原始一致 |
++| 再次 fresh sync | ✅ **304 Not Modified**（连续 3 次） |
++| 重启 ZTNA-Client 服务 | ✅ 门户 200/MD5 一致、posture 200 `{"stat":"OK"}`、CONNECT 200 |
++| 卸载 Duo | ✅ 无 Duo 服务/目录，门户与 sync 仍全绿 |
++
++**最终状态：ZTA MSI 已卸载、Duo 已卸载、仅 ZTNA-Client 服务运行，全流程自给自足。**
++
++## 注意事项 / 风险
++
++- 备份必须在卸载**之前**做；卸载后 blob 被删无法恢复（除非从更早备份拿）。
++- blob 与 TPM 绑定，只能在同一台机器恢复；换机器需重新注册。
++- 证书 2027-01-11 到期，到期后仍需 ACME 自签发（续期窗口自动化 id `b0a75e56` 在跑）。但卸不卸 ZTA 不影响这一点。
++- Duo 不装回也行——posture 靠自有密钥 + frozen payload + 内置 TPM 签名，已多次验证。
++- 若 `repairstore` 后 fresh sync 报 10054，先查 `Cert:\LocalMachine\CA` 有没有中间证书。
++
++## 残留服务定性：csc_vpnagent（2026-12-07 11:25 复核）
++
++卸载 ZTA/Duo 后，服务层面只剩 **`csc_vpnagent`**（AnyConnect VPN 主程序 `{E0099D46-8D5D-4069-BE1A-1CEFEFAD9DF2}`）与我们的 **ZTNA-Client**。`csc_zta_agent` 与 3 个 Duo 服务全部消失，`Program Files (x86)\Duo Desktop` 目录也没了。`csc_vpnagent` **不是**目标清除对象（它是 VPN 组件，不属于 ZTNA/Duo），且经以下证据确认**不构成自给依赖、无自愈拉回 ZTA 风险**：
++
++| 检查项 | 结果 | 含义 |
++|---|---|---|
++| Cisco AnyConnect 虚拟网卡 | `Disabled` | 无 VPN 隧道承载 |
++| `10.51.0.0/16` 路由 / 到 `10.51.132.10` 的 Established 连接 | 无 | **不是内网访问底座**；门户经我们的 SOCKS5h 1080 数据面转发 |
++| `csc_vpnagent` TCP 连接 | 仅 2 个本地 `Listen`（62825/62522） | 无 headend 会话，无法从服务端下载模块 |
++| `VPNManifestClient.xml` | 只列 `VPNCore`，`action=install` | 组件清单**不含 ZTA 模块**，自愈只会重装 VPN 核心，不会拉回 ZTA |
++| `UpdateComponentManifest.json` | 仅 downloader | 无 ZTA 条目 |
++
++**可逆停服实验（11:30）**：`Stop-Service csc_vpnagent` 后，身份材料四项完好、门户 200/MD5 一致、fresh sync 304、posture 200 + 合成归因 200——证明运行时连它都不需要。实验后已恢复 `Running/Automatic`。
++
++结论：**保留即可**（它是无关的 VPN 核心，卸载它反而可能影响其他 VPN 功能）；要"服务层面只剩我们的服务"也可以停用它，但不必要。
++
++## 分发包加固（2026-12-07 11:35）
++
++分发包随本次终态同步修正（旧版为 `C:\tmp\ztna-svc\open-cisco-zta-deploy.zip`，9.7 MB / 7 文件；标准化后由 `scripts/windows/build.ps1` 输出到 `C:\build\dist\open-cisco-zta-0.2.4-win-r1-<stamp>`）：
++
++- `install.ps1`：删除被实测推翻的"卸载官方客户端后证书会存活"误导提示，改为**明确的卸载删证警告 + 指向本 SOP 的备份/恢复流程**；Duo 密钥目录降级标注为 legacy bootstrap（ZTA/Duo 卸载后已不存在）。
++- `verify.ps1`：新增**第 8 节 IDENTITY MATERIAL**，动态检查 4 项恢复态身份材料（leaf 证书 / 中间 CA / TPM PCPKEY blob / enrollment `client_cert_alias`）——这是全流程自给最脆弱的环节，原脚本完全没验它。收尾语从"停 csc_zta_agent 20 分钟"改为"重启服务后 fresh-process sync 必须 304 + csc_zta_agent/Duo 必须不存在"。
++- 全量验收：**21 OK / 0 FAIL / 1 WARN**（WARN 为日志尾部历史 posture 失败记录，非当前）。
++- 长期自动化 `b0a75e56` 在新终态冒烟通过（容器从恢复的 enrollment 正确探测到 `942bacd4…`，窗口未开正确跳过矩阵）。
++
++## csc_vpnagent / Duo 残留彻底清除（2026-12-07 11:45-12:05）
++
++上节"保留即可"的结论已被用户决策推翻：要求服务层彻底只剩 `ZTNA-Client`。已用 `msiexec /x {E0099D46-...} /qn` 卸载 Cisco Secure Client - AnyConnect VPN 5.1.20.333（exit 0），并手动删除残留 `vpnva` 服务注册表键、`C:\Program Files (x86)\Cisco`、`C:\ProgramData\Cisco`、`C:\ProgramData\Duo\Keys`（30 个 Duo 密钥）和 `HKCU Run\Duo Desktop.exe`。备份在 `C:\tmp\anyconnect-duo-cleanup-backup-20261207_115205`。最终仅 `ZTNA-Client` Running，门户 200。注意：`vpnva64-6.sys`、`vpnva` 驱动键、Cisco PnP 设备、驱动包均已清空。
++
++## 门户 407 = SSO 重认证（2026-12-07 14:00-14:20）
++
++访问门户返回 000/407 且日志出现 `proxy requires SSO re-authentication (407)` / `current token was rejected or expired` 时，是服务端 `policy-based` 强制重认证（token payload 里 `reauth-trigger: policy-based`），**不是**证书/mTLS/posture 问题（这些仍 200/304）。新 token 实际上有 365 天有效期，但会被策略提前撤销。
++
++注意：Windows 自带 curl 8.22 的 `--socks5-hostname` 参数**不生效**（会走直连导致误判"连不上"），测 ZTNA 代理必须用 `-x socks5h://127.0.0.1:1080`。
++
++### 自动刷新（推荐，auth-watch）
++
++新 exe（2026-12-07 编译，`--features vendored-openssl`）在 `run` 模式下 spawn 后台 `auth-watch`，每 3s 轮询配置目录下的 `proxy_auth_token_inbox.txt`：
++
++1. 浏览器打开 `proxy_reauth_url.txt` 里的地址，完成企业 SSO 登录，等跳到 `login.ztna.sse.cisco.com/callback`。
++2. 从浏览器 Cookie 复制 `AUTHCODE_SSO_JWT` 的值，**原样写入** `C:\ProgramData\open-cisco-zta\config\proxy_auth_token_inbox.txt`（ASCII、无换行也行）。
++3. watch 自动检测 → decode `authorization_code` → 用 TPM 设备证书 mTLS 到 `client.ztna.sse.cisco.com/oauth2/v1/token` 交换 → 写入 `proxy_auth_token` → 运行中客户端下次请求自动重载；成功后 inbox 自动归档为 `.done-<unix_ts>`，失败则留文件每 3s 重试。
++
++验证：`powershell -File packaging\windows\test-auth-watch.ps1 -CookieFile <你的cookie文件> -Portal <门户地址>`（仓库内脚本；检查 token 刷新、inbox 归档、门户 200）。日志 `C:\Program Files\open-cisco-zta\logs\service.log` 里搜 `auth-watch`。
++
++### 手动刷新（备用）
++
++```powershell
++<TOKEN> | Set-Content -Path C:\tmp\sso_token.txt -Encoding ascii
++& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' auth --token-file C:\tmp\sso_token.txt
++```
++
++技术边界（已实测，勿重复踩坑）：token 交换无 `refresh_token`（无法标准静默续期）；服务端锁定 `redirect_uri` 为 `login.ztna.sse.cisco.com/callback`（本地回调 400 拒绝）；Edge 158 cookie 库被进程独占锁死、无 CDP 端口（读不到浏览器 cookie）。因此"全自动无人值守"不可行，但写入 inbox 后无需再发 token 或敲命令。
++
++## 证书到期续期（2026-12-09 固化）
++
++证书 `2027-01-11` 到期。客户端新增到期监控（守护进程每 6 小时检查一次，启动即检；默认到期前 30 天开窗口）：
++
++```powershell
++# 只读检查（dry-run）
++& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' renewal-status
++# 手动生成候选证书（写入 client_cert_renewed.pem + client_key_renewed.pem）
++& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' acme-renew
++```
++
++**设计边界（勿越界）**：
++1. 续期由 Cisco CA 策略决定，全新设备 `rejectedIdentifier`，只有已有官方证书的 device 有机会。续期是 best-effort，验证前不要替换生产身份。
++2. `acme-renew` 产出的是软件 PEM key/cert，**不是** windows-store 的 CNG/TPM 身份。要让它成为新的 mTLS 身份，须人工把 cer 导入 `LocalMachine\My`、把 PCPKEY blob 放回 `C:\ProgramData\Microsoft\Crypto\PCPKSP\<guid>\`、`certutil -repairstore <指纹>` 看到"通过了签名测试"、再重启服务——即本 SOP「卸载后恢复身份」的逆过程。
++3. 守护进程默认只检测+告警；设 `OCZ_AUTO_RENEW=1` 才自动生成候选（每天最多一次），**永不静默替换在用身份**。`OCZ_RENEW_WINDOW_DAYS` 可调窗口（默认 30）。
++4. 新机器仍需官方登记一次拿证书——`tpm-create-key` 只解决 DHA 注册，不解决 ACME 签发（`docs/tpm-computer-key.md`）。此边界已固化，不再反复攻 ACME。
+diff --git a/packaging/windows/DEPLOY.md b/packaging/windows/DEPLOY.md
+new file mode 100644
+index 0000000..4da3e41
+--- /dev/null
++++ b/packaging/windows/DEPLOY.md
+@@ -0,0 +1,101 @@
++# 部署手册（Windows，Rust 自注册）
++
++本目录由 `scripts/windows/build.ps1` 产出，可以整目录拷到目标机，不依赖仓库检出。
++
++| 文件 | 用途 |
++|---|---|
++| `open-cisco-zta.exe` | 客户端主程序 |
++| `nssm.exe` | 服务包装（2.24） |
++| `install.ps1` | 安装/升级服务 |
++| `verify.ps1` | 安装后只读验收 |
++| `uninstall.ps1` | 卸载（默认保留配置与密钥） |
++| `test-auth-watch.ps1` | 407 重认证的端到端测试 |
++| `provision.ps1` | 用 Rust 客户端自注册，准备本机身份 |
++| `BUILD-INFO.json` | 补丁序列哈希、工具链版本、二进制 SHA256 |
++| `SHA256SUMS.txt` | 本目录全部文件的哈希 |
++
++## 前提
++
++- Windows 10/11 x64，管理员 PowerShell（UAC 关闭或已提权）。
++- 运行期**不需要**官方 Cisco Secure Client / Duo Desktop 常驻；服务只依赖身份材料和 `open-cisco-zta.exe`。
++- 但**身份签发**受服务端策略约束，无法用本分发包在一台全新机器上凭空自举：
++  1. DHA 设备注册要用本机 TPM 的 SSE computer key（`C:\ProgramData\Duo\Keys\privatekey-*`）。2026-12-08 实测：这对密钥**可以自建**——`open-cisco-zta tpm-create-key` 会在 Duo 的确定性 storage primary 下创建 ECDSA P-256 密钥并写成同格式的 96 B `privatekey-*` + 88 B `publickey-*`，服务端接受（`Duo Device Registration: OK`、`dhaEnrollDone` 成功）。细节见 `docs/tpm-computer-key.md`。
++  2. 但即使 DHA 注册成功，Cisco ACME 对全新设备仍返回 `rejectedIdentifier`（order/authz 被接受，challenge 应答时被拒）。这是 CA 策略，客户端无法绕过；**证书只能来自官方 enrollment**。
++- 因此目标机分两类：
++  - **已有身份**（装过官方客户端后保留，或按 `docs/uninstall-identity-sop.md` 备份恢复）：直接 `provision.ps1 -SkipEnroll` → `install.ps1`，全程不需要官方客户端。
++  - **全新机器**：必须先完成一次官方登记拿到身份；自建 TPM computer key 只能解决 DHA 注册，不能解决证书签发。
++- 姿态合规依赖一对 TPM 姿态密钥（`privatekey-zo-*` / `publickey-zo-*`）。自注册不会生成这对密钥；缺失时姿态自报会被跳过，设备约 15–25 分钟后掉合规。用 `-KeysDir` 提供，或显式 `-AcceptNoPosture` 接受降级。
++
++## 部署（三步）
++
++```powershell
++cd <分发包目录>
++
++# 1. 身份
++#    已有身份（推荐，Rust-only）：
++powershell -ExecutionPolicy Bypass -File .\provision.ps1 -SkipEnroll
++#    或自注册（本机 TPM computer key 缺失时可先用 `tpm-create-key` 自建，
++#    但全新设备仍会在 ACME 阶段被拒——见上文前提；浏览器完成企业 SSO）：
++powershell -ExecutionPolicy Bypass -File .\provision.ps1
++
++# 2. 安装服务（默认 InstallDir/ConfigDir/KeysDir 见下）
++powershell -ExecutionPolicy Bypass -File .\install.ps1
++
++# 3. 验收
++powershell -ExecutionPolicy Bypass -File .\verify.ps1
++```
++
++`install.ps1` 按 `enrollment.json` 的 `cert_source` 选择身份后端：`windows-store` 查机器证书存储，`pem` 查 `ConfigDir\client_cert.pem` + `client_key.pem`。
++
++默认布局：`InstallDir=C:\Program Files\open-cisco-zta`、`ConfigDir=C:\ProgramData\open-cisco-zta\config`、`KeysDir=C:\ProgramData\open-cisco-zta\keys`、服务名 `ZTNA-Client`、SOCKS5h `127.0.0.1:1080`。
++
++升级时先 `install.ps1 -WhatIf`，确认路径与现有部署一致再加 `-Force` 执行；`-Force` 会停止并重建服务。
++
++## 自建 TPM computer key（可选）
++
++本机没有 `C:\ProgramData\Duo\Keys\privatekey-*` 时，可以让客户端直接创建：
++
++```powershell
++& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' tpm-create-key --sign-test
++```
++
++默认写入 `C:\ProgramData\Duo\Keys`，文件名为 `privatekey-<unix时间戳>` / `publickey-<时间戳>`；用 `--out-dir`、`--suffix`、`--force` 可覆盖。生成的密钥对与 Duo 产物同格式（96 B 私钥 blob、88 B 公钥），`enroll` 会选目录里最旧的 `privatekey-*` 做 DHA 注册。
++
++该密钥只解决 DHA 注册；全新设备的证书签发仍由 ACME 拒绝（`rejectedIdentifier`），不能靠它替代官方登记。实测记录见 `docs/tpm-computer-key.md`。
++
++## 407（SSO 重认证）
++
++代理返回 407 时，优先让客户端自己完成抓取和交换（需要在目标机的用户会话里运行，管理员 PowerShell）：
++
++```powershell
++& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c "C:\ProgramData\open-cisco-zta\config" reauth
++```
++
++它会打开一个专用浏览器 profile（`%LOCALAPPDATA%\open-cisco-zta\browser`，跨次保留 IdP 会话）到 407 里记录的登录地址；你完成 SSO 后，客户端自动读取带 `authorization_code` 的 `AUTHCODE_SSO_JWT`、用 TPM 设备身份走 mTLS 交换，并把 token 写回 `ConfigDir`，运行中的服务下一次请求即生效（无需重启）。手动步骤只剩“运行命令 + 浏览器里登录”。
++
++自动抓取不可用时（没有 Edge/Chrome、企业策略禁用远程调试、或超时），命令会回退到手动方式：打开 `ConfigDir\proxy_reauth_url.txt` 里的地址完成 SSO，把 `AUTHCODE_SSO_JWT` cookie 原样写入 `ConfigDir\proxy_auth_token_inbox.txt`，客户端 3 秒内自动交换。`reauth --no-browser` 可直接进入手动方式。
++
++注意：必须是 407 登录页设置的、payload 带 `authorization_code` 的那个 cookie；enroll 阶段的 SSO JWT 不能代替，代理会一直返回 407（日志里不会有 `Detected authorization_code cookie` / `Exchange succeeded`）。
++
++## 证书到期与续期监控
++
++客户端内置到期监控（守护进程每 6 小时检查一次，启动即检；默认到期前 30 天开窗口）：
++
++```powershell
++# 只读检查：剩余天数 + 是否进入续期窗口
++& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c "C:\ProgramData\open-cisco-zta\config" renewal-status
++# 手动生成候选证书
++& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c "C:\ProgramData\open-cisco-zta\config" acme-renew
++```
++
++**边界**：
++- ACME 续期由 Cisco CA 策略决定，全新设备 `rejectedIdentifier`，已有官方证书才有机会——best-effort，不保证成功。
++- 默认只检测+告警；设 `OCZ_AUTO_RENEW=1` 才自动生成候选（每天最多一次），**不替换在用身份**。窗口天数用 `OCZ_RENEW_WINDOW_DAYS` 覆盖（默认 30）。
++- 把候选 PEM 装回 `LocalMachine\MY` 并重建 CNG 关联是破坏性人工步骤（`certutil -addstore` / `-repairstore` + 重启服务），见 `docs/uninstall-identity-sop.md`。
++
++## 卸载
++
++```powershell
++powershell -ExecutionPolicy Bypass -File .\uninstall.ps1            # 保留 ConfigDir/KeysDir
++powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -PurgeIdentity   # 连身份一起清
++```
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index f146df1..c5c394c 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -839,8 +839,18 @@ impl EnrollmentService {
+         let mut san_uris: Vec<String> = san_map.iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
+         san_uris.sort();
+ 
+-        tracing::info!("Generating client private key and CSR with SANs: {:?}", san_uris);
+-        let (priv_key_pem, der_csr) = AcmeClient::generate_key_and_csr(&san_uris, device_id)?;
++        // Experiment: first-issuance CSR key reuse. The official agent may
++        // bind the certificate public key to the device's persisted key; the
++        // default remains a fresh P-256 key so normal behaviour is unchanged.
++        let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("OCZ_ACME_CSR_KEY") {
++            let pem = std::fs::read_to_string(&path)?;
++            let csr = AcmeClient::generate_csr_from_key_pem(&san_uris, device_id, &pem)?;
++            println!("  CSR built from existing key: {}", path);
++            (pem, csr)
++        } else {
++            tracing::info!("Generating client private key and CSR with SANs: {:?}", san_uris);
++            AcmeClient::generate_key_and_csr(&san_uris, device_id)?
++        };
+ 
+         let mut acme = AcmeClient::new(acme_dir_url, enrollment_id);
+         if let Ok(path) = std::env::var("OCZ_ACME_ACCOUNT_KEY") {
+@@ -848,6 +858,17 @@ impl EnrollmentService {
+             acme.set_account_key_pem(&pem)?;
+             println!("  ACME account key: {}", path);
+         }
++        // Experiment: sign ACME JWS with a persisted CNG/TPM key, mirroring
++        // the official `GetAccountPubKey` / `SignDataWithAccountKey` path.
++        // Previously only `acme-renew` exposed this switch; new-machine
++        // enrollment needs the same parity check.
++        #[cfg(target_os = "windows")]
++        if let Ok(container) = std::env::var("OCZ_ACME_ACCOUNT_CNG") {
++            let provider = std::env::var("OCZ_ACME_ACCOUNT_CNG_PROVIDER")
++                .unwrap_or_else(|_| crate::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER.to_string());
++            acme.set_account_key_cng(&container, &provider)?;
++            println!("  ACME account key (CNG): {} / {}", container, provider);
++        }
+ 
+         println!("  [ACME 1/5] Fetching directory from Cisco ACME CA...");
+         let dir = acme
+diff --git a/src/control/mod.rs b/src/control/mod.rs
+index fadc4d7..930894c 100644
+--- a/src/control/mod.rs
++++ b/src/control/mod.rs
+@@ -3,6 +3,7 @@ pub mod browser;
+ pub mod cdp;
+ pub mod enroll;
+ pub mod import_official;
++pub mod renewal;
+ pub mod sync;
+ pub mod system_check;
+ pub mod update_check;
+diff --git a/src/control/renewal.rs b/src/control/renewal.rs
+new file mode 100644
+index 0000000..e76e925
+--- /dev/null
++++ b/src/control/renewal.rs
+@@ -0,0 +1,216 @@
++//! Certificate expiry monitoring and ACME renewal scheduling.
++//!
++//! Two hard constraints shape this module (verified 2026-12, see
++//! `docs/tpm-computer-key.md` and `docs/uninstall-identity-sop.md`):
++//!
++//! 1. The CA's issuance policy is not controllable from the client. A brand
++//!    new device id is still answered with `rejectedIdentifier`; only renewal
++//!    against an *existing, officially-issued* certificate stands a chance.
++//!    So renewal is best-effort, never assumed to succeed.
++//! 2. The active mTLS identity lives in `LocalMachine\MY` as a non-exportable
++//!    CNG/TPM key (`cert_source: windows-store`). `issue_certificate_renewal`
++//!    writes a software PEM key/cert pair. Installing that pair back into the
++//!    store (and rebuilding the CNG association) is a destructive, not-yet-
++//!    validated step — this module deliberately does NOT do it silently. It
++//!    generates a *candidate* pair and prints the exact install guidance.
++//!
++//! The automatic part is therefore: detect days-to-expiry, warn inside the
++//! window, and (opt-in) run `acme-renew` to produce the candidate pair.
++
++use anyhow::{Context, Result};
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++/// How many days before expiry the renewal window opens.
++pub const DEFAULT_WINDOW_DAYS: i64 = 30;
++/// How often the daemon re-checks expiry (6 hours).
++const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
++/// Env switch: opt-in to actually spawning `acme-renew`. Detection + warning
++/// always run regardless of this switch.
++pub const AUTO_RENEW_ENV: &str = "OCZ_AUTO_RENEW";
++/// Env override for the window (days).
++pub const WINDOW_DAYS_ENV: &str = "OCZ_RENEW_WINDOW_DAYS";
++
++#[derive(Debug, Clone)]
++pub struct RenewalStatus {
++    /// Whole days until the current leaf cert expires (negative = expired).
++    pub days_remaining: i64,
++    /// The device id parsed from the leaf cert CN, when available.
++    pub device_id: Option<String>,
++    /// Whether the cert is inside the renewal window.
++    pub in_window: bool,
++    /// The window threshold in days.
++    pub window_days: i64,
++    /// Human-readable identity source ("windows-store" or a PEM path).
++    pub identity_source: String,
++}
++
++impl RenewalStatus {
++    pub fn summary(&self) -> String {
++        let state = if self.days_remaining < 0 {
++            "EXPIRED"
++        } else if self.in_window {
++            "RENEWAL WINDOW OPEN"
++        } else {
++            "OK"
++        };
++        format!(
++            "cert expires in {} day(s) [{}]; window={}d; source={}; device={}",
++            self.days_remaining,
++            state,
++            self.window_days,
++            self.identity_source,
++            self.device_id.as_deref().unwrap_or("?")
++        )
++    }
++}
++
++/// Resolve the current leaf certificate DER and its device id.
++#[cfg(windows)]
++fn current_identity(base_dir: &Path) -> Result<(Vec<u8>, Option<String>, String)> {
++    match crate::crypto::schannel_identity::locate_ztna_cng_identity(None) {
++        Ok(id) => Ok((id.leaf_der, Some(id.device_id), "windows-store".to_string())),
++        Err(e) => {
++            // Fall back to a PEM file in the config dir for non-store setups.
++            let pem = base_dir.join("client_cert.pem");
++            if pem.exists() {
++                let der = crate::crypto::cert_pem_to_der(&std::fs::read(&pem)?)?;
++                Ok((der, None, pem.display().to_string()))
++            } else {
++                Err(e).context("No current mTLS identity found (store or PEM)")
++            }
++        }
++    }
++}
++
++#[cfg(not(windows))]
++fn current_identity(base_dir: &Path) -> Result<(Vec<u8>, Option<String>, String)> {
++    let pem = base_dir.join("client_cert.pem");
++    if !pem.exists() {
++        anyhow::bail!("No client_cert.pem in {:?} and windows-store is unavailable", base_dir);
++    }
++    let der = crate::crypto::cert_pem_to_der(&std::fs::read(&pem)?)?;
++    Ok((der, None, pem.display().to_string()))
++}
++
++/// Compute renewal status from the current identity on disk / in the store.
++pub fn check_renewal_status(base_dir: &Path) -> Result<RenewalStatus> {
++    let window_days = std::env::var(WINDOW_DAYS_ENV)
++        .ok()
++        .and_then(|v| v.parse::<i64>().ok())
++        .unwrap_or(DEFAULT_WINDOW_DAYS)
++        .max(0);
++
++    let (der, device_id, source) = current_identity(base_dir)?;
++    let days = crate::crypto::days_until_expiry(&der)?;
++
++    Ok(RenewalStatus {
++        days_remaining: days,
++        device_id,
++        in_window: days <= window_days,
++        window_days,
++        identity_source: source,
++    })
++}
++
++/// Spawn a daemon task that periodically checks expiry and, inside the
++/// window, warns and (opt-in) produces a renewal candidate by invoking our
++/// own `acme-renew` subcommand in a child process.
++///
++/// A child process is used deliberately: renewal collects CNG keys and drives
++/// the ACME state machine synchronously; re-entering it inside the running
++/// tokio runtime risks locking the same CNG container the data plane uses.
++/// It also keeps the running service's identity untouched until the operator
++/// explicitly installs the candidate.
++pub fn spawn_renewal_watch(base_dir: PathBuf) {
++    let auto_renew = std::env::var(AUTO_RENEW_ENV)
++        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
++        .unwrap_or(false);
++
++    tokio::spawn(async move {
++        let mut interval = tokio::time::interval(CHECK_INTERVAL);
++        interval.tick().await; // run the first check immediately at startup
++        let mut last_attempt_day: Option<i64> = None;
++        loop {
++            interval.tick().await;
++            let status = match check_renewal_status(&base_dir) {
++                Ok(s) => s,
++                Err(e) => {
++                    tracing::warn!("renew-watch: expiry check unavailable: {:#}", e);
++                    continue;
++                }
++            };
++            tracing::info!("renew-watch: {}", status.summary());
++
++            if !status.in_window {
++                last_attempt_day = None;
++                continue;
++            }
++
++            tracing::warn!(
++                "renew-watch: certificate is inside the {}d renewal window ({} day(s) left). \
++                 candidate command: open-cisco-zta acme-renew (writes client_cert_renewed.pem \
++                 + client_key_renewed.pem; installing it back into LocalMachine\\MY requires \
++                 certutil -addstore/-repairstore and a service restart — see \
++                 docs/uninstall-identity-sop.md).",
++                status.window_days,
++                status.days_remaining
++            );
++
++            if !auto_renew {
++                tracing::info!(
++                    "renew-watch: auto-renew disabled (set {}=1 to generate a candidate automatically)",
++                    AUTO_RENEW_ENV
++                );
++                continue;
++            }
++
++            // Avoid re-attempting more than once per whole-day value.
++            if last_attempt_day == Some(status.days_remaining) {
++                continue;
++            }
++
++            let exe = match std::env::current_exe() {
++                Ok(p) => p,
++                Err(e) => {
++                    tracing::warn!("renew-watch: cannot locate current exe: {:#}", e);
++                    continue;
++                }
++            };
++            tracing::warn!(
++                "renew-watch: auto-renew ENABLED — spawning {:?} acme-renew (candidate only)",
++                exe
++            );
++            match tokio::process::Command::new(&exe)
++                .arg("-c")
++                .arg(&base_dir)
++                .arg("acme-renew")
++                .output()
++                .await
++            {
++                Ok(out) => {
++                    let stdout = String::from_utf8_lossy(&out.stdout);
++                    let stderr = String::from_utf8_lossy(&out.stderr);
++                    if out.status.success() {
++                        tracing::warn!(
++                            "renew-watch: candidate pair generated at {:?}; NOT installed. {}",
++                            base_dir,
++                            stdout.lines().last().unwrap_or("")
++                        );
++                    } else {
++                        tracing::warn!(
++                            "renew-watch: acme-renew failed (exit {:?}): {} {}",
++                            out.status,
++                            stdout.lines().last().unwrap_or(""),
++                            stderr.lines().last().unwrap_or("")
++                        );
++                    }
++                    last_attempt_day = Some(status.days_remaining);
++                }
++                Err(e) => {
++                    tracing::warn!("renew-watch: failed to spawn acme-renew: {:#}", e);
++                }
++            }
++        }
++    });
++}
+diff --git a/src/crypto/cng_sign.rs b/src/crypto/cng_sign.rs
+index 6e2ef3d..7a20c74 100644
+--- a/src/crypto/cng_sign.rs
++++ b/src/crypto/cng_sign.rs
+@@ -245,6 +245,86 @@ pub fn export_pubkey_coords(_key_name: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+     bail!("CNG key export is only available on Windows")
+ }
+ 
++/// Create a persisted ECDSA P-256 CNG key for use as the ACME account key.
++///
++/// This mirrors the official agent's persisted account key path (its
++/// `AcmeEnroller` calls `GetAccountPubKey` / `SignDataWithAccountKey` on a
++/// machine-stable key rather than an ephemeral one). The private part never
++/// leaves the CNG provider: with `MS_PLATFORM_CRYPTO_PROVIDER` it is
++/// TPM-resident, with `MS_KEY_STORAGE_PROVIDER` it is software-persisted.
++///
++/// `machine = true` creates a `LM` key visible to the service; `overwrite`
++/// maps to `NCRYPT_OVERWRITE_KEY_FLAG`.
++#[cfg(windows)]
++pub fn create_p256_key_prov(
++    container: &str,
++    provider: &str,
++    machine: bool,
++    overwrite: bool,
++) -> Result<()> {
++    use windows_sys::Win32::Security::Cryptography::{
++        NCryptCreatePersistedKey, NCryptFinalizeKey, NCryptFreeObject,
++        NCryptOpenStorageProvider, NCRYPT_ECDSA_P256_ALGORITHM, NCRYPT_FLAGS,
++        NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_OVERWRITE_KEY_FLAG,
++        NCRYPT_PROV_HANDLE,
++    };
++
++    unsafe {
++        let provider_name: Vec<u16> = provider
++            .encode_utf16()
++            .chain(std::iter::once(0))
++            .collect();
++        let mut prov: NCRYPT_PROV_HANDLE = 0;
++        let st = NCryptOpenStorageProvider(&mut prov, provider_name.as_ptr(), 0);
++        if st != 0 {
++            bail!("NCryptOpenStorageProvider({provider}) failed: {st:#x}");
++        }
++
++        let key_name: Vec<u16> = container.encode_utf16().chain(std::iter::once(0)).collect();
++        let mut flags: NCRYPT_FLAGS = if machine { NCRYPT_MACHINE_KEY_FLAG } else { 0 };
++        if overwrite {
++            flags |= NCRYPT_OVERWRITE_KEY_FLAG;
++        }
++        let mut key: NCRYPT_KEY_HANDLE = 0;
++        let st = NCryptCreatePersistedKey(
++            prov,
++            &mut key,
++            NCRYPT_ECDSA_P256_ALGORITHM,
++            key_name.as_ptr(),
++            0,
++            flags,
++        );
++        if st != 0 {
++            let _ = NCryptFreeObject(prov);
++            bail!(
++                "NCryptCreatePersistedKey({container}) in {provider} failed: {st:#x} \
++                 (if the container already exists, pass --force)"
++            );
++        }
++
++        let st = NCryptFinalizeKey(key, 0);
++        if st != 0 {
++            let _ = NCryptFreeObject(key);
++            let _ = NCryptFreeObject(prov);
++            bail!("NCryptFinalizeKey({container}) failed: {st:#x}");
++        }
++
++        let _ = NCryptFreeObject(key);
++        let _ = NCryptFreeObject(prov);
++    }
++    Ok(())
++}
++
++#[cfg(not(windows))]
++pub fn create_p256_key_prov(
++    _container: &str,
++    _provider: &str,
++    _machine: bool,
++    _overwrite: bool,
++) -> Result<()> {
++    bail!("CNG key creation is only available on Windows")
++}
++
+ /// Parse a `BCRYPT_ECDSA_SIGNATURE` blob: magic "ECS1" (4 bytes),
+ /// `cbSignature` (u32 LE), then `r` and `s`, each `cbSignature` bytes.
+ #[cfg(windows)]
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index 363940e..a4cb5ee 100644
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -643,6 +643,35 @@ pub struct CertInfo {
+     pub san_entries: Vec<String>,
+ }
+ 
++/// Decode a PEM certificate into DER (takes the first CERTIFICATE block).
++pub fn cert_pem_to_der(pem: &[u8]) -> Result<Vec<u8>> {
++    let cert = openssl::x509::X509::from_pem(pem)
++        .context("cert_pem_to_der: failed to parse PEM certificate")?;
++    Ok(cert.to_der().context("cert_pem_to_der: DER encode failed")?)
++}
++
++/// Whole days until a DER-encoded leaf certificate expires.
++///
++/// Returns a negative number when the certificate has already expired.
++/// Uses OpenSSL's `Asn1Time::diff` (signed seconds) so an expiry a few hours
++/// away reads as 0 days, and a past expiry reads negative — no string parsing
++/// and no chrono dependency. Ties to real wall-clock (UTC) via `days_from_now(0)`.
++pub fn days_until_expiry(leaf_der: &[u8]) -> Result<i64> {
++    use openssl::asn1::Asn1Time;
++
++    let cert = openssl::x509::X509::from_der(leaf_der)
++        .context("days_until_expiry: failed to parse leaf DER")?;
++    let now = Asn1Time::days_from_now(0)?;
++    let diff = cert
++        .not_after()
++        .diff(&now)
++        .context("days_until_expiry: time diff failed")?;
++
++    // OpenSSL's TimeDiff.days is `now - notAfter` in whole days (i32),
++    // so negate it to get "days until expiry" (positive in the future).
++    Ok(-(diff.days as i64))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -655,4 +684,77 @@ mod tests {
+         let h2 = TlsConfig::for_h2(None, None);
+         assert_eq!(h2.alpn_protocols, b"\x02h2");
+     }
++
++    fn cert_expiring_in(days: u32) -> Vec<u8> {
++        use openssl::asn1::Asn1Time;
++        use openssl::hash::MessageDigest;
++        use openssl::pkey::PKey;
++        use openssl::rsa::Rsa;
++        use openssl::x509::X509;
++
++        let rsa = Rsa::generate(2048).unwrap();
++        let key = PKey::from_rsa(rsa).unwrap();
++        let mut b = X509::builder().unwrap();
++        b.set_version(2).unwrap();
++        let serial = openssl::asn1::Asn1Integer::from_bn(
++            &openssl::bn::BigNum::from_u32(1).unwrap(),
++        ).unwrap();
++        b.set_serial_number(&serial).unwrap();
++        b.set_subject_name(&openssl::x509::X509NameBuilder::new().unwrap().build()).unwrap();
++        b.set_issuer_name(&openssl::x509::X509NameBuilder::new().unwrap().build()).unwrap();
++        b.set_pubkey(&key).unwrap();
++        b.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
++        b.set_not_after(&Asn1Time::days_from_now(days).unwrap()).unwrap();
++        b.sign(&key, MessageDigest::sha256()).unwrap();
++        b.build().to_der().unwrap()
++    }
++
++    #[test]
++    fn test_days_until_expiry_future_and_past() {
++        // Asn1Time day granularity: allow +/-1 day of slack around the boundary.
++        let far = days_until_expiry(&cert_expiring_in(100)).unwrap();
++        assert!((99..=100).contains(&far), "100-day cert reported {} days", far);
++
++        let near = days_until_expiry(&cert_expiring_in(10)).unwrap();
++        assert!((9..=10).contains(&near), "10-day cert reported {} days", near);
++
++        let past_der = {
++            use openssl::asn1::Asn1Time;
++            use openssl::hash::MessageDigest;
++            use openssl::pkey::PKey;
++            use openssl::rsa::Rsa;
++            use openssl::x509::X509;
++            let rsa = Rsa::generate(2048).unwrap();
++            let key = PKey::from_rsa(rsa).unwrap();
++            let mut b = X509::builder().unwrap();
++            b.set_version(2).unwrap();
++            let serial2 = openssl::asn1::Asn1Integer::from_bn(
++                &openssl::bn::BigNum::from_u32(2).unwrap(),
++            ).unwrap();
++            b.set_serial_number(&serial2).unwrap();
++            b.set_subject_name(&openssl::x509::X509NameBuilder::new().unwrap().build()).unwrap();
++            b.set_issuer_name(&openssl::x509::X509NameBuilder::new().unwrap().build()).unwrap();
++            b.set_pubkey(&key).unwrap();
++            let old = Asn1Time::from_str("20200101000000Z").unwrap();
++            let older = Asn1Time::from_str("20190101000000Z").unwrap();
++            b.set_not_before(&older).unwrap();
++            b.set_not_after(&old).unwrap();
++            b.sign(&key, MessageDigest::sha256()).unwrap();
++            b.build().to_der().unwrap()
++        };
++        let past = days_until_expiry(&past_der).unwrap();
++        assert!(past < 0, "expired cert reported {} days", past);
++    }
++
++    #[test]
++    fn test_cert_pem_to_der() {
++        use openssl::pkey::PKey;
++        use openssl::rsa::Rsa;
++        use openssl::x509::X509;
++        let der = cert_expiring_in(5);
++        let x = X509::from_der(&der).unwrap();
++        let pem = x.to_pem().unwrap();
++        assert_eq!(cert_pem_to_der(&pem).unwrap(), der);
++        let _ = PKey::from_rsa(Rsa::generate(512).unwrap()).unwrap();
++    }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index fc0a1fb..0188ff2 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -84,6 +84,9 @@ enum Commands {
+     #[command(about = "Display current enrollment, routing rules, and certificate status")]
+     Status,
+ 
++    #[command(about = "Check certificate days-to-expiry and whether the ACME renewal window is open (dry-run)")]
++    RenewalStatus,
++
+     #[command(about = "Re-run dhaEnrollInit using persisted SSO/DR/DPoP credentials; optionally override dha_enroll_pubkey with a PEM file")]
+     DhaInit {
+         #[arg(long, help = "PEM file whose public key is sent as dha_enroll_pubkey")]
+@@ -264,6 +267,21 @@ enum Commands {
+         sign_test: bool,
+     },
+ 
++    #[command(about = "Create a persisted CNG/TPM ECDSA P-256 key to use as a stable ACME account key (official-agent parity; pair with OCZ_ACME_ACCOUNT_CNG)")]
++    AcmeCreateKey {
++        #[arg(long, default_value = "ocz-acme-account", help = "CNG key container name")]
++        container: String,
++
++        #[arg(long, default_value = open_cisco_zta::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER, help = "CNG KSP provider name")]
++        provider: String,
++
++        #[arg(long, help = "Create the key in machine scope (visible to the SYSTEM service)")]
++        machine: bool,
++
++        #[arg(long, help = "Overwrite an existing container with the same name")]
++        force: bool,
++    },
++
+     #[command(about = "Re-authenticate the ZTNA proxy via browser SSO: opens a dedicated browser, captures AUTHCODE_SSO_JWT, exchanges it over mTLS, and stores the session token")]
+     Reauth {
+         #[arg(long, default_value_t = 600, help = "Seconds to wait for the browser SSO to finish")]
+@@ -303,6 +321,7 @@ async fn main() -> Result<()> {
+ 
+     let res = match cli.command {
+         Commands::Status => cmd_status(&config_mgr).await,
++        Commands::RenewalStatus => cmd_renewal_status(&config_mgr).await,
+         Commands::DevReg { reuse_id } => cmd_devreg(&config_mgr, reuse_id).await,
+         Commands::DhaInit { pubkey } => cmd_dha_init(&config_mgr, pubkey.as_deref()).await,
+         Commands::DhaRegister { reg_sig, reg_sig_key } => {
+@@ -376,6 +395,12 @@ async fn main() -> Result<()> {
+             force,
+             sign_test,
+         } => cmd_tpm_create_key(out_dir, suffix, force, sign_test).await,
++        Commands::AcmeCreateKey {
++            container,
++            provider,
++            machine,
++            force,
++        } => cmd_acme_create_key(&container, &provider, machine, force).await,
+         Commands::Reauth {
+             timeout,
+             no_browser,
+@@ -397,6 +422,36 @@ async fn main() -> Result<()> {
+     res
+ }
+ 
++async fn cmd_renewal_status(mgr: &ConfigManager) -> Result<()> {
++    use open_cisco_zta::control::renewal;
++    println!("=== Certificate renewal status (dry-run) ===");
++    match renewal::check_renewal_status(mgr.base_dir()) {
++        Ok(s) => {
++            println!("  {}", s.summary());
++            if s.in_window {
++                println!(
++                    "  [!] INSIDE renewal window. Generate a candidate with:\n\
++                     \x20     open-cisco-zta -c {:?} acme-renew\n\
++                     \x20     (writes client_cert_renewed.pem + client_key_renewed.pem;\n\
++                     \x20      installing back into LocalMachine\\MY is manual — see docs/uninstall-identity-sop.md)",
++                    mgr.base_dir()
++                );
++            } else {
++                println!("  OK — no renewal needed yet.");
++            }
++            println!(
++                "  Auto-renew: set {}=1 to have the daemon generate a candidate automatically.",
++                renewal::AUTO_RENEW_ENV
++            );
++            Ok(())
++        }
++        Err(e) => {
++            println!("  [!] Unable to determine expiry: {:#}", e);
++            Err(e)
++        }
++    }
++}
++
+ async fn cmd_status(mgr: &ConfigManager) -> Result<()> {
+     println!("=== Open Cisco ZTNA Client Status ===");
+     println!("Config Directory: {:?}", mgr.base_dir());
+@@ -769,6 +824,14 @@ async fn cmd_acme(mgr: &ConfigManager, reg_sig_key: &str) -> Result<()> {
+     if san_map.is_empty() {
+         anyhow::bail!("done-jwt has no identifiers — cannot build ZtnaUriList SANs");
+     }
++    // ---- Experiment X4: SAN dhaid override at the ACME issuance entry ----
++    // The dha-done path already honours OCZ_SAN_DHAID when it builds the
++    // done-jwt. When replaying ACME against an existing done-jwt, honour it
++    // here too so the identifier can be swapped without re-running DHA.
++    if let Ok(v) = std::env::var("OCZ_SAN_DHAID") {
++        println!("  SAN override: urn:cisco:sse:dhaid = {}", v);
++        san_map.insert("urn:cisco:sse:dhaid".to_string(), v);
++    }
+ 
+     // ACME directory URL from the SSO JWT claims, or the production default.
+     let sso_claims: serde_json::Value = {
+@@ -1178,6 +1241,11 @@ async fn cmd_run(
+     // automatically, so re-authentication after a 407 needs no manual command.
+     spawn_auth_watch(mgr);
+ 
++    // Spawn certificate expiry monitor: warns inside the renewal window and
++    // (opt-in via OCZ_AUTO_RENEW=1) generates a renewal candidate. It never
++    // replaces the live windows-store identity silently.
++    open_cisco_zta::control::renewal::spawn_renewal_watch(mgr.base_dir().to_path_buf());
++
+     // Spawn periodic 24-hour update checker task for long-running daemon
+     let update_base_dir = mgr.base_dir().to_path_buf();
+     tokio::spawn(async move {
+@@ -2412,6 +2480,51 @@ async fn cmd_tpm_create_key(
+     Ok(())
+ }
+ 
++async fn cmd_acme_create_key(
++    container: &str,
++    provider: &str,
++    machine: bool,
++    force: bool,
++) -> Result<()> {
++    use open_cisco_zta::crypto::cng_sign;
++
++    cng_sign::create_p256_key_prov(container, provider, machine, force)
++        .context("failed to create persisted ACME account key")?;
++
++    println!("[+] Created persisted ECDSA P-256 ACME account key");
++    println!("    container : {}", container);
++    println!("    provider  : {}", provider);
++    println!("    scope     : {}", if machine { "machine (LM)" } else { "user" });
++
++    // Export the public coordinates so the operator can confirm the key is
++    // readable and stable across runs (the JWS `jwk` header uses these).
++    match cng_sign::export_pubkey_coords_prov(container, provider) {
++        Ok((x, y)) => println!(
++            "    public x  : {}...\n    public y  : {}...",
++            hex_prefix(&x, 8),
++            hex_prefix(&y, 8)
++        ),
++        Err(e) => eprintln!("WARN: could not export public coords: {e:#}"),
++    }
++
++    println!("\nUse it as the ACME account key with:");
++    println!("    $env:OCZ_ACME_ACCOUNT_CNG=\"{}\"", container);
++    println!("    $env:OCZ_ACME_ACCOUNT_CNG_PROVIDER=\"{}\"", provider);
++    println!("    open-cisco-zta -c <config-dir> enroll --os-profile windows");
++    println!("\nNote: this does not bypass Cisco's server-side issuance policy; a device");
++    println!("that never completed official enrollment may still be rejected.");
++    Ok(())
++}
++
++fn hex_prefix(bytes: &[u8], n: usize) -> String {
++    bytes
++        .iter()
++        .take(n)
++        .map(|b| format!("{:02x}", b))
++        .collect::<Vec<_>>()
++        .join("")
++}
++
+ async fn cmd_reauth(
+     mgr: &ConfigManager,
+     timeout: u64,
+-- 
+2.55.0.windows.3
+

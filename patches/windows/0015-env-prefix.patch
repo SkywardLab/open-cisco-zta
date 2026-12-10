@@ -1,0 +1,690 @@
+From 30022dbbad5233ac8d2deef7affb2144469d02fc Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Wed, 9 Dec 2026 04:45:33 +0800
+Subject: [PATCH] refactor(env): unify every runtime knob under the ZTA_ prefix
+
+Three prefixes had accumulated (OPEN_CISCO_ZTA_ 18, OCZ_ 14, ZTA_ 20), so the
+same subsystem could be configured with any of them depending on when the code
+was written. Collapse all 51 runtime variables onto ZTA_ and rename the
+build-time OPEN_CISCO_ZTA_GIT_HASH to ZTA_GIT_HASH.
+
+Deliberate breaking change: the old spellings are removed, not aliased, so a
+stale export is silently ignored. install.ps1 already writes ZTA_POSTURE_*, so
+NSSM service environments created by it need no migration; manually exported
+OPEN_CISCO_ZTA_* / OCZ_* variables do. Documented in cli-reference.md and
+DEPLOY.md.
+---
+ README.md                       |  2 +-
+ build.rs                        |  2 +-
+ docs/architecture.md            |  6 ++--
+ docs/cli-reference.md           | 35 +++++++++++++--------
+ docs/configuration.md           | 12 +++----
+ docs/features.md                |  2 +-
+ docs/tpm-computer-key.md        |  8 ++---
+ docs/uninstall-identity-sop.md  |  2 +-
+ packaging/windows/DEPLOY.md     |  6 +++-
+ src/cli.rs                      |  4 +--
+ src/commands/acme.rs            |  8 ++---
+ src/commands/enrollment.rs      | 14 ++++-----
+ src/commands/run.rs             |  2 +-
+ src/config/mod.rs               |  2 +-
+ src/control/enroll.rs           | 56 ++++++++++++++++-----------------
+ src/control/renewal.rs          |  4 +--
+ src/control/update_check.rs     |  2 +-
+ src/crypto/acme.rs              |  4 +--
+ src/crypto/dpop.rs              |  2 +-
+ src/dataplane/posture_report.rs |  8 ++---
+ systemd/open-cisco-zta.service  |  2 +-
+ 21 files changed, 98 insertions(+), 85 deletions(-)
+
+diff --git a/README.md b/README.md
+index 00cdde5..3e2268a 100644
+--- a/README.md
++++ b/README.md
+@@ -140,7 +140,7 @@ open-cisco-zta enroll
+ # (otherwise it looks in /root/.config/open-cisco-zta):
+ sudo systemctl edit open-cisco-zta
+ #   [Service]
+-#   Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
++#   Environment=ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
+ 
+ # Start and enable daemon on boot:
+ sudo systemctl enable --now open-cisco-zta
+diff --git a/build.rs b/build.rs
+index 88c0285..ca23970 100644
+--- a/build.rs
++++ b/build.rs
+@@ -10,5 +10,5 @@ fn main() {
+         .filter(|s| !s.is_empty())
+         .unwrap_or_else(|| "release".to_string());
+ 
+-    println!("cargo:rustc-env=OPEN_CISCO_ZTA_GIT_HASH={}", git_hash);
++    println!("cargo:rustc-env=ZTA_GIT_HASH={}", git_hash);
+ }
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 5cf352e..7cb8c64 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -144,7 +144,7 @@ The `ConfigSync` service keeps corporate routing rules up-to-date:
+ - Uses GitHub redirect inspection (`/releases/latest`) to bypass strict GitHub API rate limits.
+ - Persists release status in a 24-hour cache file (`.update_cache.json`).
+ - Compares SemVer versions and prints an unobtrusive notification banner to `stderr` upon process completion.
+-- Can be suppressed via `OPEN_CISCO_ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
++- Can be suppressed via `ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
+ 
+ ---
+ 
+@@ -330,8 +330,8 @@ To maintain posture credibility with Cisco's identity checks, the selected OS pr
+   - When `sudo open-cisco-zta run` is invoked, `ConfigManager::default_dir()` inspects `std::env::var("SUDO_USER")`.
+   - It resolves the real user's home directory via `libc::getpwnam_r` and reads from `/home/<SUDO_USER>/.config/open-cisco-zta`.
+   - This ensures users can enroll without `sudo` and run the tunnel with `sudo` without needing to duplicate keys or re-enroll as root.
+-- **Environment override:** `OPEN_CISCO_ZTA_CONFIG_DIR` overrides the default path (evaluated after the `--config-dir` CLI option).
+-- **Systemd background service:** When running as a system daemon ([`systemd/open-cisco-zta.service`](../systemd/open-cisco-zta.service)), the process runs as root directly where `SUDO_USER` is absent. A drop-in unit specifying `Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta` instructs the daemon to load the user's enrollment. The service includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet` so root can read the user's restricted private keys (`0600`) and write policy updates (`enrollment.json`, `ztna_config.json`) during background syncs.
++- **Environment override:** `ZTA_CONFIG_DIR` overrides the default path (evaluated after the `--config-dir` CLI option).
++- **Systemd background service:** When running as a system daemon ([`systemd/open-cisco-zta.service`](../systemd/open-cisco-zta.service)), the process runs as root directly where `SUDO_USER` is absent. A drop-in unit specifying `Environment=ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta` instructs the daemon to load the user's enrollment. The service includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet` so root can read the user's restricted private keys (`0600`) and write policy updates (`enrollment.json`, `ztna_config.json`) during background syncs.
+ 
+ ---
+ 
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index e20bf96..f974f43 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -169,17 +169,17 @@ open-cisco-zta renewal-status [OPTIONS]
+ === Certificate renewal status (dry-run) ===
+   cert expires in 33 day(s) [OK]; window=30d; source=windows-store; device=1000000028d817dd
+   OK — no renewal needed yet.
+-  Auto-renew: set OCZ_AUTO_RENEW=1 to have the daemon generate a candidate automatically.
++  Auto-renew: set ZTA_AUTO_RENEW=1 to have the daemon generate a candidate automatically.
+ ```
+ 
+ #### Environment
+ 
+ | Variable | Meaning | Default |
+ | :--- | :--- | :--- |
+-| `OCZ_RENEW_WINDOW_DAYS` | Days before expiry the window opens | `30` |
+-| `OCZ_AUTO_RENEW` | `1` = daemon auto-generates a renewal candidate (never replaces the live identity) | off |
++| `ZTA_RENEW_WINDOW_DAYS` | Days before expiry the window opens | `30` |
++| `ZTA_AUTO_RENEW` | `1` = daemon auto-generates a renewal candidate (never replaces the live identity) | off |
+ 
+-The daemon checks expiry every 6 hours (and once at startup). Inside the window it logs a warning; with `OCZ_AUTO_RENEW=1` it spawns `acme-renew` to write `client_cert_renewed.pem` + `client_key_renewed.pem` — installing those back into the store is a manual step (see `docs/uninstall-identity-sop.md`).
++The daemon checks expiry every 6 hours (and once at startup). Inside the window it logs a warning; with `ZTA_AUTO_RENEW=1` it spawns `acme-renew` to write `client_cert_renewed.pem` + `client_key_renewed.pem` — installing those back into the store is a manual step (see `docs/uninstall-identity-sop.md`).
+ 
+ ---
+ 
+@@ -264,20 +264,29 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
+ 
+ ## 🌐 Environment Variables
+ 
++> **Naming (r1+)**: every runtime knob is `ZTA_*`. The earlier
++> `OPEN_CISCO_ZTA_*` and `OCZ_*` spellings were **removed** — a machine that
++> still exports one of them silently falls back to the default, with no error.
++> Migration is mechanical: drop the old prefix, keep the suffix, prepend
++> `ZTA_` (`OPEN_CISCO_ZTA_CONFIG_DIR` → `ZTA_CONFIG_DIR`, `OCZ_AUTO_RENEW` →
++> `ZTA_AUTO_RENEW`, `OCZ_ACME_CSR_KEY` → `ZTA_ACME_CSR_KEY`). Service
++> environments written by `install.ps1` already use `ZTA_POSTURE_*` and need no
++> change.
++
+ | Variable | Description |
+ | :--- | :--- |
+-| `OPEN_CISCO_ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
+-| `OPEN_CISCO_ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
++| `ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
++| `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
+ | `CI` | When set to `1` or `true`, automatically disables release update checks. |
+ | `SUDO_USER` | On Linux, inspected when running under `sudo` to determine the user's home configuration directory. |
+ | `RUST_LOG` | Controls tracing log verbosity (e.g., `info`, `debug`, `trace`, `open_cisco_zta=debug`). |
+-| `OCZ_ACME_CSR_KEY` | PEM path. Build the first-issuance CSR from this existing key instead of a fresh P-256 key. Diagnostic parity check only. |
+-| `OCZ_ACME_ACCOUNT_KEY` | PEM path. Sign ACME JWS with this account key instead of an ephemeral key. |
+-| `OCZ_ACME_ACCOUNT_CNG` | Windows only. CNG container name for the ACME account key (official `GetAccountPubKey` parity). Overrides `OCZ_ACME_ACCOUNT_KEY`. |
+-| `OCZ_ACME_ACCOUNT_CNG_PROVIDER` | CNG provider paired with `OCZ_ACME_ACCOUNT_CNG`; defaults to `Microsoft Platform Crypto Provider`. |
+-| `OCZ_ACME_ACCOUNT_ONLY_EXISTING` | Probe `newAccount` with `onlyReturnExisting` instead of creating a new account. |
+-| `OCZ_SAN_DHAID` | Override the `urn:cisco:sse:dhaid` identifier used in the ACME order. |
+-| `OCZ_SAN_MAP_FILE` | JSON file that completely replaces the ACME SAN map before order submission. |
++| `ZTA_ACME_CSR_KEY` | PEM path. Build the first-issuance CSR from this existing key instead of a fresh P-256 key. Diagnostic parity check only. |
++| `ZTA_ACME_ACCOUNT_KEY` | PEM path. Sign ACME JWS with this account key instead of an ephemeral key. |
++| `ZTA_ACME_ACCOUNT_CNG` | Windows only. CNG container name for the ACME account key (official `GetAccountPubKey` parity). Overrides `ZTA_ACME_ACCOUNT_KEY`. |
++| `ZTA_ACME_ACCOUNT_CNG_PROVIDER` | CNG provider paired with `ZTA_ACME_ACCOUNT_CNG`; defaults to `Microsoft Platform Crypto Provider`. |
++| `ZTA_ACME_ACCOUNT_ONLY_EXISTING` | Probe `newAccount` with `onlyReturnExisting` instead of creating a new account. |
++| `ZTA_SAN_DHAID` | Override the `urn:cisco:sse:dhaid` identifier used in the ACME order. |
++| `ZTA_SAN_MAP_FILE` | JSON file that completely replaces the ACME SAN map before order submission. |
+ | `ZTA_REG_SIG_MODE` | `dha` (default) or `ksp` for Duo `registration/complete` signature parity. |
+ | `ZTA_POSTURE_SIGN_MODE` | Posture report signing mode: `tpm` (in-process TBS), `subprocess` (duosign.exe), `auto` (default, TPM then external), or `software` (plaintext P-256 PEM signing for hosts without a TPM, e.g. cloud VMs). |
+ | `ZTA_POSTURE_PRIVKEY_PEM` | Required for `ZTA_POSTURE_SIGN_MODE=software`. Path to a PKCS#8 PEM P-256 private key; must be the private half of the server-registered device public key. Convert a SEC1 key with `openssl pkcs8 -topk8 -nocrypt` first. |
+diff --git a/docs/configuration.md b/docs/configuration.md
+index b8b664c..2bcb1c2 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -22,7 +22,7 @@ This document explains the configuration directory layout, file formats, and sta
+ When resolving the configuration directory path, [`ConfigManager::default_dir()`](../src/config/mod.rs) evaluates candidate paths in the following priority order:
+ 
+ 1. **CLI Flag (`-c` / `--config-dir <PATH>`)**: Highest priority; explicitly overrides all environment variables and platform defaults for that invocation.
+-2. **Environment Variable (`OPEN_CISCO_ZTA_CONFIG_DIR`)**: Checked if no CLI flag is provided. Useful for persistent terminal sessions, automated scripts, and systemd service units.
++2. **Environment Variable (`ZTA_CONFIG_DIR`)**: Checked if no CLI flag is provided. Useful for persistent terminal sessions, automated scripts, and systemd service units.
+ 3. **Windows Environment Variables**: Checks `%APPDATA%\open-cisco-zta`, followed by `%USERPROFILE%\.config\open-cisco-zta`.
+ 4. **Linux `sudo` Invocation (`SUDO_USER`)**: When running under `sudo` on Linux, the daemon inspects the `SUDO_USER` variable and resolves that user's home directory via `libc::getpwnam_r` (`/home/<SUDO_USER>/.config/open-cisco-zta`). This ensures an unprivileged `open-cisco-zta enroll` works seamlessly with `sudo open-cisco-zta run`.
+ 5. **Standard User Fallback (`HOME`)**: Resolves `$HOME/.config/open-cisco-zta` (defaulting to `/root/.config/open-cisco-zta` when run directly as root without `SUDO_USER`).
+@@ -49,17 +49,17 @@ open-cisco-zta status -c /var/lib/open-cisco-zta
+ open-cisco-zta sync -c /var/lib/open-cisco-zta
+ ```
+ 
+-#### 2. Environment Variable (`OPEN_CISCO_ZTA_CONFIG_DIR`)
++#### 2. Environment Variable (`ZTA_CONFIG_DIR`)
+ 
+-Set the `OPEN_CISCO_ZTA_CONFIG_DIR` environment variable to apply a custom path globally to all commands without supplying `-c` on each call:
++Set the `ZTA_CONFIG_DIR` environment variable to apply a custom path globally to all commands without supplying `-c` on each call:
+ 
+ ```bash
+ # Export in current shell session:
+-export OPEN_CISCO_ZTA_CONFIG_DIR=/custom/path/open-cisco-zta
++export ZTA_CONFIG_DIR=/custom/path/open-cisco-zta
+ open-cisco-zta run
+ 
+ # Or pass inline for a single command:
+-OPEN_CISCO_ZTA_CONFIG_DIR=/custom/path/open-cisco-zta open-cisco-zta status
++ZTA_CONFIG_DIR=/custom/path/open-cisco-zta open-cisco-zta status
+ ```
+ 
+ #### 3. Systemd Service Unit Drop-in (Linux Background Daemon)
+@@ -80,7 +80,7 @@ In the editor that opens, insert the following configuration:
+ 
+ ```ini
+ [Service]
+-Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
++Environment=ZTA_CONFIG_DIR=/home/<your-user>/.config/open-cisco-zta
+ ```
+ 
+ Replace `<your-user>` with your Linux username. Then reload systemd and start the service:
+diff --git a/docs/features.md b/docs/features.md
+index fa9c042..1ba7dd9 100644
+--- a/docs/features.md
++++ b/docs/features.md
+@@ -120,4 +120,4 @@ Traditional DNS queries for internal enterprise domains often fail or leak when
+ - Employs a 24-hour disk cache (`.update_cache.json`) to prevent repeated lookups.
+ - Inspects GitHub redirect endpoints to bypass API rate limits.
+ - Never blocks or delays execution of CLI commands.
+-- Can be disabled at any time with `OPEN_CISCO_ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
++- Can be disabled at any time with `ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
+diff --git a/docs/tpm-computer-key.md b/docs/tpm-computer-key.md
+index 3b67a0d..8027def 100644
+--- a/docs/tpm-computer-key.md
++++ b/docs/tpm-computer-key.md
+@@ -54,10 +54,10 @@ open-cisco-zta tpm-create-key --out-dir C:\ProgramData\Duo\Keys --sign-test
+ 
+ 下面几项是首次签发路径上尚未充分验证的“官方对齐”开关；它们只是排查客户端差异，不代表能绕过 CA 策略：
+ 
+-- `OCZ_ACME_ACCOUNT_CNG=<container>`：让首次签发的 ACME JWS 也使用持久化 CNG/TPM account key，对齐官方 `GetAccountPubKey` / `SignDataWithAccountKey`。此前只有续期路径暴露该开关。
+-- `OCZ_ACME_CSR_KEY=<pem>`：用已有私钥构造 CSR，验证服务端是否要求 CSR 公钥与设备持久化密钥一致。此前也只有续期路径暴露该开关。
+-- `OCZ_ACME_ACCOUNT_ONLY_EXISTING=1`：用 ACME `onlyReturnExisting` 探测给定 account key 是否已被 CA 接受。
+-- `OCZ_SAN_DHAID` / `OCZ_SAN_MAP_FILE`：对齐 DHA done JWT 中的权威标识，排除标识拼装差异。
++- `ZTA_ACME_ACCOUNT_CNG=<container>`：让首次签发的 ACME JWS 也使用持久化 CNG/TPM account key，对齐官方 `GetAccountPubKey` / `SignDataWithAccountKey`。此前只有续期路径暴露该开关。
++- `ZTA_ACME_CSR_KEY=<pem>`：用已有私钥构造 CSR，验证服务端是否要求 CSR 公钥与设备持久化密钥一致。此前也只有续期路径暴露该开关。
++- `ZTA_ACME_ACCOUNT_ONLY_EXISTING=1`：用 ACME `onlyReturnExisting` 探测给定 account key 是否已被 CA 接受。
++- `ZTA_SAN_DHAID` / `ZTA_SAN_MAP_FILE`：对齐 DHA done JWT 中的权威标识，排除标识拼装差异。
+ 
+ 任何一项若仍返回 `rejectedIdentifier`，都按服务端签发策略处理，不要替换在用身份或反复创建新设备记录。
+ 
+diff --git a/docs/uninstall-identity-sop.md b/docs/uninstall-identity-sop.md
+index 73710c0..308ef51 100644
+--- a/docs/uninstall-identity-sop.md
++++ b/docs/uninstall-identity-sop.md
+@@ -197,5 +197,5 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过
+ **设计边界（勿越界）**：
+ 1. 续期由 Cisco CA 策略决定，全新设备 `rejectedIdentifier`，只有已有官方证书的 device 有机会。续期是 best-effort，验证前不要替换生产身份。
+ 2. `acme-renew` 产出的是软件 PEM key/cert，**不是** windows-store 的 CNG/TPM 身份。要让它成为新的 mTLS 身份，须人工把 cer 导入 `LocalMachine\My`、把 PCPKEY blob 放回 `C:\ProgramData\Microsoft\Crypto\PCPKSP\<guid>\`、`certutil -repairstore <指纹>` 看到"通过了签名测试"、再重启服务——即本 SOP「卸载后恢复身份」的逆过程。
+-3. 守护进程默认只检测+告警；设 `OCZ_AUTO_RENEW=1` 才自动生成候选（每天最多一次），**永不静默替换在用身份**。`OCZ_RENEW_WINDOW_DAYS` 可调窗口（默认 30）。
++3. 守护进程默认只检测+告警；设 `ZTA_AUTO_RENEW=1` 才自动生成候选（每天最多一次），**永不静默替换在用身份**。`ZTA_RENEW_WINDOW_DAYS` 可调窗口（默认 30）。
+ 4. 新机器仍需官方登记一次拿证书——`tpm-create-key` 只解决 DHA 注册，不解决 ACME 签发（`docs/tpm-computer-key.md`）。此边界已固化，不再反复攻 ACME。
+diff --git a/packaging/windows/DEPLOY.md b/packaging/windows/DEPLOY.md
+index 4da3e41..4c1699d 100644
+--- a/packaging/windows/DEPLOY.md
++++ b/packaging/windows/DEPLOY.md
+@@ -51,6 +51,10 @@ powershell -ExecutionPolicy Bypass -File .\verify.ps1
+ 
+ 升级时先 `install.ps1 -WhatIf`，确认路径与现有部署一致再加 `-Force` 执行；`-Force` 会停止并重建服务。
+ 
++> **环境变量改名（r1+）**：运行期开关统一为 `ZTA_*`，旧的 `OPEN_CISCO_ZTA_*` 与 `OCZ_*` 已移除，残留设置会被静默忽略。升级前请检查服务环境：
++> `nssm dump ZTNA-Client` 里若出现 `OPEN_CISCO_ZTA_*` / `OCZ_*`，按"去掉旧前缀、保留后缀、加 `ZTA_`"改名（如 `OPEN_CISCO_ZTA_CONFIG_DIR` → `ZTA_CONFIG_DIR`）。
++> `install.ps1` 写入的 `ZTA_POSTURE_*` 本来就是新前缀，无需改动。
++
+ ## 自建 TPM computer key（可选）
+ 
+ 本机没有 `C:\ProgramData\Duo\Keys\privatekey-*` 时，可以让客户端直接创建：
+@@ -90,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File .\verify.ps1
+ 
+ **边界**：
+ - ACME 续期由 Cisco CA 策略决定，全新设备 `rejectedIdentifier`，已有官方证书才有机会——best-effort，不保证成功。
+-- 默认只检测+告警；设 `OCZ_AUTO_RENEW=1` 才自动生成候选（每天最多一次），**不替换在用身份**。窗口天数用 `OCZ_RENEW_WINDOW_DAYS` 覆盖（默认 30）。
++- 默认只检测+告警；设 `ZTA_AUTO_RENEW=1` 才自动生成候选（每天最多一次），**不替换在用身份**。窗口天数用 `ZTA_RENEW_WINDOW_DAYS` 覆盖（默认 30）。
+ - 把候选 PEM 装回 `LocalMachine\MY` 并重建 CNG 关联是破坏性人工步骤（`certutil -addstore` / `-repairstore` + 重启服务），见 `docs/uninstall-identity-sop.md`。
+ 
+ ## 卸载
+diff --git a/src/cli.rs b/src/cli.rs
+index 404172c..7bb38ab 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -10,7 +10,7 @@ use std::path::PathBuf;
+ 
+ #[derive(Parser)]
+ #[command(name = "open-cisco-zta")]
+-#[command(author, version = concat!(env!("CARGO_PKG_VERSION"), " (git: ", env!("OPEN_CISCO_ZTA_GIT_HASH"), ")"))]
++#[command(author, version = concat!(env!("CARGO_PKG_VERSION"), " (git: ", env!("ZTA_GIT_HASH"), ")"))]
+ #[command(about = "High-performance alternative client for Cisco Secure Access ZTNA")]
+ pub(crate) struct Cli {
+     #[arg(short, long, help = "Custom configuration directory path")]
+@@ -259,7 +259,7 @@ pub(crate) enum Commands {
+         sign_test: bool,
+     },
+ 
+-    #[command(about = "Create a persisted CNG/TPM ECDSA P-256 key to use as a stable ACME account key (official-agent parity; pair with OCZ_ACME_ACCOUNT_CNG)")]
++    #[command(about = "Create a persisted CNG/TPM ECDSA P-256 key to use as a stable ACME account key (official-agent parity; pair with ZTA_ACME_ACCOUNT_CNG)")]
+     AcmeCreateKey {
+         #[arg(long, default_value = "ocz-acme-account", help = "CNG key container name")]
+         container: String,
+diff --git a/src/commands/acme.rs b/src/commands/acme.rs
+index 324703b..fc4b4e2 100644
+--- a/src/commands/acme.rs
++++ b/src/commands/acme.rs
+@@ -83,10 +83,10 @@ pub(crate) async fn cmd_acme(mgr: &ConfigManager, reg_sig_key: &str) -> Result<(
+         anyhow::bail!("done-jwt has no identifiers — cannot build ZtnaUriList SANs");
+     }
+     // ---- Experiment X4: SAN dhaid override at the ACME issuance entry ----
+-    // The dha-done path already honours OCZ_SAN_DHAID when it builds the
++    // The dha-done path already honours ZTA_SAN_DHAID when it builds the
+     // done-jwt. When replaying ACME against an existing done-jwt, honour it
+     // here too so the identifier can be swapped without re-running DHA.
+-    if let Ok(v) = std::env::var("OCZ_SAN_DHAID") {
++    if let Ok(v) = std::env::var("ZTA_SAN_DHAID") {
+         println!("  SAN override: urn:cisco:sse:dhaid = {}", v);
+         san_map.insert("urn:cisco:sse:dhaid".to_string(), v);
+     }
+@@ -362,8 +362,8 @@ pub(crate) async fn cmd_acme_create_key(
+     }
+ 
+     println!("\nUse it as the ACME account key with:");
+-    println!("    $env:OCZ_ACME_ACCOUNT_CNG=\"{}\"", container);
+-    println!("    $env:OCZ_ACME_ACCOUNT_CNG_PROVIDER=\"{}\"", provider);
++    println!("    $env:ZTA_ACME_ACCOUNT_CNG=\"{}\"", container);
++    println!("    $env:ZTA_ACME_ACCOUNT_CNG_PROVIDER=\"{}\"", provider);
+     println!("    open-cisco-zta -c <config-dir> enroll --os-profile windows");
+     println!("\nNote: this does not bypass Cisco's server-side issuance policy; a device");
+     println!("that never completed official enrollment may still be rejected.");
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index bb1bc0b..9b9ef09 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -130,7 +130,7 @@ pub(crate) async fn cmd_enroll(
+     // rejected by the deployments API.
+     let key_dir = mgr.base_dir();
+     let _ = fs::create_dir_all(&key_dir);
+-    let force_new = std::env::var("OPEN_CISCO_ZTA_FORCE_NEW_KEY").is_ok();
++    let force_new = std::env::var("ZTA_FORCE_NEW_KEY").is_ok();
+     let dpop = match fs::read_to_string(key_dir.join("dpop_key.pem")) {
+         Ok(pem) if !force_new => {
+             let s = DpopSigner::from_pem(&pem).context("Failed to load dpop_key.pem")?;
+@@ -419,7 +419,7 @@ pub(crate) async fn cmd_enroll(
+                 map.entry("urn:cisco:sse:ztna:originid".to_string())
+                     .or_insert_with(|| orig.clone());
+             }
+-            if let Ok(v) = std::env::var("OCZ_SAN_DHAID") {
++            if let Ok(v) = std::env::var("ZTA_SAN_DHAID") {
+                 map.insert("urn:cisco:sse:dhaid".to_string(), v);
+             }
+ 
+@@ -497,7 +497,7 @@ pub(crate) async fn cmd_enroll(
+     };
+     println!("  ACME enrollment id: {}", acme_enrollment_id);
+     let mut san_map = san_map;
+-    if let Ok(path) = std::env::var("OCZ_SAN_MAP_FILE") {
++    if let Ok(path) = std::env::var("ZTA_SAN_MAP_FILE") {
+         let js = std::fs::read_to_string(&path)?;
+         let v: serde_json::Value = serde_json::from_str(&js)?;
+         if let Some(obj) = v.as_object() {
+@@ -510,7 +510,7 @@ pub(crate) async fn cmd_enroll(
+             println!("  SAN map override from {} ({} entries)", path, san_map.len());
+         }
+     }
+-    let acme_auth_jwt = match std::env::var("OCZ_ACME_AUTH").as_deref() {
++    let acme_auth_jwt = match std::env::var("ZTA_ACME_AUTH").as_deref() {
+         Ok("dr") => acme_auth_dr.clone(),
+         Ok("sso") => raw_token.clone(),
+         _ => auth_jwt.clone(),
+@@ -675,7 +675,7 @@ pub(crate) async fn cmd_dha_done(
+     // Notification variant: DPoP proof signed by the CNG DHA enrollment key
+     // (its jkt is the done-jwt dha_pub_key_hash). Default stays the bootstrap
+     // DPoP PEM (DHARegistration variant).
+-    let dpop = if let Ok(pem_path) = std::env::var("OPEN_CISCO_ZTA_DPOP_PEM") {
++    let dpop = if let Ok(pem_path) = std::env::var("ZTA_DPOP_PEM") {
+         let pem = fs::read_to_string(&pem_path)
+             .with_context(|| format!("read {pem_path}"))?;
+         println!("  DPoP signer: PEM {} (override)", pem_path);
+@@ -792,9 +792,9 @@ pub(crate) async fn cmd_dha_done(
+         // Experiment escape hatch: hash an arbitrary string (e.g. the posture
+         // response body, "OK", the attestation report) as dha_enroll_ath.
+         _ => {
+-            if let Ok(v) = std::env::var("OPEN_CISCO_ZTA_ATH_INPUT") {
++            if let Ok(v) = std::env::var("ZTA_ATH_INPUT") {
+                 (v, false)
+-            } else if let Ok(p) = std::env::var("OPEN_CISCO_ZTA_ATH_FILE") {
++            } else if let Ok(p) = std::env::var("ZTA_ATH_FILE") {
+                 (fs::read_to_string(p).unwrap_or_default(), false)
+             } else {
+                 (init_jwt.clone(), false)
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index 654e4c5..751a8b4 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -119,7 +119,7 @@ pub(crate) async fn cmd_run(
+     super::auth::spawn_auth_watch(mgr);
+ 
+     // Spawn certificate expiry monitor: warns inside the renewal window and
+-    // (opt-in via OCZ_AUTO_RENEW=1) generates a renewal candidate. It never
++    // (opt-in via ZTA_AUTO_RENEW=1) generates a renewal candidate. It never
+     // replaces the live windows-store identity silently.
+     open_cisco_zta::control::renewal::spawn_renewal_watch(mgr.base_dir().to_path_buf());
+ 
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 4601082..6d288fe 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -49,7 +49,7 @@ impl ConfigManager {
+     pub fn default_dir() -> PathBuf {
+         if let Some(custom) = CUSTOM_CONFIG_DIR.get() {
+             custom.clone()
+-        } else if let Ok(custom) = std::env::var("OPEN_CISCO_ZTA_CONFIG_DIR") {
++        } else if let Ok(custom) = std::env::var("ZTA_CONFIG_DIR") {
+             PathBuf::from(custom)
+         } else if let Ok(appdata) = std::env::var("APPDATA") {
+             PathBuf::from(appdata).join("open-cisco-zta")
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index c894bb7..71601c8 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -385,11 +385,11 @@ impl EnrollmentService {
+             .and_then(|v| v.to_str().ok())
+             .unwrap_or("")
+             .to_string();
+-        // Raw response dump for protocol analysis, opt-in via OCZ_DUMP_DHA=1.
++        // Raw response dump for protocol analysis, opt-in via ZTA_DUMP_DHA=1.
+         // Disabled by default. Writes under <ConfigDir>/debug (the installer
+         // restricts ConfigDir to SYSTEM + Administrators) and redacts JWT and
+         // Bearer values before touching disk.
+-        let dump_enabled = std::env::var("OCZ_DUMP_DHA").ok().as_deref() == Some("1");
++        let dump_enabled = std::env::var("ZTA_DUMP_DHA").ok().as_deref() == Some("1");
+         let dump_headers: Vec<(String, String)> = if dump_enabled {
+             resp.headers()
+                 .iter()
+@@ -582,7 +582,7 @@ impl EnrollmentService {
+         // The device signature key is the TPM SSE computer key; advertise its
+         // public half in the payload so the server can verify the signature.
+         let (priv_blob, pub_blob) = resolve_computer_key()?;
+-        let device_pub_pem = match std::env::var("OPEN_CISCO_ZTA_PUBKEY_FMT").as_deref() {
++        let device_pub_pem = match std::env::var("ZTA_PUBKEY_FMT").as_deref() {
+             Ok("enroll-pem") => enroll.public_key_pem()?,
+             Ok("enroll-der") => {
+                 use p256::pkcs8::EncodePublicKey as _;
+@@ -626,9 +626,9 @@ impl EnrollmentService {
+         //   12 earlier signature variants fail (we sent "enroll_json_web_token"
+         //   which does not exist; EnrollJsonWebToken's JSON name is
+         //   "dha_enroll_jwt").
+-        let inner_json = if let Ok(raw) = std::env::var("OPEN_CISCO_ZTA_PAYLOAD_JSON") {
++        let inner_json = if let Ok(raw) = std::env::var("ZTA_PAYLOAD_JSON") {
+             raw
+-        } else if std::env::var("OPEN_CISCO_ZTA_EMPTY_PAYLOAD").is_ok() {
++        } else if std::env::var("ZTA_EMPTY_PAYLOAD").is_ok() {
+             "{}".to_string()
+         } else {
+             // Hand-rolled to guarantee byte-exact DataContractJsonSerializer
+@@ -661,11 +661,11 @@ impl EnrollmentService {
+ 
+         // What exactly gets signed: the raw JSON bytes (default), the base64
+         // text that is transmitted in `base64_payload_data`, or an arbitrary
+-        // byte file (OPEN_CISCO_ZTA_SIGN_BYTES) used to test server-side
++        // byte file (ZTA_SIGN_BYTES) used to test server-side
+         // canonicalisation without changing the transmitted payload.
+-        let signed_bytes: Vec<u8> = if let Ok(path) = std::env::var("OPEN_CISCO_ZTA_SIGN_BYTES") {
++        let signed_bytes: Vec<u8> = if let Ok(path) = std::env::var("ZTA_SIGN_BYTES") {
+             fs::read(&path).with_context(|| format!("read {path}"))?
+-        } else if std::env::var("OPEN_CISCO_ZTA_SIGN_B64").is_ok() {
++        } else if std::env::var("ZTA_SIGN_B64").is_ok() {
+             payload_b64.as_bytes().to_vec()
+         } else {
+             inner_json.as_bytes().to_vec()
+@@ -683,7 +683,7 @@ impl EnrollmentService {
+ 
+         let device_sig = crate::crypto::tpm_sign::tpm_sign(&priv_blob, &pub_blob, payload_bytes)
+             .context("TPM device signature failed")?;
+-        let sig_raw = std::env::var("OPEN_CISCO_ZTA_SIG_RAW").is_ok();
++        let sig_raw = std::env::var("ZTA_SIG_RAW").is_ok();
+         let enc = |sig: &p256::ecdsa::Signature| -> String {
+             if sig_raw {
+                 STANDARD.encode(sig.to_bytes())
+@@ -694,10 +694,10 @@ impl EnrollmentService {
+         let device_sig_b64 = if reg_sig_mode == "dup" {
+             // Diagnosis: sign device_signature with the enroll keypair instead
+             // of the TPM key, to learn which signature the server rejects.
+-            // OPEN_CISCO_ZTA_DEVSIG=double|single|dha selects the key/digest.
++            // ZTA_DEVSIG=double|single|dha selects the key/digest.
+             use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+             use p256::ecdsa::signature::Signer as _;
+-            let s: p256::ecdsa::Signature = match std::env::var("OPEN_CISCO_ZTA_DEVSIG").as_deref()
++            let s: p256::ecdsa::Signature = match std::env::var("ZTA_DEVSIG").as_deref()
+             {
+                 Ok("double") => enroll
+                     .signing_key()
+@@ -764,7 +764,7 @@ impl EnrollmentService {
+         };
+         let reg_sig_val: serde_json::Value = serde_json::from_str(&reg_sig_b64)?;
+ 
+-        if std::env::var("OPEN_CISCO_ZTA_DUMP").is_ok() {
++        if std::env::var("ZTA_DUMP").is_ok() {
+             let _ = fs::write(base_dir.join("dbg_payload.json"), inner_json.as_bytes());
+             let _ = fs::write(base_dir.join("dbg_signed.bin"), payload_bytes);
+             let _ = fs::write(base_dir.join("dbg_device_sig.b64"), device_sig_b64.as_bytes());
+@@ -826,7 +826,7 @@ impl EnrollmentService {
+         // Experiment: first-issuance CSR key reuse. The official agent may
+         // bind the certificate public key to the device's persisted key; the
+         // default remains a fresh P-256 key so normal behaviour is unchanged.
+-        let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("OCZ_ACME_CSR_KEY") {
++        let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("ZTA_ACME_CSR_KEY") {
+             let pem = std::fs::read_to_string(&path)?;
+             let csr = AcmeClient::generate_csr_from_key_pem(&san_uris, device_id, &pem)?;
+             println!("  CSR built from existing key: {}", path);
+@@ -837,7 +837,7 @@ impl EnrollmentService {
+         };
+ 
+         let mut acme = AcmeClient::new(acme_dir_url, enrollment_id);
+-        if let Ok(path) = std::env::var("OCZ_ACME_ACCOUNT_KEY") {
++        if let Ok(path) = std::env::var("ZTA_ACME_ACCOUNT_KEY") {
+             let pem = std::fs::read_to_string(&path)?;
+             acme.set_account_key_pem(&pem)?;
+             println!("  ACME account key: {}", path);
+@@ -847,8 +847,8 @@ impl EnrollmentService {
+         // Previously only `acme-renew` exposed this switch; new-machine
+         // enrollment needs the same parity check.
+         #[cfg(target_os = "windows")]
+-        if let Ok(container) = std::env::var("OCZ_ACME_ACCOUNT_CNG") {
+-            let provider = std::env::var("OCZ_ACME_ACCOUNT_CNG_PROVIDER")
++        if let Ok(container) = std::env::var("ZTA_ACME_ACCOUNT_CNG") {
++            let provider = std::env::var("ZTA_ACME_ACCOUNT_CNG_PROVIDER")
+                 .unwrap_or_else(|_| crate::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER.to_string());
+             acme.set_account_key_cng(&container, &provider)?;
+             println!("  ACME account key (CNG): {} / {}", container, provider);
+@@ -1016,10 +1016,10 @@ impl EnrollmentService {
+         san_uris.sort();
+ 
+         // ---- Experiment line 2: CSR key reuse ----
+-        // OCZ_ACME_CSR_KEY=<pem path>: build the CSR from an existing key
++        // ZTA_ACME_CSR_KEY=<pem path>: build the CSR from an existing key
+         // instead of a fresh random one (tests server check that CSR pubkey
+         // matches the device's persisted key).
+-        let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("OCZ_ACME_CSR_KEY") {
++        let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("ZTA_ACME_CSR_KEY") {
+             let pem = std::fs::read_to_string(&path)?;
+             let csr = AcmeClient::generate_csr_from_key_pem(&san_uris, device_id, &pem)?;
+             println!("  CSR built from existing key: {}", path);
+@@ -1030,19 +1030,19 @@ impl EnrollmentService {
+         };
+ 
+         let mut acme = AcmeClient::new(acme_dir_url, enrollment_id);
+-        if let Ok(path) = std::env::var("OCZ_ACME_ACCOUNT_KEY") {
++        if let Ok(path) = std::env::var("ZTA_ACME_ACCOUNT_KEY") {
+             let pem = std::fs::read_to_string(&path)?;
+             acme.set_account_key_pem(&pem)?;
+             println!("  ACME account key: {}", path);
+         }
+         // ---- Experiment line 1: CNG-backed account key ----
+-        // OCZ_ACME_ACCOUNT_CNG=<container>: sign ACME JWS with a persisted
++        // ZTA_ACME_ACCOUNT_CNG=<container>: sign ACME JWS with a persisted
+         // hardware key (official-agent parity). Provider defaults to the
+         // Microsoft Platform Crypto Provider; override with
+-        // OCZ_ACME_ACCOUNT_CNG_PROVIDER.
++        // ZTA_ACME_ACCOUNT_CNG_PROVIDER.
+         #[cfg(target_os = "windows")]
+-        if let Ok(container) = std::env::var("OCZ_ACME_ACCOUNT_CNG") {
+-            let provider = std::env::var("OCZ_ACME_ACCOUNT_CNG_PROVIDER")
++        if let Ok(container) = std::env::var("ZTA_ACME_ACCOUNT_CNG") {
++            let provider = std::env::var("ZTA_ACME_ACCOUNT_CNG_PROVIDER")
+                 .unwrap_or_else(|_| crate::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER.to_string());
+             acme.set_account_key_cng(&container, &provider)?;
+             println!("  ACME account key (CNG): {} / {}", container, provider);
+@@ -1068,7 +1068,7 @@ impl EnrollmentService {
+             .context("Failed to submit ACME order")?;
+ 
+         // ---- Experiment line 3: list all server-offered challenge types ----
+-        if std::env::var("OCZ_ACME_LIST_CHALLENGES").is_ok() {
++        if std::env::var("ZTA_ACME_LIST_CHALLENGES").is_ok() {
+             for authz_url in &order.authorizations {
+                 match acme.list_challenge_types(authz_url, &dir.new_nonce).await {
+                     Ok(types) => {
+@@ -1080,10 +1080,10 @@ impl EnrollmentService {
+         }
+ 
+         // ---- Experiment line 3: prefer ztna-c-renew when offered ----
+-        // OCZ_ACME_PREFER_C_RENEW=1: if the server offers ztna-c-renew, answer
++        // ZTA_ACME_PREFER_C_RENEW=1: if the server offers ztna-c-renew, answer
+         // that instead of ztna-renew (both use the same renewal JWT path in
+         // the official HandleChallenge handler).
+-        let prefer_c_renew = std::env::var("OCZ_ACME_PREFER_C_RENEW")
++        let prefer_c_renew = std::env::var("ZTA_ACME_PREFER_C_RENEW")
+             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+             .unwrap_or(false);
+         println!("  [ACME 4/5] Answering renewal challenge with renewal JWT...");
+@@ -1185,8 +1185,8 @@ fn resolve_computer_key() -> Result<(Vec<u8>, Vec<u8>)> {    const DUO_KEYS_DIR:
+     }
+     privs.sort();
+     // Diagnostic: pin a specific key set, e.g.
+-    // OPEN_CISCO_ZTA_COMPUTER_KEY=1000000028e50e7a
+-    if let Ok(want) = std::env::var("OPEN_CISCO_ZTA_COMPUTER_KEY") {
++    // ZTA_COMPUTER_KEY=1000000028e50e7a
++    if let Ok(want) = std::env::var("ZTA_COMPUTER_KEY") {
+         if let Some(found) = privs.iter().find(|(_, p)| {
+             p.file_name()
+                 .and_then(|n| n.to_str())
+diff --git a/src/control/renewal.rs b/src/control/renewal.rs
+index e76e925..f321468 100644
+--- a/src/control/renewal.rs
++++ b/src/control/renewal.rs
+@@ -27,9 +27,9 @@ pub const DEFAULT_WINDOW_DAYS: i64 = 30;
+ const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+ /// Env switch: opt-in to actually spawning `acme-renew`. Detection + warning
+ /// always run regardless of this switch.
+-pub const AUTO_RENEW_ENV: &str = "OCZ_AUTO_RENEW";
++pub const AUTO_RENEW_ENV: &str = "ZTA_AUTO_RENEW";
+ /// Env override for the window (days).
+-pub const WINDOW_DAYS_ENV: &str = "OCZ_RENEW_WINDOW_DAYS";
++pub const WINDOW_DAYS_ENV: &str = "ZTA_RENEW_WINDOW_DAYS";
+ 
+ #[derive(Debug, Clone)]
+ pub struct RenewalStatus {
+diff --git a/src/control/update_check.rs b/src/control/update_check.rs
+index 4277bd3..14e7df8 100644
+--- a/src/control/update_check.rs
++++ b/src/control/update_check.rs
+@@ -16,7 +16,7 @@ pub struct UpdateCache {
+ 
+ /// Checks if update checking has been explicitly disabled via environment variables.
+ pub fn is_update_check_disabled() -> bool {
+-    if let Ok(val) = std::env::var("OPEN_CISCO_ZTA_NO_UPDATE_CHECK") {
++    if let Ok(val) = std::env::var("ZTA_NO_UPDATE_CHECK") {
+         if val == "1" || val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes") {
+             return true;
+         }
+diff --git a/src/crypto/acme.rs b/src/crypto/acme.rs
+index 0dd5912..afcdf56 100644
+--- a/src/crypto/acme.rs
++++ b/src/crypto/acme.rs
+@@ -305,7 +305,7 @@ impl AcmeClient {
+         // Experiment hook: RFC 8555 "onlyReturnExisting" lets us probe whether
+         // the current JWS key already has an account with the CA (i.e. whether
+         // the official enrollment reused this key). No account is created.
+-        let payload = if std::env::var("OCZ_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
++        let payload = if std::env::var("ZTA_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
+             serde_json::to_vec(&serde_json::json!({ "onlyReturnExisting": true }))?
+         } else {
+             serde_json::to_vec(&serde_json::json!({
+@@ -317,7 +317,7 @@ impl AcmeClient {
+             .send_jws(new_account_url, new_nonce_url, &payload, &[])
+             .await?;
+ 
+-        if std::env::var("OCZ_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
++        if std::env::var("ZTA_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
+             println!("  [ACME account probe] onlyReturnExisting -> HTTP {status} body={text}");
+         }
+ 
+diff --git a/src/crypto/dpop.rs b/src/crypto/dpop.rs
+index a00a55f..0ba6713 100644
+--- a/src/crypto/dpop.rs
++++ b/src/crypto/dpop.rs
+@@ -443,7 +443,7 @@ impl DpopSigner {
+ 
+         let mode = enc
+             .map(|s| s.to_string())
+-            .unwrap_or_else(|| std::env::var("OCZ_DPOP_SIG").unwrap_or_default());
++            .unwrap_or_else(|| std::env::var("ZTA_DPOP_SIG").unwrap_or_default());
+         let sig_bytes: Vec<u8> = if mode.eq_ignore_ascii_case("der") {
+             der_encode(&raw_sig)
+         } else {
+diff --git a/src/dataplane/posture_report.rs b/src/dataplane/posture_report.rs
+index 0116105..60ed9a2 100644
+--- a/src/dataplane/posture_report.rs
++++ b/src/dataplane/posture_report.rs
+@@ -629,9 +629,9 @@ pub(crate) async fn post_once(
+         .as_object_mut()
+         .ok_or_else(|| anyhow!("frozen payload must be a JSON object"))?;
+     // Fresh report txid, unless the caller pins the enrollment txid
+-    // (OPEN_CISCO_ZTA_KEEP_TXID) so the attestation is linked to the
++    // (ZTA_KEEP_TXID) so the attestation is linked to the
+     // DHA enrollment's duo_enrollment_token server-side.
+-    if std::env::var("OPEN_CISCO_ZTA_KEEP_TXID").is_err() {
++    if std::env::var("ZTA_KEEP_TXID").is_err() {
+         obj.insert("txid".into(), Value::String(uuid::Uuid::new_v4().to_string()));
+     }
+ 
+@@ -642,12 +642,12 @@ pub(crate) async fn post_once(
+ 
+     let (signature, via) = sign_payload(signer, privkey, pubkey, &payload_b64, sign_mode)?;
+ 
+-    // Optional registration_signature (OPEN_CISCO_ZTA_REG_SIG=<pem path>):
++    // Optional registration_signature (ZTA_REG_SIG=<pem path>):
+     // ECDSA over SHA256(SHA256(decoded payload)), ASN.1 DER, base64 — same
+     // construction as registration/complete. Needed so the server can link
+     // the attestation report to the DHA enrollment (the enroll key is only
+     // known from the registration payload).
+-    let reg_sig: Value = match std::env::var("OPEN_CISCO_ZTA_REG_SIG") {
++    let reg_sig: Value = match std::env::var("ZTA_REG_SIG") {
+         Ok(pem_path) => {
+             use sha2::{Digest, Sha256};
+             let pem = std::fs::read_to_string(&pem_path)
+diff --git a/systemd/open-cisco-zta.service b/systemd/open-cisco-zta.service
+index 425c509..044a86b 100644
+--- a/systemd/open-cisco-zta.service
++++ b/systemd/open-cisco-zta.service
+@@ -10,7 +10,7 @@ Type=simple
+ # /root/.config/open-cisco-zta. Point it at the enrolling user's directory with a
+ # drop-in (`sudo systemctl edit open-cisco-zta`):
+ #   [Service]
+-#   Environment=OPEN_CISCO_ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta
++#   Environment=ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta
+ ExecStart=/usr/bin/open-cisco-zta run
+ Restart=on-failure
+ RestartSec=5s

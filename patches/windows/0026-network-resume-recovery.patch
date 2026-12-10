@@ -1,0 +1,654 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 121eb2d..10e418c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -96,6 +96,14 @@ windows-sys = { version = "0.61", features = [
+     "Win32_System_Environment",
+     "Win32_System_RemoteDesktop",
+     "Win32_System_Threading",
++    # Interface-change notifications (`NotifyIpInterfaceChange`) and
++    # suspend/resume notifications (`PowerRegisterSuspendResumeNotification`)
++    # back the network-change recovery loop in `net/netwatch.rs`.
++    "Win32_NetworkManagement_IpHelper",
++    "Win32_NetworkManagement_Ndis",
++    "Win32_Networking_WinSock",
++    "Win32_System_Power",
++    "Win32_UI_WindowsAndMessaging",
+ ] }
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index 9afd031..8f6df82 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -354,6 +354,56 @@ pub(crate) async fn cmd_run(
+     let split_dns_ip = split_dns_target(tun_ip);
+     let _ = route_mgr.configure_split_dns(&split_dns_ip, &search_domains);
+ 
++    // Step 4: Recover from network changes and system resume.
++    //
++    // The official client owns this via `NetworkChangeService` and
++    // `PowerEventMonitor`. Without it, a Wi-Fi roam / DHCP lease change leaves
++    // the TUN routes and NRPT rules bound to the old interface, and a resume
++    // leaves the cached HTTP/2 mux socket bound to a dead local address —
++    // both surface as "connected but nothing loads" until the next policy sync
++    // happens to arrive. Rebuild all three, then refresh the proxy session so
++    // the posture cookie is re-attached to the new connection.
++    let watch_runtime = tokio::runtime::Handle::current();
++    let watch_router = Arc::clone(&router);
++    let watch_mux = Arc::clone(&mux);
++    let watch_tun = tun_name.clone();
++    let watch_dns_ip = split_dns_ip.clone();
++    let _net_watch = match open_cisco_zta::net::netwatch::spawn(move |event| {
++        let runtime = watch_runtime.clone();
++        let router = Arc::clone(&watch_router);
++        let mux = Arc::clone(&watch_mux);
++        let tun = watch_tun.clone();
++        let dns_ip = watch_dns_ip.clone();
++        runtime.spawn(async move {
++            let reason = match event {
++                open_cisco_zta::net::netwatch::NetEvent::Resumed => {
++                    "system resumed from sleep"
++                }
++                open_cisco_zta::net::netwatch::NetEvent::InterfaceChanged => {
++                    "network interface changed"
++                }
++            };
++            tracing::warn!("{}: rebuilding routes, Split-DNS and proxy connection", reason);
++
++            let route_mgr = SystemRouteManager::new(&tun);
++            let _ = route_mgr.apply_routes(&router.effective_included_cidrs());
++            let _ = route_mgr.configure_split_dns(&dns_ip, &router.pruned_search_domains());
++
++            mux.reset_connections(reason).await;
++            open_cisco_zta::dataplane::keepalive::trigger();
++            open_cisco_zta::dataplane::posture_report::trigger();
++        });
++    }) {
++        Ok(guard) => Some(guard),
++        Err(e) => {
++            tracing::warn!(
++                "Network-change recovery disabled: {:#} — routes will only be rebuilt on config sync",
++                e
++            );
++            None
++        }
++    };
++
+     println!("Open Cisco ZTNA All-in-One is active!");
+     println!("  - Interface : {} ({})", tun_name, tun_ip);
+     println!("  - DNS       : {}:53 (UDP/TCP) -> Split-DNS for {:?}", tun_ip, search_domains);
+diff --git a/src/dataplane/keepalive.rs b/src/dataplane/keepalive.rs
+index 889b7aa..edd79d4 100644
+--- a/src/dataplane/keepalive.rs
++++ b/src/dataplane/keepalive.rs
+@@ -24,6 +24,18 @@ pub const ENV_INTERVAL_SECS: &str = "ZTA_KEEPALIVE_SECS";
+ /// Set to `1` to disable the keepalive loop entirely.
+ pub const ENV_DISABLE: &str = "ZTA_KEEPALIVE_DISABLE";
+ 
++/// Ask the keepalive loop to refresh right away instead of waiting for the
++/// next tick. A network change kills the proxy-side session that the posture
++/// cookie is bound to, so the refresh cannot wait up to a full interval.
++pub fn trigger() {
++    wake().notify_one();
++}
++
++fn wake() -> &'static tokio::sync::Notify {
++    static WAKE: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
++    WAKE.get_or_init(tokio::sync::Notify::new)
++}
++
+ /// Spawns the background keepalive task. `authority` is the sampled target from the
+ /// steering config (see `RouteMatcher::keepalive_authority`); the loop does nothing if
+ /// it is `None` (no FQDN includes configured) or when explicitly disabled via env.
+@@ -64,7 +76,12 @@ pub fn spawn(mux: Arc<Http2MuxTransport>, authority: Option<String>) {
+         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+         // The first tick fires immediately: establish a fresh session right at startup.
+         loop {
+-            ticker.tick().await;
++            tokio::select! {
++                _ = ticker.tick() => {}
++                _ = wake().notified() => {
++                    tracing::info!("keepalive: network change detected, refreshing session now");
++                }
++            }
+             match mux.open_tcp_tunnel(&authority, None).await {
+                 Ok(_stream) => {
+                     // Dropping the tunnel immediately is intentional: the 200 response
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index ed13d6c..e10f5d9 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -7,7 +7,7 @@ use std::io;
+ use std::net::{IpAddr, SocketAddr};
+ use std::path::PathBuf;
+ use std::pin::Pin;
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::Arc;
+ use std::time::{Duration, SystemTime};
+ use tokio::io::{AsyncRead, AsyncWrite};
+@@ -333,6 +333,18 @@ pub(crate) fn configure_proxy_tcp_socket(tcp: &TcpStream) {
+ #[cfg(not(target_os = "linux"))]
+ pub(crate) fn configure_proxy_tcp_socket(_tcp: &TcpStream) {}
+ 
++/// Set when a renewed certificate has been installed into the certificate
++/// store. Checked once per connection lookup so every live transport drops a
++/// connection that was negotiated with the previous identity.
++static IDENTITY_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
++
++/// Ask live mux transports to drop their cached connection because the stored
++/// identity changed. The next flow re-negotiates TLS and picks up the new
++/// certificate through `find_ztna_cert`.
++pub fn notify_identity_reload() {
++    IDENTITY_RELOAD_REQUESTED.store(true, Ordering::SeqCst);
++}
++
+ pub struct Http2MuxTransport {
+     proxy_host: String,
+     proxy_port: u16,
+@@ -414,6 +426,9 @@ impl Http2MuxTransport {
+     }
+ 
+     async fn get_or_create_client(&self) -> Result<(u64, h2::client::SendRequest<Bytes>)> {
++        if IDENTITY_RELOAD_REQUESTED.swap(false, Ordering::SeqCst) {
++            self.reset_connections("certificate identity was renewed").await;
++        }
+         if let Some(pair) = self.try_get_viable_client().await {
+             return Ok(pair);
+         }
+@@ -611,6 +626,22 @@ impl Http2MuxTransport {
+         }
+     }
+ 
++    /// Forgets the cached multiplex connection so the next flow negotiates a
++    /// fresh one. Called after a network change or a resumed sleep: the socket
++    /// is bound to a local address that may no longer exist and its NAT
++    /// binding on the far side is certainly gone, so every queued stream on it
++    /// would fail anyway. Dropping the cached entry aborts the driver task.
++    pub async fn reset_connections(&self, reason: &str) {
++        let mut w = self.cached_client.write().await;
++        if let Some(old) = w.take() {
++            tracing::warn!(
++                "Dropping H2 mux connection #{} ({}); next flow will reconnect",
++                old.conn_id,
++                reason
++            );
++        }
++    }
++
+     fn build_flow_headers(&self, authority: &str, default_port: u16, src_addr: Option<SocketAddr>) -> (String, u16, HeaderMap) {
+         let (host_str, port_num) = if let Some((h, p)) = authority.split_once(':') {
+             (h.to_string(), p.parse::<u16>().unwrap_or(default_port))
+diff --git a/src/dataplane/posture_report.rs b/src/dataplane/posture_report.rs
+index 60ed9a2..c71e65b 100644
+--- a/src/dataplane/posture_report.rs
++++ b/src/dataplane/posture_report.rs
+@@ -77,6 +77,18 @@ const OWN_KEYS_DIR: &str = r"C:\ProgramData\open-cisco-zta\posture-keys";
+ #[cfg(target_os = "windows")]
+ const DUO_KEYS_DIR: &str = r"C:\ProgramData\Duo\Keys";
+ 
++/// Ask the posture loop to re-report immediately. On a network change the
++/// server-side device-online verdict is tied to the session that just went
++/// away, so waiting for the next tick can leave the device marked offline.
++pub fn trigger() {
++    wake().notify_one();
++}
++
++fn wake() -> &'static tokio::sync::Notify {
++    static WAKE: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
++    WAKE.get_or_init(tokio::sync::Notify::new)
++}
++
+ /// Spawns the background posture self-report task (Windows only, gated on the
+ /// `duosign.exe` helper and a frozen payload file being available).
+ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
+@@ -187,7 +199,12 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
+             let mut reported_txids: std::collections::HashSet<String> =
+                 std::collections::HashSet::new();
+             loop {
+-                ticker.tick().await;
++                tokio::select! {
++                    _ = ticker.tick() => {}
++                    _ = wake().notified() => {
++                        tracing::info!("posture: network change detected, re-reporting now");
++                    }
++                }
+                 // Fresh content is what keeps the server-side device-online
+                 // verdict alive — refresh from Duo Desktop's memory each tick
+                 // (best-effort; the frozen file is the fallback).
+diff --git a/src/net/mod.rs b/src/net/mod.rs
+index 6fde0a2..6b3b7b7 100644
+--- a/src/net/mod.rs
++++ b/src/net/mod.rs
+@@ -1,4 +1,5 @@
+ pub mod fakeip;
++pub mod netwatch;
+ pub mod sys_route;
+ pub mod tun_device;
+ 
+diff --git a/src/net/netwatch.rs b/src/net/netwatch.rs
+new file mode 100644
+index 0000000..761fa91
+--- /dev/null
++++ b/src/net/netwatch.rs
+@@ -0,0 +1,365 @@
++//! OS network-change and system-resume notifications.
++//!
++//! The official client rebuilds its steering state on `NetworkChangeService`
++//! events and re-checks posture on `PowerEventMonitor` resume events. Without
++//! an equivalent, a Wi-Fi roam, a DHCP lease change or a laptop resume leaves
++//! our TUN routes and NRPT rules pointing at an interface that no longer
++//! carries traffic, and the cached HTTP/2 mux connection bound to an address
++//! that no longer exists. Both symptoms look like "connected but nothing
++//! loads" until the periodic ConfigSync happens to bring a policy update.
++//!
++//! Three independent sources feed one debounced callback:
++//!
++//! 1. `NotifyIpInterfaceChange` (Windows) / `ip monitor link` (Linux) — address
++//!    or link state changes.
++//! 2. `PowerRegisterSuspendResumeNotification` (Windows) — explicit resume.
++//! 3. A clock-jump watchdog on every platform: `tokio` timers use the
++//!    monotonic clock, which stops while the machine is suspended, so a wall
++//!    clock jump far larger than the elapsed monotonic time means we slept.
++//!    This also covers hypervisors that never deliver a power event.
++
++use anyhow::Result;
++use std::time::Duration;
++
++/// How long to keep collecting events before acting: a single DHCP renewal or
++/// Wi-Fi roam emits a burst of interface notifications, and rebuilding the
++/// routing table once per burst beats doing it five times.
++const DEBOUNCE: Duration = Duration::from_secs(3);
++
++/// Minimum wall-clock overshoot (relative to the monotonic clock) that counts
++/// as a resume-from-sleep rather than ordinary scheduling jitter.
++const CLOCK_JUMP_THRESHOLD: Duration = Duration::from_secs(60);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NetEvent {
++    /// An interface or address changed: routes and NRPT rules must be re-applied.
++    InterfaceChanged,
++    /// The machine resumed from sleep: every socket is suspect.
++    Resumed,
++}
++
++impl NetEvent {
++    /// Merge two events collected inside the same debounce window. A resume
++    /// subsumes an interface change: the recovery action is identical, and the
++    /// log line should name the stronger cause.
++    fn merge(self, other: Self) -> Self {
++        match (self, other) {
++            (Self::Resumed, _) | (_, Self::Resumed) => Self::Resumed,
++            _ => Self::InterfaceChanged,
++        }
++    }
++}
++
++/// Live registrations plus the channel keep-alive. Drop it to stop watching.
++pub struct WatchGuard {
++    _tx: tokio::sync::mpsc::UnboundedSender<NetEvent>,
++    clock: tokio::task::JoinHandle<()>,
++    #[cfg(target_os = "windows")]
++    _win: Option<win::WinWatch>,
++    #[cfg(target_os = "linux")]
++    link: Option<tokio::process::Child>,
++}
++
++impl Drop for WatchGuard {
++    fn drop(&mut self) {
++        self.clock.abort();
++        #[cfg(target_os = "linux")]
++        if let Some(mut child) = self.link.take() {
++            let _ = child.start_kill();
++        }
++    }
++}
++
++/// Start watching for network/power events. The handler runs on a tokio worker
++/// thread and must not block; spawn work if it needs to await something.
++pub fn spawn<F>(handler: F) -> Result<WatchGuard>
++where
++    F: Fn(NetEvent) + Send + 'static,
++{
++    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++    tokio::spawn(dispatch(rx, handler));
++
++    #[cfg(target_os = "windows")]
++    let win = Some(win::register(tx.clone())?);
++    #[cfg(target_os = "linux")]
++    let link = Some(link::register(tx.clone())?);
++
++    let clock = tokio::spawn(watch_clock_jump(tx.clone()));
++
++    Ok(WatchGuard {
++        _tx: tx,
++        clock,
++        #[cfg(target_os = "windows")]
++        _win: win,
++        #[cfg(target_os = "linux")]
++        link,
++    })
++}
++
++/// Collapse bursts of events into a single handler invocation.
++async fn dispatch<F>(mut rx: tokio::sync::mpsc::UnboundedReceiver<NetEvent>, handler: F)
++where
++    F: Fn(NetEvent),
++{
++    while let Some(first) = rx.recv().await {
++        let mut event = first;
++        loop {
++            match tokio::time::timeout(DEBOUNCE, rx.recv()).await {
++                Ok(Some(next)) => event = event.merge(next),
++                // Sender side is gone: deliver what we have, then stop.
++                Ok(None) => {
++                    handler(event);
++                    return;
++                }
++                Err(_) => break,
++            }
++        }
++        tracing::info!(
++            "network watch: {:?} settled after {:?}, re-applying network state",
++            event,
++            DEBOUNCE
++        );
++        handler(event);
++    }
++}
++
++/// Detects suspend/resume without a power notification channel.
++async fn watch_clock_jump(tx: tokio::sync::mpsc::UnboundedSender<NetEvent>) {
++    let mut ticker = tokio::time::interval(Duration::from_secs(30));
++    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++    ticker.tick().await; // the first tick is immediate
++
++    let mut anchor_wall = std::time::SystemTime::now();
++    let mut anchor_mono = tokio::time::Instant::now();
++    loop {
++        ticker.tick().await;
++        let now_wall = std::time::SystemTime::now();
++        let wall = now_wall
++            .duration_since(anchor_wall)
++            .unwrap_or(Duration::ZERO);
++        let mono = anchor_mono.elapsed();
++        if is_clock_jump(wall, mono) {
++            tracing::info!(
++                "network watch: wall clock advanced {:?} while only {:?} of monotonic time \
++                 elapsed; treating as resume from sleep",
++                wall,
++                mono
++            );
++            let _ = tx.send(NetEvent::Resumed);
++        }
++        anchor_wall = now_wall;
++        anchor_mono = tokio::time::Instant::now();
++    }
++}
++
++/// True when the wall clock moved further than the monotonic clock by more
++/// than the resume threshold. Both deltas are measured between the same pair
++/// of samples, so ordinary running time cancels out.
++fn is_clock_jump(wall: Duration, monotonic: Duration) -> bool {
++    wall > monotonic + CLOCK_JUMP_THRESHOLD
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn resume_supersedes_interface_change() {
++        assert_eq!(
++            NetEvent::InterfaceChanged.merge(NetEvent::Resumed),
++            NetEvent::Resumed
++        );
++        assert_eq!(
++            NetEvent::Resumed.merge(NetEvent::InterfaceChanged),
++            NetEvent::Resumed
++        );
++        assert_eq!(
++            NetEvent::InterfaceChanged.merge(NetEvent::InterfaceChanged),
++            NetEvent::InterfaceChanged
++        );
++    }
++
++    #[test]
++    fn clock_jump_needs_to_exceed_the_threshold() {
++        let secs = Duration::from_secs;
++        // Ordinary scheduling jitter: wall and monotonic agree.
++        assert!(!is_clock_jump(secs(30), secs(30)));
++        // Timers can fire a little late.
++        assert!(!is_clock_jump(secs(35), secs(30)));
++        // Two hours asleep: monotonic advanced by one tick only.
++        assert!(is_clock_jump(secs(7200), secs(30)));
++        // Just under the threshold is still not a resume.
++        assert!(!is_clock_jump(secs(89), secs(30)));
++        assert!(is_clock_jump(secs(91), secs(30)));
++    }
++}
++
++#[cfg(target_os = "windows")]
++mod win {
++    use super::{NetEvent, Result};
++    use std::ffi::c_void;
++    use tokio::sync::mpsc::UnboundedSender;
++    use windows_sys::Win32::Foundation::HANDLE;
++    use windows_sys::Win32::NetworkManagement::IpHelper::{
++        CancelMibChangeNotify2, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW,
++        MIB_NOTIFICATION_TYPE,
++    };
++    use windows_sys::Win32::System::Power::{
++        HPOWERNOTIFY, PowerRegisterSuspendResumeNotification,
++        PowerUnregisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
++    };
++    use windows_sys::Win32::UI::WindowsAndMessaging::{
++        DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND,
++    };
++
++    /// Shared context handed to both callbacks. Both run on OS threads, so it
++    /// only forwards into an unbounded channel (never blocks, never awaits).
++    struct Ctx {
++        tx: UnboundedSender<NetEvent>,
++    }
++
++    pub(super) struct WinWatch {
++        iface: HANDLE,
++        power: HPOWERNOTIFY,
++        params: *mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
++        ctx: *mut Ctx,
++    }
++
++    // Raw pointers are owned exclusively by this struct and only released in
++    // `Drop`, after both registrations have been cancelled.
++    unsafe impl Send for WinWatch {}
++
++    impl Drop for WinWatch {
++        fn drop(&mut self) {
++            unsafe {
++                // Cancelling waits for in-flight callbacks, so `ctx` is no
++                // longer reachable when we free it below.
++                let _ = CancelMibChangeNotify2(self.iface);
++                if self.power != 0 {
++                    let _ = PowerUnregisterSuspendResumeNotification(self.power);
++                }
++                if !self.params.is_null() {
++                    drop(Box::from_raw(self.params));
++                }
++                if !self.ctx.is_null() {
++                    drop(Box::from_raw(self.ctx));
++                }
++            }
++        }
++    }
++
++    unsafe extern "system" fn on_interface_change(
++        ctx: *const c_void,
++        _row: *const MIB_IPINTERFACE_ROW,
++        _change: MIB_NOTIFICATION_TYPE,
++    ) {
++        if ctx.is_null() {
++            return;
++        }
++        let ctx = &*(ctx as *const Ctx);
++        let _ = ctx.tx.send(NetEvent::InterfaceChanged);
++    }
++
++    unsafe extern "system" fn on_power_event(
++        ctx: *const c_void,
++        event: u32,
++        _setting: *const c_void,
++    ) -> u32 {
++        if !ctx.is_null()
++            && matches!(
++                event,
++                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMECRITICAL | PBT_APMRESUMESUSPEND
++            )
++        {
++            let ctx = &*(ctx as *const Ctx);
++            let _ = ctx.tx.send(NetEvent::Resumed);
++        }
++        0 // ERROR_SUCCESS
++    }
++
++    pub(super) fn register(tx: UnboundedSender<NetEvent>) -> Result<WinWatch> {
++        let ctx = Box::into_raw(Box::new(Ctx { tx }));
++        let ctx_ptr = ctx as *const c_void;
++
++        // AF_UNSPEC (0) covers both IPv4 and IPv6 notifications.
++        let mut iface: HANDLE = std::ptr::null_mut();
++        let rc = unsafe {
++            NotifyIpInterfaceChange(0, Some(on_interface_change), ctx_ptr, false, &mut iface)
++        };
++        if rc != 0 {
++            unsafe { drop(Box::from_raw(ctx)) };
++            anyhow::bail!("NotifyIpInterfaceChange failed with Win32 error {rc}");
++        }
++
++        let params = Box::into_raw(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
++            Callback: Some(on_power_event),
++            Context: ctx as *mut c_void,
++        }));
++        let mut raw: *mut c_void = std::ptr::null_mut();
++        let rc = unsafe {
++            PowerRegisterSuspendResumeNotification(
++                DEVICE_NOTIFY_CALLBACK,
++                params as *mut c_void,
++                &mut raw,
++            )
++        };
++        if rc != 0 {
++            unsafe {
++                let _ = CancelMibChangeNotify2(iface);
++                drop(Box::from_raw(params));
++                drop(Box::from_raw(ctx));
++            }
++            anyhow::bail!("PowerRegisterSuspendResumeNotification failed with Win32 error {rc}");
++        }
++
++        tracing::info!(
++            "network watch: subscribed to interface change and suspend/resume notifications"
++        );
++
++        Ok(WinWatch {
++            iface,
++            power: raw as HPOWERNOTIFY,
++            params,
++            ctx,
++        })
++    }
++}
++
++#[cfg(target_os = "linux")]
++mod link {
++    use super::{NetEvent, Result};
++    use anyhow::Context;
++    use std::process::Stdio;
++    use tokio::io::{AsyncBufReadExt, BufReader};
++    use tokio::process::Command;
++
++    pub(super) fn register(
++        tx: tokio::sync::mpsc::UnboundedSender<NetEvent>,
++    ) -> Result<tokio::process::Child> {
++        let mut child = Command::new("ip")
++            .args(["monitor", "link"])
++            .stdout(Stdio::piped())
++            .stderr(Stdio::null())
++            .kill_on_drop(true)
++            .spawn()
++            .context("failed to start `ip monitor link` (is iproute2 installed?)")?;
++        let stdout = child
++            .stdout
++            .take()
++            .context("`ip monitor link` produced no stdout handle")?;
++
++        tokio::spawn(async move {
++            let mut lines = BufReader::new(stdout).lines();
++            while let Ok(Some(line)) = lines.next_line().await {
++                tracing::debug!("network watch: ip monitor: {}", line.trim());
++                let _ = tx.send(NetEvent::InterfaceChanged);
++            }
++            tracing::warn!(
++                "network watch: `ip monitor link` exited; link changes are no longer watched"
++            );
++        });
++
++        tracing::info!("network watch: subscribed to `ip monitor link`");
++        Ok(child)
++    }
++}
+diff --git a/src/net/sys_route.rs b/src/net/sys_route.rs
+index 8fe8c05..a8e49a0 100644
+--- a/src/net/sys_route.rs
++++ b/src/net/sys_route.rs
+@@ -93,6 +93,16 @@ impl SystemRouteManager {
+ 
+     #[cfg(target_os = "windows")]
+     pub fn apply_routes(&self, cidrs: &[IpNet]) -> Result<()> {
++        // `netsh ... add route` is not idempotent: calling it twice for the
++        // same prefix fails. Route re-application now happens on every network
++        // change (see `netwatch`), so drop our prefixes first and re-add them.
++        self.delete_route("198.18.0.0/15");
++        for cidr in cidrs {
++            if let IpNet::V4(v4) = cidr {
++                self.delete_route(&v4.to_string());
++            }
++        }
++
+         tracing::info!("Adding Fake-IP route 198.18.0.0/15 via {}", self.tun_dev);
+         self.run_cmd(
+             "netsh",
+@@ -187,6 +197,32 @@ impl SystemRouteManager {
+         Ok(())
+     }
+ 
++    /// Removes a route we may or may not have installed. Failure is expected
++    /// (first run) and therefore logged at debug level only.
++    #[cfg(target_os = "windows")]
++    fn delete_route(&self, prefix: &str) {
++        let args = [
++            "interface",
++            "ipv4",
++            "delete",
++            "route",
++            &format!("prefix={}", prefix),
++            &format!("interface={}", self.tun_dev),
++        ];
++        match std::process::Command::new("netsh").args(args).output() {
++            Ok(out) if !out.status.success() => {
++                tracing::debug!(
++                    "netsh delete route {} on {} was a no-op ({})",
++                    prefix,
++                    self.tun_dev,
++                    String::from_utf8_lossy(&out.stderr).trim()
++                );
++            }
++            Ok(_) => {}
++            Err(e) => tracing::debug!("netsh delete route {} failed to run: {}", prefix, e),
++        }
++    }
++
+     #[cfg(target_os = "windows")]
+     fn remove_nrpt_rules(&self) {
+         let _ = self.run_cmd(

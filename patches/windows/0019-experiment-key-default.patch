@@ -1,0 +1,84 @@
+From 697d4bef9601cd3e2c91d0a2d30fb89dafbb1840 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Wed, 9 Dec 2026 06:20:57 +0800
+Subject: [PATCH] fix(cli): stop defaulting --reg-sig-key to an experiment key
+ name
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Both `dha-register` and `acme` carried `[default: zta-forged-enroll-01]` — a
+CNG container that only ever existed on the machine where the key-matching was
+worked out. It leaked into `--help`, and on any other host it described the
+failure in terms of a name the operator never chose.
+
+The default was misleading for a second reason: ksp, single and none all sign
+with the enrolled device key through `enroll.signing_key()` and never read
+reg_sig_key. Only `--reg-sig cng` consumes it. So:
+
+  * the default is now the empty string, and the help text says which mode
+    actually reads the flag;
+  * the cng branch bails with a clear message instead of handing "" to CNG;
+  * ZTA_REG_SIG_KEY still works, its fallback is just empty now.
+
+No behaviour change for the default paths: they never consulted the value.
+---
+ src/cli.rs                 | 8 +++++---
+ src/commands/enrollment.rs | 3 +--
+ src/control/enroll.rs      | 3 +++
+ 3 files changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/src/cli.rs b/src/cli.rs
+index 7bb38ab..1759580 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -90,8 +90,9 @@ pub(crate) enum Commands {
+         /// Registration signature mode: ksp (default) | single | none
+         #[arg(long, default_value = "ksp")]
+         reg_sig: String,
+-        /// CNG KSP key name used to sign registration_signature (ksp mode)
+-        #[arg(long, default_value = "zta-forged-enroll-01")]
++        /// CNG KSP key name, read only when --reg-sig cng is selected; the
++        /// default ksp/single/none modes sign with the enrolled device key
++        #[arg(long, default_value = "")]
+         reg_sig_key: String,
+     },
+ 
+@@ -101,7 +102,8 @@ pub(crate) enum Commands {
+     #[command(about = "Run the ACME certificate issuance using the persisted done-jwt (DPoP key auto-matched from dha_pub_key_hash)")]
+     Acme {
+         /// CNG KSP key name used if dha_pub_key_hash is bound to a CNG container
+-        #[arg(long, default_value = "zta-forged-enroll-01")]
++        /// (empty = skip the CNG probe and use the persisted DPoP key)
++        #[arg(long, default_value = "")]
+         reg_sig_key: String,
+     },
+ 
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index 9b9ef09..e76c546 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -304,8 +304,7 @@ pub(crate) async fn cmd_enroll(
+             // client (triggered via DHA.SSE.Register injection) also
+             // registers the device, so a failure here is not fatal.
+             let dha_base = dha_claims.dha_base_url.clone().unwrap_or_default();
+-            let reg_sig_key = std::env::var("ZTA_REG_SIG_KEY")
+-                .unwrap_or_else(|_| "zta-forged-enroll-01".to_string());
++            let reg_sig_key = std::env::var("ZTA_REG_SIG_KEY").unwrap_or_default();
+             // Signature key for registration_signature: the server stores the
+             // dha_enroll_pubkey PEM we sent in enrollInit and verifies the
+             // registration_signature against THAT key (= the persisted
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index 71601c8..0dd53c7 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -735,6 +735,9 @@ impl EnrollmentService {
+             }
+             "cng" => {
+                 // Legacy experiment: sign with an arbitrary CNG container.
++                if reg_sig_key.is_empty() {
++                    bail!("--reg-sig cng needs --reg-sig-key (no default CNG container is assumed)");
++                }
+                 let der = crate::crypto::cng_sign::sign_ecdsa_digest_der(reg_sig_key, &digest)
+                     .context("KSP registration signature failed")?;
+                 format!("\"{}\"", STANDARD.encode(&der))

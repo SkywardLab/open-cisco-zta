@@ -1,0 +1,149 @@
+From 9e1b9fe4553efa624afaead1fea859cb2a1e3f9c Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Wed, 9 Dec 2026 04:06:52 +0800
+Subject: [PATCH] feat(posture): add software ECDSA-P256 signing mode for
+ TPM-less hosts
+
+Adds ZTA_POSTURE_SIGN_MODE=software + ZTA_POSTURE_PRIVKEY_PEM so cloud VMs
+without a TPM can sign posture reports with a plaintext P-256 PEM key,
+using the same SHA256(SHA256(payload)) digest chain as the TPM/duosign
+paths. The key must be the private half of the server-registered device
+public key. Both spawn() and run_once() skip Duo TPM key-blob lookup in
+software mode. Documents the new env vars in cli-reference.md.
+---
+ docs/cli-reference.md           |  3 ++
+ src/dataplane/posture_report.rs | 70 +++++++++++++++++++++++++++++----
+ 2 files changed, 66 insertions(+), 7 deletions(-)
+
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 494666a..e20bf96 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -279,3 +279,6 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" reauth --no-browser
+ | `OCZ_SAN_DHAID` | Override the `urn:cisco:sse:dhaid` identifier used in the ACME order. |
+ | `OCZ_SAN_MAP_FILE` | JSON file that completely replaces the ACME SAN map before order submission. |
+ | `ZTA_REG_SIG_MODE` | `dha` (default) or `ksp` for Duo `registration/complete` signature parity. |
++| `ZTA_POSTURE_SIGN_MODE` | Posture report signing mode: `tpm` (in-process TBS), `subprocess` (duosign.exe), `auto` (default, TPM then external), or `software` (plaintext P-256 PEM signing for hosts without a TPM, e.g. cloud VMs). |
++| `ZTA_POSTURE_PRIVKEY_PEM` | Required for `ZTA_POSTURE_SIGN_MODE=software`. Path to a PKCS#8 PEM P-256 private key; must be the private half of the server-registered device public key. Convert a SEC1 key with `openssl pkcs8 -topk8 -nocrypt` first. |
++| `ZTA_POSTURE_PRIVKEY` / `ZTA_POSTURE_PUBKEY` | TPM key-blob paths (default: auto-discovered under `C:\ProgramData\open-cisco-zta\posture-keys`, then `C:\ProgramData\Duo\Keys`). Not used in `software` mode. |
+diff --git a/src/dataplane/posture_report.rs b/src/dataplane/posture_report.rs
+index aba397f..0d2cb55 100644
+--- a/src/dataplane/posture_report.rs
++++ b/src/dataplane/posture_report.rs
+@@ -34,8 +34,13 @@
+ //!                                then `C:\ProgramData\Duo\Keys` as a legacy
+ //!                                bootstrap fallback)
+ //! - `ZTA_POSTURE_SIGN_MODE`     `tpm` (in-process TBS signing), `subprocess`
+-//!                                (duosign.exe), or `auto` (default: TPM
+-//!                                first, external signer as fallback)
++//!                                (duosign.exe), `auto` (default: TPM
++//!                                first, external signer as fallback), or
++//!                                `software` (plaintext P-256 PEM signing for
++//!                                TPM-less hosts such as cloud VMs)
++//! - `ZTA_POSTURE_PRIVKEY_PEM`    plaintext P-256 private key (PKCS#8 PEM) for
++//!                                `software` mode. Must be the private half of
++//!                                the server-registered device public key.
+ 
+ use std::fs;
+ use std::path::{Path, PathBuf};
+@@ -59,6 +64,11 @@ const ENV_SIGNER: &str = "ZTA_POSTURE_SIGNER";
+ const ENV_PRIVKEY: &str = "ZTA_POSTURE_PRIVKEY";
+ const ENV_PUBKEY: &str = "ZTA_POSTURE_PUBKEY";
+ const ENV_SIGN_MODE: &str = "ZTA_POSTURE_SIGN_MODE";
++/// PEM-encoded plaintext P-256 private key (PKCS#8 or SEC1) used by the
++/// `software` sign mode on hosts with no TPM (e.g. cloud VMs). The key MUST be
++/// the private half of the public key the server has on file for this device,
++/// otherwise the posture endpoint answers `400 Payload does not match signature`.
++const ENV_PRIVKEY_PEM: &str = "ZTA_POSTURE_PRIVKEY_PEM";
+ 
+ const DEFAULT_SSE_HOST: &str = "sseposture-routing-commercial.k8s.5c10.org";
+ 
+@@ -117,12 +127,25 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
+             );
+             return;
+         }
+-        let (privkey, pubkey) = match resolve_keys() {
+-            Ok(k) => k,
+-            Err(e) => {
+-                tracing::info!("Posture self-report not started: {e:#}");
++        // `software` mode signs with a plaintext PEM key (cloud VMs without a
++        // TPM) and does not need the Duo TPM key blobs, so skip their lookup.
++        let (privkey, pubkey) = if sign_mode == "software" {
++            if std::env::var(ENV_PRIVKEY_PEM).is_err() {
++                tracing::info!(
++                    "Posture self-report not started: {ENV_SIGN_MODE}=software \
++                     requires {ENV_PRIVKEY_PEM}"
++                );
+                 return;
+             }
++            (PathBuf::new(), PathBuf::new())
++        } else {
++            match resolve_keys() {
++                Ok(k) => k,
++                Err(e) => {
++                    tracing::info!("Posture self-report not started: {e:#}");
++                    return;
++                }
++            }
+         };
+         if !payload_path.exists() {
+             // Bootstrap: try to harvest a fresh payload from Duo Desktop's
+@@ -329,7 +352,12 @@ pub async fn run_once(
+         .unwrap_or_else(|| "auto".to_string());
+     let signer = resolve_signer(base_dir);
+ 
+-    let (privkey, pubkey) = match device_id {
++    let (privkey, pubkey) = if sign_mode == "software" {
++        // Cloud-VM path: no TPM key blobs needed; sign_payload reads the
++        // plaintext PEM key from ZTA_POSTURE_PRIVKEY_PEM directly.
++        (PathBuf::new(), PathBuf::new())
++    } else {
++        match device_id {
+         Some(id) => {
+             // Our own store first, then Duo's key store (bootstrap), then the
+             // config dir — all survive a Duo Desktop uninstall.
+@@ -362,6 +390,7 @@ pub async fn run_once(
+             }
+         }
+         None => resolve_keys()?,
++        }
+     };
+ 
+     let client = reqwest::Client::builder()
+@@ -802,6 +831,33 @@ fn sign_payload(
+     payload_b64: &str,
+     mode: &str,
+ ) -> Result<(String, &'static str)> {
++    // Software ECDSA-P256 signing for hosts without a TPM (cloud VMs). Signs
++    // the same digest chain as the TPM/duosign paths — SHA256(SHA256(decoded
++    // payload)) — so the server verifies it identically. Requires a plaintext
++    // private key whose public half matches the device key registered server-side.
++    if mode == "software" {
++        use p256::ecdsa::signature::hazmat::PrehashSigner;
++        use p256::pkcs8::DecodePrivateKey;
++        let pem_path = std::env::var(ENV_PRIVKEY_PEM)
++            .with_context(|| format!("{ENV_SIGN_MODE}=software requires {ENV_PRIVKEY_PEM}"))?;
++        let pem = fs::read_to_string(&pem_path)
++            .with_context(|| format!("read {ENV_PRIVKEY_PEM} {pem_path}"))?;
++        let signing_key = p256::ecdsa::SigningKey::from_pkcs8_pem(&pem)
++            .context("parse P-256 private key (PKCS#8 PEM; convert SEC1 with `openssl pkcs8 -topk8 -nocrypt`)")?;
++        let payload_bytes: Vec<u8> = base64::Engine::decode(
++            &base64::engine::general_purpose::STANDARD,
++            payload_b64.as_bytes(),
++        )
++        .context("decode base64 payload for software signing")?;
++        use sha2::Digest;
++        let digest = sha2::Sha256::digest(&sha2::Sha256::digest(&payload_bytes));
++        let sig: p256::ecdsa::Signature = signing_key
++            .sign_prehash(digest.as_slice())
++            .context("software ECDSA sign failed")?;
++        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_der());
++        return Ok((sig_b64, "software"));
++    }
++
+     let priv_blob = fs::read(privkey).with_context(|| format!("read {}", privkey.display()))?;
+     let pub_blob = fs::read(pubkey).with_context(|| format!("read {}", pubkey.display()))?;
+ 
+-- 
+2.55.0.windows.3
+

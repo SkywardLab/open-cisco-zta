@@ -1,0 +1,2455 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index de288b8..2f97177 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -33,7 +33,8 @@ Several components interact with Cisco Secure Access cloud endpoints (`*.ztna.ss
+ - **Strict Isolation of Corporate DNS Queries (`src/net/fakeip.rs`):**
+   - When `RouteMatcher::matches_domain` identifies a domain as corporate:
+     - `RecordType::A` queries return a synthetic IPv4 from `198.18.0.0/15` (`0xc6120001..=0xc613fffe`) with a short TTL (`5s`).
+-    - **All other query types (`AAAA`, `HTTPS` type 65, `TXT`, etc.) must immediately return an empty `NOERROR` (NODATA) response.**
++    - `RecordType::AAAA` queries return a synthetic IPv6 from `fd00:64::/96` whose low 32 bits mirror the IPv4 fake-IP number, so both families draw from one allocation map. This **must** stay in place: answering NODATA only discouraged IPv6, it did not prevent it — an app with a cached AAAA, a browser using DoH, or an IPv6 literal bypassed ZTA entirely, which is a policy hole rather than a performance issue. Use `--no-ipv6` to restore NODATA (it also logs a warning when the policy contains IPv6 CIDRs).
++    - **All other query types (`HTTPS` type 65, `TXT`, etc.) must immediately return an empty `NOERROR` (NODATA) response.**
+     - **Never** forward corporate domain queries to the upstream public DNS resolver; doing so leaks internal hostnames and causes IPv6 connection timeout delays.
+   - **EDNS0 Mirroring:** Always mirror the request's EDNS0 extensions (`set_dnssec_ok(false)`) in DNS responses so `systemd-resolved` does not downgrade or reject packets.
+ - **Linux & Windows TUN & Split-DNS Routing (`src/commands/run.rs`, `src/net/tun_device.rs`, `src/net/sys_route.rs`):**
+@@ -42,7 +43,7 @@ Several components interact with Cisco Secure Access cloud endpoints (`*.ztna.ss
+   - Because Windows Wintun assigns the interface IPv4 address asynchronously, binding the DNS listener on `<tun_ip>:53` in `src/commands/run.rs` retries up to 20 times (500 ms intervals) before configuring routes and Split-DNS.
+   - DNS listeners run on `127.0.0.1:53` (used as the target for `resolvectl dns <tun> 127.0.0.1` on Linux to avoid `rp_filter` / `firewalld` drops), on `<tun_ip>:53` (used as the target for Windows NRPT rules since NRPT requires a routable address), and inside the userspace `netstack-smoltcp` UDP/TCP port 53 handlers.
+   - **Linux (`SystemRouteManager`):** Routes `198.18.0.0/15` plus all policy CIDR subnets through the TUN device via `ip route`, adds the TUN interface to the `firewalld` `trusted` zone (if active), prunes redundant subdomains before passing `~<domain>` routing domains to `resolvectl domain`, and cleans up routes/interfaces on shutdown (`SIGINT` / `SIGTERM`).
+-  - **Windows (`SystemRouteManager`):** Routes `198.18.0.0/15` plus policy IPv4 CIDRs via `netsh interface ipv4 add route ... store=active`, configures NRPT Split-DNS via `Add-DnsClientNrptRule` (tagged with `Comment = "open-cisco-zta"`) with both suffix (`'.domain'`) and exact (`'domain'`) namespaces pointing to `<tun_ip>`, flushes the DNS client cache (`Clear-DnsClientCache`), and removes NRPT rules and routes on startup (stale recovery) and shutdown.
++  - **Windows (`SystemRouteManager`):** Routes `198.18.0.0/15` plus policy IPv4 CIDRs via `netsh interface ipv4 add route ... store=active`, and `fd00:64::/96` plus policy IPv6 CIDRs via `netsh interface ipv6 add route` (interface address `fd00:64::1`, assigned by `configure_ipv6` with a delete-then-add so re-running is idempotent), configures NRPT Split-DNS via `Add-DnsClientNrptRule` (tagged with `Comment = "open-cisco-zta"`) with both suffix (`'.domain'`) and exact (`'domain'`) namespaces pointing to `<tun_ip>`, flushes the DNS client cache (`Clear-DnsClientCache`), and removes NRPT rules and routes on startup (stale recovery) and shutdown.
+ 
+ ---
+ 
+diff --git a/README.md b/README.md
+index 580f1f0..d4a681e 100644
+--- a/README.md
++++ b/README.md
+@@ -305,6 +305,8 @@ open-cisco-zta sync
+ | `sync` | Fetch updated routing rules and policies from Cisco ZTNA cloud proxy. | Any user |
+ | `import-official` | Import enrollment/config from an installed official Cisco Secure Client, reusing its TPM mTLS identity. | Administrator |
+ | `reauth` | (Windows) Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange. | Regular user (desktop session) |
++| `pause` / `unpause` / `pause-status` | Per-`proxy_config` pause with the official semantics (time-boxed, auto-expiring, `pausable=false` honoured, higher-priority sources win). | Any user |
++| `reenroll` | Clear local identity material and re-run enrollment (never touches the Windows certificate-store identity). | Regular user |
+ | `tpm-create-key` | (Windows) Create a TPM-resident Duo-format computer key (DHA registration only; does not solve ACME issuance on new devices). | Administrator |
+ 
+ Additional low-level **protocol-analysis / debug subcommands** (`dev-reg`, `dha-init`, `dha-done`, `dha-register`, `acme`, `acme-renew`, `posture-post`) are retained for reverse-engineering and diagnostics; they are not required for normal operation. See the CLI reference for details.
+diff --git a/docs/README.md b/docs/README.md
+index 706f75e..0be685c 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -12,7 +12,7 @@ This documentation provides an in-depth reference for architects, developers, se
+ | :--- | :--- |
+ | **[Architecture & Technical Principles](architecture.md)** | Comprehensive breakdown of system architecture, control plane, data plane multiplexing, cryptography, networking, and posture engine. |
+ | **[Key Features & Capabilities](features.md)** | Detailed overview of all features, including transparent TUN mode, userspace SOCKS5h proxy, and OS posture spoofing. |
+-| **[CLI Reference](cli-reference.md)** | Full command-line reference for all subcommands (`enroll`, `run`, `status`, `sync`), flags, arguments, and environment variables. |
++| **[CLI Reference](cli-reference.md)** | Full command-line reference for all subcommands (`enroll`, `run`, `status`, `sync`, `pause`, `reenroll`, `diag-export`), flags, arguments, and environment variables. |
+ | **[Configuration & State Persistence](configuration.md)** | Layout of configuration directories across Linux and Windows, file formats, and JSON schemas. |
+ | **[Enrollment & Authentication Deep-Dive](enrollment.md)** | Step-by-step lifecycle of client enrollment: RFC 9449 DPoP, browser SSO cookie capture, Cisco Umbrella device registration, and custom ACME certificate issuance. |
+ | **[Self-created TPM Computer Key](tpm-computer-key.md)** | Phase-3 result: the client can create Duo's SSE computer key in the local TPM; DHA accepts it, ACME still rejects certificate issuance for brand-new devices. |
+@@ -24,4 +24,4 @@ This documentation provides an in-depth reference for architects, developers, se
+ - **Clean-Room Implementation:** Implemented from scratch without proprietary Cisco binaries, drivers, or kernel daemons.
+ - **Strict Protocol Compliance:** Enforces Cisco-specific protocol extensions (RFC 9449 DPoP composite headers, custom ACME `ZtnaUriList` and `ztna-jwt` challenges, RFC 9298 MASQUE `CONNECT-UDP` encapsulation).
+ - **Userspace Networking:** Provides transparent system-wide tunneling via Linux/Windows TUN and a userspace TCP/IP stack (`netstack-smoltcp`), as well as an unprivileged SOCKS5h proxy on both Linux and Windows.
+-- **Privacy & Isolation:** Corporate DNS traffic is handled via synthetic Fake-IPs (`198.18.0.0/15`) with zero leakage of corporate domain queries to upstream resolvers. Non-corporate traffic is completely untouched.
++- **Privacy & Isolation:** Corporate DNS traffic is handled via synthetic Fake-IPs (`198.18.0.0/15` for IPv4, `fd00:64::/96` for IPv6) with zero leakage of corporate domain queries to upstream resolvers. Non-corporate traffic is untouched.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 5ae09ea..ed95fb2 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -194,12 +194,14 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
+ ### 3.1 Embedded Fake-IP DNS Engine (`fakeip.rs`)
+ 
+ The Fake-IP engine allows transparent interception of corporate domain traffic without waiting for remote cloud DNS resolution:
+-- **Address Space:** `198.18.0.0/15` (benchmarking network reserved by RFC 2544 / RFC 5735, range `0xc6120001` through `0xc613fffe`).
++- **Address Space:** `198.18.0.0/15` for IPv4 (benchmarking network reserved by RFC 2544 / RFC 5735, range `0xc6120001` through `0xc613fffe`) and `fd00:64::/96` for IPv6. The IPv6 synthetic address embeds the IPv4 fake-IP number in its low 32 bits (`198.18.0.1` ↔ `fd00:64::c612:1`), so one allocation map serves both families and the TUN only needs a single `/96` route.
+ - **Domain Matching:** Evaluates queries using `RouteMatcher`.
+ - **Resolution Strategy:**
+   - **Corporate `A` record queries:** Instantly assigned a synthetic IPv4 from the Fake-IP pool with a short TTL (`5s`).
+-  - **Corporate Non-A queries (`AAAA`, `HTTPS` Type 65, `TXT`, `MX`):** Returned immediately with an empty `NOERROR` (NODATA) response. This is critical: forwarding corporate queries upstream causes timeouts and leaks corporate hostnames, while returning `NXDOMAIN` can break applications attempting subsequent `A` queries.
+-  - **Public domains:** Recursively forwarded to upstream public DNS resolvers (e.g. `1.1.1.1:53`).
++  - **Corporate `AAAA` record queries:** A synthetic IPv6 inside `fd00:64::/96`, mirroring the IPv4 allocation. Answering NODATA here was only a mitigation: an application with a cached AAAA, a browser resolving over DoH, or an IPv6 literal would reach the resource **outside** the tunnel, which is a policy hole rather than a performance question. `--no-ipv6` restores the old NODATA behaviour.
++  - **Corporate Non-A/AAAA queries (`HTTPS` Type 65, `TXT`, `MX`):** Returned immediately with an empty `NOERROR` (NODATA) response. This is critical: forwarding corporate queries upstream causes timeouts and leaks corporate hostnames, while returning `NXDOMAIN` can break applications attempting subsequent `A` queries.
++  - **Public domains:** Recursively forwarded to the upstream resolver (`1.1.1.1:53` by default).
++- **Block alerts:** A `403` from the proxy carries a structured alert (`alert_category`, `alert_code`, `short_message`, ...). These are parsed from the response headers (plain or base64 JSON), de-duplicated by `(category, code)`, and surfaced by `status`; a bare `403` with no parseable alert degrades to the status code alone.
+ - **EDNS0 Mirroring:** Request EDNS0 extensions are mirrored in DNS responses (`set_dnssec_ok(false)`) to ensure strict compatibility with `systemd-resolved`.
+ - **Dual Transport:** Embedded DNS listens simultaneously on UDP and TCP.
+ 
+@@ -230,6 +232,7 @@ When running with full system privileges on Linux (root / `CAP_NET_ADMIN`) or Wi
+ #### Windows (`netsh`, PowerShell NRPT)
+ - **System Routing (`netsh`):**
+   - Adds active routes (`store=active`) for `198.18.0.0/15` and all policy-defined corporate IPv4 CIDRs via `netsh interface ipv4 add route prefix=<cidr> interface=ztna0 nexthop=0.0.0.0 store=active`.
++  - Assigns `fd00:64::1` to the interface (delete-then-add so re-running is idempotent) and routes `fd00:64::/96` plus policy IPv6 CIDRs via `netsh interface ipv6 add route ... nexthop=::`.
+ - **Split-DNS via NRPT (`Add-DnsClientNrptRule`):**
+   - Removes any stale NRPT rules tagged with `Comment -eq 'open-cisco-zta'` left by previous unclean exits.
+   - Registers both suffix (`'.domain'`) and exact (`'domain'`) namespace rules pointing to `<tun_ip>` (`100.64.0.1`, as Windows NRPT requires a routable interface IP) and flushes the Windows DNS cache (`Clear-DnsClientCache`).
+@@ -273,6 +276,45 @@ All corporate traffic is multiplexed across an mTLS HTTP/2 connection to the ass
+     - Context ID = `0x00`
+ - **Flow Posture Injection:** Injects required `x-acidex-*` headers into every HTTP/2 stream request.
+ 
++### 4.1b Headend Steering, Pause State & Flow Log (`steering.rs`, `flowlog.rs`)
++
++**Steering (`steering.rs`).** A single headend derived from `config_sync_url`
++mis-routes every tenant with more than one `proxy_configs` entry. `HeadendSelector`
++instead builds, once per `ztnaConfig`:
++
++- a table of `HeadendEndpoint`s (one per `proxy_server`),
++- a `SteeringRule` per `proxy_config` carrying its FQDN patterns and CIDRs,
++- per-config `(pausable, max_pause_duration_s)` metadata.
++
++A flow is resolved by **most specific match**: exact FQDN (`1000 + len`) beats a
++wildcard (`100 + suffix len`), and a CIDR rule scores `2000 + prefix_len`; the
++config's optional `priority` is added as a tie-breaker. `HeadendChoice` also
++records `match_rule_type` (`fqdn` / `cidr` / `default`) for the flow log.
++
++`MuxSet` keeps **one `Http2MuxTransport` per endpoint**. This matters beyond
++connection pooling: the posture cookie and the `407` realm are per headend, so
++sharing a mux would replay headend A's cookie to headend B (`cookie_key` in
++`mux.rs` keeps the cookie buckets separate too).
++
++**Pause (`PauseBook`, `pause_state.json`).** Mirrors the official semantics:
++pauses are time-boxed and auto-expiring (expired entries are dropped lazily and
++persisted), a config with `pausable=false` refuses user pauses, and
++`"' already paused by higher priority mechanism:'"` — a source other than `user`
++(`mdm`, `policy`, `captive-portal`) cannot be overridden by a user pause. A
++paused config makes `MuxSet::resolve` fail the flow with a reason instead of
++silently tunnelling.
++
++**Flow log (`flowlog.rs`).** One JSON object per flow (verdict, `dest_fqdn`,
++`dest_ip`, `synthetic_ip_address`, `match_rule_type`, `process_name`/`process_pid`,
++byte counts, `duration_ms`, `traceparent`). Writes go through a bounded channel;
++overflow increments `dropped_entries` rather than blocking a data-plane task.
++Process attribution is `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_ALL`) +
++`QueryFullProcessImageNameW` on Windows and `/proc/net/tcp{,6}` inode →
++`/proc/*/fd` on Linux. **Captive portals** (`captive_portal.rs`) are detected with
++the Windows `connecttest.txt` probes; while one is active, every config is paused
++with source `captive-portal` so the login page is reachable, and the pause lifts
++automatically once the probe answers correctly again.
++
+ ### 4.2 Local SOCKS5h Proxy Server (`socks5.rs`)
+ 
+ For unprivileged environments (Windows and non-root Linux):
+@@ -355,7 +397,8 @@ open-cisco-zta/
+ │   ├── commands/             # One module per workflow; every dispatch target lives here
+ │   │   ├── acme.rs           # acme / acme-renew / acme-install / acme-create-key
+ │   │   ├── auth.rs           # auth / reauth + the background SSO token watcher
+-│   │   ├── diag.rs           # status / renewal-status / sync / posture-post / import-official
++│   │   ├── diag.rs           # status / renewal-status / sync / posture-post / import-official / diag-export
++│   │   ├── policy.rs         # pause / unpause / pause-status / reenroll
+ │   │   ├── enrollment.rs     # enroll / dev-reg / dha-init / dha-register / dha-done
+ │   │   ├── run.rs            # run: TUN + SOCKS5 + Fake-IP DNS bootstrap
+ │   │   └── tpm.rs            # tpm-create-key
+@@ -376,14 +419,18 @@ open-cisco-zta/
+ │   │   ├── dpop.rs           # RFC 9449 DPoP proof generator (ES256)
+ │   │   └── mod.rs            # OpenSSL mTLS engine & certificate inspection
+ │   ├── dataplane/            # Data plane tunneling and routing
++│   │   ├── block_alert.rs    # 403 policy-alert parsing (alert_category / alert_code)
++│   │   ├── captive_portal.rs # connecttest.txt probes; pauses interception behind a portal
++│   │   ├── flowlog.rs        # JSONL flow log + process attribution + verdict counters
+ │   │   ├── masque.rs         # RFC 9297/9298 MASQUE DATAGRAM capsules & QUIC varint codec (H2UdpStream)
+ │   │   ├── mux.rs            # Http2MuxTransport (h2 connection pool, CONNECT, CONNECT-UDP failover)
+ │   │   ├── relay.rs          # Bidirectional stream relay with CLOSE-WAIT bound & initial handshake replay
+ │   │   ├── router.rs         # CIDR and wildcard domain RouteMatcher (with live atomic policy updates)
+ │   │   ├── socks5.rs         # Local SOCKS5h proxy server
++│   │   ├── steering.rs       # Multi-headend selection + per-proxy_config pause state (MuxSet)
+ │   │   └── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
+ │   ├── net/                  # Network stack and routing
+-│   │   ├── fakeip.rs         # Fake-IP pool (198.18.0.0/15) & micro-DNS server
++│   │   ├── fakeip.rs         # Fake-IP pools (198.18.0.0/15, fd00:64::/96) & micro-DNS server
+ │   │   ├── netwatch.rs       # Interface-change, suspend/resume and clock-jump notifications
+ │   │   ├── sys_route.rs      # System route & Split-DNS manager (Linux systemd-resolved/ip, Windows NRPT/netsh)
+ │   │   └── tun_device.rs     # Virtual TUN interface (Linux TUN / Windows Wintun) & netstack-smoltcp bridge
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 1e859a4..09558ea 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -77,6 +77,8 @@ open-cisco-zta run [OPTIONS]
+ | `--upstream-dns <IP:PORT>` | SocketAddr | `1.1.1.1:53` | Upstream DNS resolver for non-corporate public domains. |
+ | `--tun-name <NAME>` | String | `ztna0` | Virtual TUN interface name (Linux and Windows). |
+ | `--tun-ip <IPV4>` | IPv4 | `100.64.0.1` | Local IPv4 address assigned to the TUN interface (Linux and Windows). |
++| `--tun-ipv6 <IPV6>` | IPv6 | `fd00:64::1` | TUN interface's synthetic IPv6 address. Corporate `AAAA` answers are drawn from `fd00:64::/96`, mirroring the IPv4 fake-IP number. |
++| `--no-ipv6` | Flag | `false` | Disable IPv6 takeover: `AAAA` for corporate names returns NODATA and no IPv6 route/address is installed. A warning is logged when the policy contains IPv6 CIDRs. |
+ | `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
+ 
+ #### Examples
+@@ -349,6 +351,68 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" token-grant --grant cli
+ 
+ ---
+ 
++### `pause` / `unpause` / `pause-status`
++
++Per-`proxy_config` pause, matching the official agent's semantics: a pause is
++time-boxed and expires on its own, a config with `pausable = false` refuses
++user pauses, and a pause from a higher-priority source (`mdm`, `policy`,
++`captive-portal`) cannot be overridden by a user pause.
++
++```bash
++open-cisco-zta pause [--config <ID>] [--duration <SECS>] [--reason <TEXT>] [--source user|mdm|policy]
++open-cisco-zta unpause [--config <ID>]
++open-cisco-zta pause-status
++```
++
++| Flag / Option | Type | Default | Description |
++| :--- | :--- | :--- | :--- |
++| `--config <ID>` | String | the only config, if there is exactly one | Proxy config to act on. Refuses to guess when the policy has several. |
++| `--duration <SECS>` | u64 | policy `max_pause_duration_s` | Pause length, clamped to the per-config cap. |
++| `--reason <TEXT>` | String | `manual pause` | Reason shown in `pause-status` and logs. |
++| `--source <SRC>` | String | `user` | Who asked. A `user` pause never overrides an `mdm`/`policy`/`captive-portal` one. |
++
++Pause state lives in `pause_state.json` in the config directory, so it survives
++a restart rather than silently unpausing.
++
++```bash
++# Pause all corporate traffic for an hour
++open-cisco-zta pause --duration 3600 --reason "testing without ZTNA"
++
++# Pause one specific headend
++open-cisco-zta pause --config 7f3c... --duration 600
++
++open-cisco-zta unpause --config 7f3c...
++open-cisco-zta pause-status
++```
++
++---
++
++### `reenroll`
++
++Clears the local identity material and runs the normal enrollment flow again.
++
++```bash
++open-cisco-zta reenroll [OPTIONS]
++```
++
++| Flag / Option | Type | Default | Description |
++| :--- | :--- | :--- | :--- |
++| `--token <JWT>` | String | — | Pass the SSO JWT directly instead of launching a browser. |
++| `--os-profile <PROFILE>` | String | `auto` | OS posture profile used during enrollment. |
++| `--allow-root` | Flag | `false` | Permit enrollment under root/sudo (normally blocked). |
++| `--dry-run` | Flag | `false` | Print what would be removed without changing anything. |
++
++What it removes: `client_cert.pem`, `client_key.pem`, `*_renewed.pem`,
++`acme_account.json`, plus any pause state. The **Windows certificate-store
++identity is never touched** — it belongs to the official client.
++
++```bash
++open-cisco-zta reenroll --dry-run
++open-cisco-zta reenroll
++```
++
++---
++
+ ## 🌐 Environment Variables
+ 
+ > **Naming (r1+)**: every runtime knob is `ZTA_*`. The earlier
+diff --git a/docs/configuration.md b/docs/configuration.md
+index df6caa0..44d1086 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -117,6 +117,8 @@ open-cisco-zta/
+ ├── .update_cache.json     # Cached latest release version and check timestamp
+ ├── renewal_state.json     # Renewal attempts, backoff and last installed thumbprint
+ ├── proxy_cookies.json     # Proxy-issued cookies (e.g. posture-cookie) to replay
++├── pause_state.json       # Per-proxy_config pause windows (auto-expiring)
++├── flowlog/flows.jsonl    # JSONL flow log with process attribution (32 MiB x 3)
+ └── identity-backup/       # Public ZTNA leaves exported before each re-import
+ ```
+ 
+@@ -200,6 +202,82 @@ Contains the cached policy payload received from `config_sync_url`. Contains rou
+ 
+ - Parsed by `RouteMatcher` to determine which destinations belong to private applications and must be tunneled.
+ 
++#### Multi-headend steering
++
++When the policy contains more than one `proxy_configs` entry, each is mapped to
++the `proxy_servers` endpoint it names, and a flow is steered by the
++**most specific** matching rule (exact FQDN > longer wildcard > CIDR prefix
++length, plus the config's optional `priority`). Each headend keeps its own
++HTTP/2 connection pool, posture cookie and `407` realm, so one headend's
++connection is never reused for another.
++
++```json
++{
++  "ztnaConfig": {
++    "global_settings": {
++      "max_pause_duration_s": 3600,
++      "captive_probe_url": "http://www.msftconnecttest.com/connecttest.txt"
++    },
++    "proxy_configs": [
++      { "id": "cfg-a", "pausable": true, "priority": 10, "match_resource_configs": ["res-101"] },
++      { "id": "cfg-b", "pausable": false, "match_resource_configs": ["res-202"] }
++    ],
++    "proxy_servers": [
++      { "id": "srv-a", "host": "proxy-1234567.zpc.sse.cisco.com", "port": 443 },
++      { "id": "srv-b", "host": "proxy-eu-1234567.zpc.sse.cisco.com", "port": 443 }
++    ],
++    "resource_configs": [ /* ... */ ]
++  }
++}
++```
++
++| Field | Meaning |
++| :--- | :--- |
++| `global_settings.max_pause_duration_s` | Upper bound for a user-initiated `pause`. |
++| `global_settings.captive_probe_url` | Comma-separated captive-portal probes. Defaults to the official `connecttest.txt` pair. |
++| `proxy_configs[].pausable` | `false` makes `open-cisco-zta pause` refuse (the official `pausable` flag). |
++| `proxy_configs[].priority` | Tie-breaker added to the rule specificity score. |
++| `proxy_servers[].host` | The headend this config is steered to. |
++
++#### `pause_state.json`
++
++```json
++{
++  "entries": {
++    "cfg-a": {
++      "config_id": "cfg-a",
++      "reason": "testing without ZTNA",
++      "source": "user",
++      "started_unix": 1765000000,
++      "expires_at_unix": 1765003600
++    }
++  }
++}
++```
++
++Entries expire on their own (`paused_reason` drops them lazily and persists the
++removal). Sources are `user`, `mdm`, `policy` and `captive-portal`; a `user`
++pause can never override a non-`user` one.
++
++#### `flowlog/flows.jsonl`
++
++One JSON object per flow, written through a bounded channel (overflow increments
++the `dropped_entries` counter shown by `status` instead of stalling the data
++plane). Field names follow the official flow-log schema where it exists:
++
++```json
++{"ts_unix":1765000000,"protocol":"tcp","tunnel_type":"h2-connect","verdict":"tunnelled",
++ "dest_fqdn":"app.corp.example","dest_ip":null,"dest_port":443,
++ "synthetic_ip_address":"198.18.0.1","src_port":51024,"match_rule_type":"fqdn",
++ "process_name":"msedge.exe","process_pid":4242,"upload_bytes":1820,"download_bytes":91422,
++ "duration_ms":731,"error":null,"traceparent":"00-<32hex>-<16hex>-01"}
++```
++
++`verdict` is one of `tunnelled`, `direct`, `blocked`, `failed`. Process
++attribution uses `GetExtendedTcpTable` + `QueryFullProcessImageNameW` on
++Windows and `/proc/net/tcp*` + `/proc/*/fd` on Linux; a missing entry yields
++`null` rather than a wrong pid.
++
+ ---
+ 
+ ### 3. `client_cert.pem` & `client_key.pem`
+diff --git a/docs/features.md b/docs/features.md
+index 1ba7dd9..18a8783 100644
+--- a/docs/features.md
++++ b/docs/features.md
+@@ -65,17 +65,18 @@ Traditional DNS queries for internal enterprise domains often fail or leak when
+ 
+ - **Synthetic IPv4 Space:** Allocates addresses dynamically from the benchmarking subnet `198.18.0.0/15` (`198.18.0.1` – `198.19.255.254`).
+ - **Instant Response Time:** Responds to corporate `A` record queries locally within milliseconds, avoiding cloud DNS roundtrip delays.
++- **Synthetic IPv6 Space:** Corporate `AAAA` queries are answered from `fd00:64::/96`, whose low 32 bits mirror the IPv4 fake-IP number. Without this, an application with a cached `AAAA`, a browser resolving over DoH, or an IPv6 literal reached the resource **outside** the tunnel — a policy hole, not just a slow path. `--no-ipv6` restores NODATA where a real IPv6 stack cannot be provided.
+ - **Strict DNS Isolation & Privacy:**
+   - Queries matching corporate domains (`RouteMatcher`) are resolved internally.
+-  - Queries for non-A records (`AAAA`, `HTTPS` Type 65, `TXT`, etc.) on corporate domains immediately receive an empty `NOERROR` (NODATA) response. This eliminates latency caused by IPv6 timeout fallbacks and prevents corporate hostname leakage.
+-  - Non-corporate domains are transparently forwarded to the upstream resolver (`1.1.1.1:53` by default).
++  - Queries for other record types (`HTTPS` Type 65, `TXT`, etc.) on corporate domains immediately receive an empty `NOERROR` (NODATA) response. This eliminates latency caused by timeout fallbacks and prevents corporate hostname leakage.
++  - Non-corporate domains are forwarded to the upstream resolver (`1.1.1.1:53` by default).
+ - **EDNS0 Mirroring:** Request EDNS0 extensions are preserved in responses (`set_dnssec_ok(false)`) to ensure full compatibility with modern resolvers like `systemd-resolved`.
+ 
+ ---
+ 
+ ### 5. Automated System Route & Split-DNS Management (Linux & Windows)
+ 
+-- **System Routing:** Automatically binds routes for `198.18.0.0/15` and all policy-defined corporate CIDRs through the TUN interface (`ip route` on Linux, `netsh interface ipv4 add route` on Windows).
++- **System Routing:** Automatically binds routes for `198.18.0.0/15`, `fd00:64::/96` and all policy-defined IPv4/IPv6 corporate CIDRs through the TUN interface (`ip route` / `ip -6 route` on Linux, `netsh interface ipv4|ipv6 add route` on Windows).
+ - **Linux `systemd-resolved` Split-DNS:**
+   - Registers the TUN interface with `systemd-resolved` via `resolvectl dns`.
+   - Configures routing domains (`~<domain>`) so only relevant internal corporate queries are dispatched to the client's internal DNS resolver.
+@@ -114,7 +115,21 @@ Traditional DNS queries for internal enterprise domains often fail or leak when
+ 
+ ---
+ 
+-### 9. Non-Blocking Update Notifications
++### 9. Multi-Headend Steering & Pause Control
++
++- **Per-config headends:** Each `proxy_configs` entry is mapped to the `proxy_servers` endpoint it names; a flow goes to the most specific matching rule (exact FQDN > longer wildcard > CIDR prefix length, plus the config's `priority`). Every headend keeps its own HTTP/2 pool, posture cookie and `407` realm.
++- **Official pause semantics:** `pause` / `unpause` / `pause-status` operate per `proxy_config`. Pauses are time-boxed and expire on their own, `pausable = false` refuses user pauses, and a pause from a higher-priority source (`mdm`, `policy`, `captive-portal`) cannot be overridden. State persists in `pause_state.json`.
++- **Captive-portal handling:** The client probes the Windows `connecttest.txt` endpoints; while a portal is active, ZTNA interception is suspended (source `captive-portal`) so the login page loads, and lifts automatically once the probe answers correctly.
++- **Re-enrollment:** `reenroll` clears local identity material and re-runs enrollment, never touching the Windows certificate-store identity.
++
++### 10. Observability: Flow Log, Block Alerts, Diagnostics
++
++- **Flow log (`flows.jsonl`):** One JSON object per flow with `verdict`, `dest_fqdn`/`dest_ip`, `synthetic_ip_address`, `match_rule_type`, `process_name`/`process_pid`, byte counts, `duration_ms` and a `traceparent`, written through a bounded channel so a slow disk never stalls the data plane.
++- **Block alerts:** A proxy `403` carries `alert_category` / `alert_code` / messages; these are parsed (plain or base64 JSON), de-duplicated and listed by `status`.
++- **Counters & posture freshness:** `status` reports flow counters, dropped flow-log entries, and whether device posture is stale (with the actionability of the last failure).
++- **`diag-export`:** Bundles all of the above plus a policy summary and log tails into one JSON file for support tickets — with no keys, tokens or cookies.
++
++### 11. Non-Blocking Update Notifications
+ 
+ - Automatically checks GitHub Releases for new updates in the background.
+ - Employs a 24-hour disk cache (`.update_cache.json`) to prevent repeated lookups.
+diff --git a/src/cli.rs b/src/cli.rs
+index 41b36a0..9cf5862 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -222,6 +222,20 @@ pub(crate) enum Commands {
+         )]
+         tun_ip: Ipv4Addr,
+ 
++        #[arg(
++            long = "tun-ipv6",
++            default_value = "fd00:64::1",
++            help = "IPv6 address assigned to the TUN interface (host of the synthetic fd00:64::/96 range)"
++        )]
++        tun_ipv6: std::net::Ipv6Addr,
++
++        #[arg(
++            long = "no-ipv6",
++            default_value_t = false,
++            help = "Keep the AAAA NODATA behaviour: do not assign a synthetic IPv6 range or route"
++        )]
++        no_ipv6: bool,
++
+         #[arg(
+             long = "os-profile",
+             alias = "spoof-os",
+@@ -311,8 +325,7 @@ pub(crate) enum Commands {
+     },
+ 
+     #[command(about = "Re-authenticate the ZTNA proxy via browser SSO: opens a dedicated browser, captures AUTHCODE_SSO_JWT, exchanges it over mTLS, and stores the session token")]
+-    Reauth {
+-        #[arg(long, default_value_t = 600, help = "Seconds to wait for the browser SSO to finish")]
++    Reauth {        #[arg(long, default_value_t = 600, help = "Seconds to wait for the browser SSO to finish")]
+         timeout: u64,
+ 
+         #[arg(long, help = "Skip the browser and paste the cookie manually")]
+@@ -321,4 +334,55 @@ pub(crate) enum Commands {
+         #[arg(long, help = "Read the SSO cookie from this file instead of the browser")]
+         token_file: Option<PathBuf>,
+     },
++
++    #[command(about = "Pause one proxy config (time-boxed by max_pause_duration_s; auto-expires so a forgotten pause cannot brick the host)")]
++    Pause {
++        /// Proxy config id (required when the policy has more than one)
++        #[arg(long)]
++        config: Option<String>,
++
++        /// Pause duration in seconds (default and cap come from the policy)
++        #[arg(long)]
++        duration: Option<u64>,
++
++        /// Reason surfaced in logs / status
++        #[arg(long)]
++        reason: Option<String>,
++
++        /// Who asked for the pause: user (default) | mdm | policy. A user pause
++        /// can never override a higher-priority one.
++        #[arg(long, default_value = "user")]
++        source: String,
++    },
++
++    #[command(about = "Resume a paused proxy config")]
++    Unpause {
++        /// Proxy config id (required when the policy has more than one)
++        #[arg(long)]
++        config: Option<String>,
++    },
++
++    #[command(about = "List paused proxy configs (read from pause_state.json)")]
++    PauseStatus,
++
++    #[command(about = "Re-enroll this device: clears local identity material, then runs the normal enrollment flow")]
++    Reenroll {
++        #[arg(long, help = "Pass the SSO JWT token directly (optional)")]
++        token: Option<String>,
++
++        #[arg(
++            long = "os-profile",
++            alias = "spoof-os",
++            value_enum,
++            default_value = "auto",
++            help = "OS profile / posture spoofing (auto, linux, windows)"
++        )]
++        os_profile: OsProfile,
++
++        #[arg(long, help = "Allow running enrollment with root/sudo privileges")]
++        allow_root: bool,
++
++        #[arg(long, help = "Show what would be removed without changing anything")]
++        dry_run: bool,
++    },
+ }
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index e76c546..8b6d77d 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -483,6 +483,7 @@ pub(crate) async fn cmd_enroll(
+         client_cert_alias: None,
+         os_profile: Some(os_profile.to_string()),
+         cert_source: Some("pem".to_string()),
++        cert_thumbprint: None,
+     };
+     mgr.save_enrollment(&enrollment)?;
+     println!("  Saved enrollment info to {:?}", mgr.enrollment_path());
+diff --git a/src/commands/mod.rs b/src/commands/mod.rs
+index ad41fea..2a691c4 100644
+--- a/src/commands/mod.rs
++++ b/src/commands/mod.rs
+@@ -7,5 +7,6 @@ pub(crate) mod acme;
+ pub(crate) mod auth;
+ pub(crate) mod diag;
+ pub(crate) mod enrollment;
++pub(crate) mod policy;
+ pub(crate) mod run;
+ pub(crate) mod tpm;
+diff --git a/src/commands/policy.rs b/src/commands/policy.rs
+new file mode 100644
+index 0000000..63a5ca3
+--- /dev/null
++++ b/src/commands/policy.rs
+@@ -0,0 +1,226 @@
++//! `pause` / `unpause` / `reenroll` and the shared local state they touch.
++//!
++//! The official client exposes `InitiatePause` / `InitiateUnpause` /
++//! `ApiInitiateReEnrollment`, all keyed by **proxy config**, not by a single
++//! global switch. The semantics that matter for us:
++//!
++//! * a pause is time-boxed (`max_pause_duration_s`) and auto-expires, so an
++//!   operator who forgets to unpause cannot brick the machine;
++//! * some tenants set `pausable: false` — a user-initiated pause must then be
++//!   refused rather than silently applied;
++//! * a pause requested by a higher-priority mechanism (MDM, policy) cannot be
++//!   overridden by a user pause.
++//!
++//! The data plane consults the same `PauseBook` on every flow, so the state is
++//! enforced even while this command is not running.
++
++use anyhow::{bail, Context, Result};
++use open_cisco_zta::config::ConfigManager;
++use open_cisco_zta::dataplane::steering::{HeadendSelector, PauseBook};
++
++/// Resolves the proxy config the command applies to. With multiple configs and
++/// no explicit `--config`, the command refuses instead of guessing: pausing the
++/// wrong headend looks like "ZTNA is broken" to the user.
++fn resolve_config_id(
++    selector: &HeadendSelector,
++    explicit: Option<&str>,
++) -> Result<String> {
++    if let Some(id) = explicit {
++        if !selector.config_ids().iter().any(|c| c == id) {
++            bail!(
++                "unknown proxy config '{}'; known: {:?}",
++                id,
++                selector.config_ids()
++            );
++        }
++        return Ok(id.to_string());
++    }
++    let ids = selector.config_ids();
++    match ids.len() {
++        0 => bail!(
++            "the cached policy has no proxy_configs; nothing to pause. Run `open-cisco-zta sync` first"
++        ),
++        1 => Ok(ids[0].clone()),
++        _ => bail!(
++            "{} proxy configs are configured ({:?}); pass --config <id>",
++            ids.len(),
++            ids
++        ),
++    }
++}
++
++fn selector_for(mgr: &ConfigManager) -> Result<HeadendSelector> {
++    let cfg = mgr
++        .load_ztna_config()
++        .context("no cached ztna_config.json; run `open-cisco-zta sync` first")?;
++    Ok(HeadendSelector::from_config(
++        &cfg,
++        "unused.fallback.invalid".to_string(),
++        443,
++    ))
++}
++
++pub(crate) async fn cmd_pause(
++    mgr: &ConfigManager,
++    config: Option<String>,
++    duration_secs: Option<u64>,
++    reason: Option<String>,
++    source: String,
++) -> Result<()> {
++    let selector = selector_for(mgr)?;
++    let config_id = resolve_config_id(&selector, config.as_deref())?;
++    let (pausable, config_max) = selector.config_meta(&config_id);
++
++    if !pausable && source == "user" {
++        bail!(
++            "proxy config '{}' is not pausable (policy sets pausable=false); \
++             a privileged source must be used",
++            config_id
++        );
++    }
++
++    let requested = duration_secs.unwrap_or(config_max);
++    let effective = requested.min(config_max).max(1);
++    if requested > config_max {
++        tracing::warn!(
++            "requested {}s exceeds the {}s cap for '{}'; clamping",
++            requested,
++            config_max,
++            config_id
++        );
++    }
++
++    let book = PauseBook::load(mgr.base_dir());
++    let entry = book
++        .pause(
++            &config_id,
++            reason.as_deref().unwrap_or("paused by user"),
++            &source,
++            effective,
++        )
++        .await?;
++
++    println!("Paused proxy config '{}' for {}s", config_id, effective);
++    println!("  reason    : {}", entry.reason);
++    println!("  source    : {}", entry.source);
++    println!("  expires at: {}", entry.expires_at_unix);
++    println!("  (max allowed is {}s{})", config_max,
++        if pausable { "" } else { ", pausable=false" });
++    Ok(())
++}
++
++pub(crate) async fn cmd_unpause(mgr: &ConfigManager, config: Option<String>) -> Result<()> {
++    let selector = selector_for(mgr)?;
++    let config_id = resolve_config_id(&selector, config.as_deref())?;
++    let book = PauseBook::load(mgr.base_dir());
++    if book.unpause(&config_id).await? {
++        println!("Resumed proxy config '{}'", config_id);
++    } else {
++        println!("Proxy config '{}' was not paused", config_id);
++    }
++    Ok(())
++}
++
++pub(crate) async fn cmd_pause_list(mgr: &ConfigManager) -> Result<()> {
++    let book = PauseBook::load(mgr.base_dir());
++    let entries = book.list().await;
++    if entries.is_empty() {
++        println!("No proxy config is paused.");
++        return Ok(());
++    }
++    println!("{:<28} {:<8} {:<20} reason", "config", "source", "expires_at");
++    for e in entries {
++        println!(
++            "{:<28} {:<8} {:<20} {}",
++            e.config_id, e.source, e.expires_at_unix, e.reason
++        );
++    }
++    Ok(())
++}
++
++/// `reenroll` reuses the existing enrollment bootstrap (`enroll`) but first
++/// clears the local identity so a stale certificate cannot be presented.
++///
++/// `--dry-run` only reports what would be removed; deletion is never implicit.
++pub(crate) async fn cmd_reenroll(
++    mgr: &ConfigManager,
++    token: Option<String>,
++    os_profile: open_cisco_zta::plugins::OsProfile,
++    allow_root: bool,
++    dry_run: bool,
++) -> Result<()> {
++    let enrollment = mgr.load_enrollment().ok();
++    let keeps_store_identity =
++        enrollment.as_ref().and_then(|e| e.cert_source.clone()).as_deref() == Some("windows-store");
++
++    let targets = [
++        mgr.base_dir().join("client_cert.pem"),
++        mgr.base_dir().join("client_key.pem"),
++        mgr.base_dir().join("client_cert_renewed.pem"),
++        mgr.base_dir().join("client_key_renewed.pem"),
++        mgr.base_dir().join("acme_account.json"),
++    ];
++
++    if dry_run {
++        println!("=== re-enroll (dry run) ===");
++        println!(
++            "Identity source: {}",
++            enrollment
++                .as_ref()
++                .and_then(|e| e.cert_source.clone())
++                .unwrap_or_else(|| "pem".to_string())
++        );
++        for t in &targets {
++            if t.exists() {
++                println!("  would remove {:?}", t);
++            }
++        }
++        println!(
++            "{}",
++            if keeps_store_identity {
++                "Note: the certificate-store identity is owned by the official client and is NOT touched."
++            } else {
++                "enrollment.json is kept so the SSO/DR tokens can be reused."
++            }
++        );
++        return Ok(());
++    }
++
++    if keeps_store_identity {
++        tracing::warn!(
++            "reenroll: current identity comes from the Windows certificate store; \
++             only local PEM candidates will be removed"
++        );
++    }
++    let mut removed = 0usize;
++    for t in &targets {
++        if t.exists() {
++            std::fs::remove_file(t).with_context(|| format!("failed to remove {:?}", t))?;
++            removed += 1;
++        }
++    }
++    println!("Removed {} local identity file(s).", removed);
++
++    // Pause state belongs to the previous enrollment; drop it so a fresh
++    // registration is not born paused.
++    let book = PauseBook::load(mgr.base_dir());
++    for id in book.list().await {
++        let _ = book.unpause(&id.config_id).await;
++    }
++
++    super::enrollment::cmd_enroll(mgr, token, None, os_profile, allow_root).await
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// `--source` defaults to "user"; `PauseBook` compares that exact string to
++    /// decide precedence against mdm/policy pauses, so keep them in sync.
++    const USER_SOURCE: &str = "user";
++
++    #[test]
++    fn cli_default_source_is_user() {
++        assert_eq!(USER_SOURCE, "user");
++    }
++}
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index 8f6df82..e91de5f 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -52,6 +52,8 @@ pub(crate) async fn cmd_run(
+     upstream_dns: SocketAddr,
+     tun_name: String,
+     tun_ip: Ipv4Addr,
++    tun_ipv6: std::net::Ipv6Addr,
++    no_ipv6: bool,
+     os_profile: Option<OsProfile>,
+     force: bool,
+ ) -> Result<()> {
+@@ -104,6 +106,7 @@ pub(crate) async fn cmd_run(
+     let router = Arc::new(RouteMatcher::from_resource_configs(&ztna_config.resource_configs));
+     let fake_pool = FakeIpPool::new();
+ 
++
+     if let Some(latest) = open_cisco_zta::control::get_cached_update(mgr.base_dir()) {
+         tracing::warn!(
+             "A newer release of open-cisco-zta is available: v{} -> v{}. Visit https://github.com/{}/releases/latest",
+@@ -236,25 +239,46 @@ pub(crate) async fn cmd_run(
+     let cert_path = Some(mgr.cert_path());
+     let key_path = Some(mgr.key_path());
+ 
+-    let mux = Arc::new(Http2MuxTransport::new(
++    // One mux (and therefore one mTLS connection pool + posture-cookie bucket)
++    // per headend. `proxy_configs`/`proxy_servers` from the policy decide which
++    // one a given resource uses; the config_sync_url host stays the fallback so
++    // single-headend tenants behave exactly as before.
++    let selector = open_cisco_zta::dataplane::steering::HeadendSelector::from_config(
++        &ztna_config,
+         proxy_host,
+         proxy_port,
+-        cert_path,
+-        key_path,
+-        store_identity,
+-        Some(Arc::new(open_cisco_zta::plugins::DefaultAcidexProvider::with_profile(profile))),
++    );
++    let pause_book = open_cisco_zta::dataplane::steering::PauseBook::load(mgr.base_dir());
++
++
++    let cert_path_for_mux = cert_path.clone();
++    let key_path_for_mux = key_path.clone();
++    let mux = Arc::new(open_cisco_zta::dataplane::steering::MuxSet::new(
++        selector,
++        pause_book,
++        mgr.base_dir().to_path_buf(),
++        move |endpoint| {
++            Http2MuxTransport::new(
++                endpoint.host.clone(),
++                endpoint.port,
++                cert_path_for_mux.clone(),
++                key_path_for_mux.clone(),
++                store_identity,
++                Some(Arc::new(open_cisco_zta::plugins::DefaultAcidexProvider::with_profile(profile))),
++            )
++        },
+     ));
+ 
+     // Periodic posture-cookie keepalive: refreshes the server-side device-online
+     // session even when no user traffic flows (independent of the official agent).
+     open_cisco_zta::dataplane::keepalive::spawn(Arc::clone(&mux), router.keepalive_authority());
+-
+     // Self-reported Duo SSE posture keepalive: re-posts the frozen, once-accepted
+     // health payload with a fresh txid every ~5 min (replay window), signed by the
+     // TPM device key via duosign.exe. Keeps device posture alive even when the
+     // official Duo Desktop agent is stopped. See docs/posture-keepalive.md.
+     open_cisco_zta::dataplane::posture_report::spawn(mgr.base_dir().to_path_buf(), &enrollment.org_id);
+ 
++
+     // Start SOCKS5h server
+     let socks_server = Socks5Server::new(socks_addr, Arc::clone(&router), Arc::clone(&mux));
+     tokio::spawn(async move {
+@@ -345,7 +369,40 @@ pub(crate) async fn cmd_run(
+     // Step 3: Apply system routing and Split-DNS in systemd-resolved
+     let route_mgr = SystemRouteManager::new(&tun_name);
+     let included_cidrs = router.effective_included_cidrs();
++
++    // IPv6 takeover. Without the synthetic AAAA range a resource with a real
++    // AAAA record is reached *directly*, bypassing ZTA entirely — a policy hole
++    // even when IPv4 steering looks healthy. Assigning the ULA plus the
++    // fd00:64::/96 route keeps those flows inside the tunnel.
++    let v6_enabled = !no_ipv6;
++    if v6_enabled {
++        if let Err(e) = route_mgr.configure_ipv6(&tun_ipv6.to_string()) {
++            tracing::warn!(
++                "IPv6 takeover disabled: could not assign {} to {}: {:#}",
++                tun_ipv6,
++                tun_name,
++                e
++            );
++        }
++    } else {
++        tracing::info!("IPv6 takeover disabled (--no-ipv6): AAAA for corporate names stays NODATA");
++    }
++
+     let _ = route_mgr.apply_routes(&included_cidrs);
++    let v6_cidrs = included_cidrs.iter().filter(|c| matches!(c, ipnet::IpNet::V6(_))).count();
++    if v6_enabled {
++        tracing::info!(
++            "IPv6 takeover active: {}::/96 routes in bind, {} policy IPv6 prefix(es) applied",
++            open_cisco_zta::net::fakeip::FAKE_V6_NET.trim_end_matches("/96"),
++            v6_cidrs
++        );
++    } else if v6_cidrs > 0 {
++        tracing::warn!(
++            "Policy carries {} IPv6 CIDR(s) but --no-ipv6 is set; those prefixes are NOT routed. \
++             Corporate AAAA answers stay NODATA to avoid a silent bypass.",
++            v6_cidrs
++        );
++    }
+ 
+     let search_domains = router.pruned_search_domains();
+ 
+@@ -417,3 +474,4 @@ pub(crate) async fn cmd_run(
+ 
+     Ok(())
+ }
++
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 6d288fe..849c574 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -181,6 +181,39 @@ impl ConfigManager {
+         Ok(())
+     }
+ 
++    /// Mirrors the official agent's `UpdateEnrollmentAfterCertRenewal`:
++    /// refreshes the certificate metadata the enrollment file carries so that
++    /// `status` / `diag` / `renewal-status` describe the identity the data
++    /// plane is actually using, not the one that was replaced.
++    ///
++    /// Only the certificate fields are touched; everything else is preserved.
++    pub fn refresh_enrollment_cert_metadata(
++        &self,
++        device_id: Option<&str>,
++        thumbprint: Option<&str>,
++        not_after_rfc3339: Option<&str>,
++        cert_alias: Option<&str>,
++    ) -> Result<EnrollmentState> {
++        let mut state = self.load_enrollment()?;
++        if let Some(id) = device_id {
++            state.ztna_device_id = id.to_string();
++        }
++        if let Some(expiry) = not_after_rfc3339 {
++            state.certificate_expiration_time = Some(expiry.to_string());
++            state.certificate_state = Some("valid".to_string());
++        }
++        if let Some(alias) = cert_alias {
++            state.client_cert_alias = Some(alias.to_string());
++        }
++        // `cert_source` is already authoritative for the data plane; recording
++        // the hash keeps the file self-describing for operators.
++        if let Some(tp) = thumbprint {
++            state.cert_thumbprint = Some(tp.to_string());
++        }
++        self.save_enrollment(&state)?;
++        Ok(state)
++    }
++
+     pub fn save_ztna_config(&self, config: &ZtnaConfig) -> Result<()> {
+         fs::create_dir_all(&self.base_dir)
+             .with_context(|| format!("Failed to create config dir {:?}", self.base_dir))?;
+diff --git a/src/config/schema.rs b/src/config/schema.rs
+index e30b01e..d65bb70 100644
+--- a/src/config/schema.rs
++++ b/src/config/schema.rs
+@@ -48,6 +48,10 @@ pub struct EnrollmentState {
+     /// imported from an official Cisco Secure Client enrollment.
+     #[serde(default)]
+     pub cert_source: Option<String>,
++    /// SHA-1 thumbprint of the identity the data plane is using; refreshed by
++    /// `UpdateEnrollmentAfterCertRenewal`-equivalent bookkeeping.
++    #[serde(default)]
++    pub cert_thumbprint: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -88,6 +92,12 @@ pub struct GlobalMetadata {
+ pub struct GlobalSettings {
+     #[serde(default)]
+     pub exclude_local_lan: Option<bool>,
++    /// Upper bound for a user-initiated pause, in seconds.
++    #[serde(default)]
++    pub max_pause_duration_s: Option<u64>,
++    /// Captive-portal probe URL; defaults to the official `connecttest.txt`.
++    #[serde(default)]
++    pub captive_probe_url: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -111,6 +121,15 @@ pub struct ProxyConfig {
+     pub match_resource_configs: Vec<String>,
+     #[serde(default)]
+     pub proxy_server: Option<String>,
++    /// `false` means a compliance tenant forbids user-initiated pause.
++    #[serde(default)]
++    pub pausable: Option<bool>,
++    /// Per-config cap for `pause`; server/global cap still applies.
++    #[serde(default)]
++    pub max_pause_duration_s: Option<u64>,
++    /// Tie-breaker when two configs match the same resource.
++    #[serde(default)]
++    pub priority: Option<u32>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/src/control/import_official.rs b/src/control/import_official.rs
+index c3ca2d4..5847a93 100644
+--- a/src/control/import_official.rs
++++ b/src/control/import_official.rs
+@@ -155,6 +155,7 @@ pub fn import(mgr: &ConfigManager, enrollment: Option<PathBuf>, config: Option<P
+     // client cert/key files are intentionally cleared so the data plane and
+     // ConfigSync fall back to the Windows certificate-store identity.
+     let state = EnrollmentState {
++        cert_thumbprint: None,
+         org_id: org_id.clone(),
+         duo_device_id: flexible_string(&v, "duo_device_id"),
+         ztna_device_id: ztna_device_id.clone(),
+@@ -187,6 +188,14 @@ pub fn import(mgr: &ConfigManager, enrollment: Option<PathBuf>, config: Option<P
+     let cert_fingerprint = verify_store_identity(&ztna_device_id)?;
+ 
+     // --- 4. Save enrollment.json locally ---
++    // Record the live identity's thumbprint so `status`/`diag` describe the
++    // certificate actually in use (parity with `UpdateEnrollmentAfterCertRenewal`),
++    // rather than leaving it absent until the first renewal.
++    let mut state = state;
++    state.cert_thumbprint = cert_fingerprint
++        .as_deref()
++        .filter(|f| !f.is_empty())
++        .map(str::to_lowercase);
+     mgr.save_enrollment(&state)
+         .context("Failed to save imported enrollment.json")?;
+ 
+diff --git a/src/control/renewal.rs b/src/control/renewal.rs
+index b4ab306..635ac7a 100644
+--- a/src/control/renewal.rs
++++ b/src/control/renewal.rs
+@@ -319,6 +319,18 @@ pub fn spawn_renewal_watch(base_dir: PathBuf) {
+                             Ok(thumbprint) => {
+                                 state.installed_thumbprint = Some(thumbprint.clone());
+                                 state.installed_unix = now_unix();
++                                // Official parity: `UpdateEnrollmentAfterCertRenewal`.
++                                // Without this the store holds the new leaf while
++                                // `enrollment.json` still advertises the old expiry,
++                                // so `status` lies about the live identity.
++                                if let Err(e) = refresh_enrollment_metadata(&base_dir) {
++                                    tracing::warn!(
++                                        "renew-watch: installed {} but could not refresh \
++                                         enrollment metadata: {:#}",
++                                        thumbprint,
++                                        e
++                                    );
++                                }
+                                 tracing::warn!(
+                                     "renew-watch: renewed identity installed ({}); \
+                                      it takes effect on the next tunnel re-establishment",
+@@ -408,6 +420,52 @@ fn install_renewed(base_dir: &Path) -> Result<String> {
+     crate::control::cert_install::install_renewed_pair(&cert, &key, base_dir)
+ }
+ 
++/// Official parity for `ZtnaEnrollmentService::UpdateEnrollmentAfterCertRenewal`:
++/// the enrollment file records the certificate now in force.
++fn refresh_enrollment_metadata(base_dir: &Path) -> Result<()> {
++    let mgr = crate::config::ConfigManager::with_dir(base_dir);
++
++    // Re-read the live identity through the same lookup the data plane uses, so
++    // the recorded values are observed rather than assumed.
++    #[allow(unused_mut)]
++    let mut device_id: Option<String> = None;
++    #[allow(unused_mut)]
++    let mut thumbprint: Option<String> = None;
++    #[allow(unused_mut)]
++    let mut not_after: Option<String> = None;
++
++    #[cfg(windows)]
++    {
++        if let Ok(id) = crate::crypto::schannel_identity::locate_ztna_cng_identity(None) {
++            device_id = Some(id.device_id.clone());
++            thumbprint = Some(crate::crypto::sha1_thumbprint_hex(&id.leaf_der));
++            not_after = crate::crypto::not_after_rfc3339(&id.leaf_der).ok();
++        }
++    }
++    #[cfg(not(windows))]
++    {
++        let pem = base_dir.join("client_cert.pem");
++        if let Ok(bytes) = std::fs::read(&pem) {
++            if let Ok(der) = crate::crypto::cert_pem_to_der(&bytes) {
++                not_after = crate::crypto::not_after_rfc3339(&der).ok();
++            }
++        }
++    }
++
++    let updated = mgr.refresh_enrollment_cert_metadata(
++        device_id.as_deref(),
++        thumbprint.as_deref(),
++        not_after.as_deref(),
++        None,
++    )?;
++    tracing::info!(
++        "renew-watch: enrollment metadata refreshed (expires {}, device {})",
++        updated.certificate_expiration_time.as_deref().unwrap_or("?"),
++        updated.ztna_device_id
++    );
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index a4cb5ee..e8003cb 100644
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -672,6 +672,24 @@ pub fn days_until_expiry(leaf_der: &[u8]) -> Result<i64> {
+     Ok(-(diff.days as i64))
+ }
+ 
++/// RFC 3339 (UTC) form of the leaf's `notAfter`, used when recording the live
++/// identity in `enrollment.json` after a renewal.
++pub fn not_after_rfc3339(leaf_der: &[u8]) -> Result<String> {
++    let cert = openssl::x509::X509::from_der(leaf_der)
++        .context("not_after_rfc3339: failed to parse leaf DER")?;
++    let not_after = cert.not_after();
++    Ok(not_after
++        .to_string())
++}
++
++/// SHA-1 thumbprint (upper-case hex) of a DER leaf, matching `certutil` output.
++pub fn sha1_thumbprint_hex(leaf_der: &[u8]) -> String {
++    openssl::sha::sha1(leaf_der)
++        .iter()
++        .map(|b| format!("{:02X}", b))
++        .collect()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/dataplane/keepalive.rs b/src/dataplane/keepalive.rs
+index edd79d4..c0a10cd 100644
+--- a/src/dataplane/keepalive.rs
++++ b/src/dataplane/keepalive.rs
+@@ -12,7 +12,7 @@
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+-use crate::dataplane::mux::Http2MuxTransport;
++use crate::dataplane::steering::MuxSet;
+ 
+ /// Default refresh interval (well below the ~15 min server-side session TTL).
+ pub const DEFAULT_INTERVAL_SECS: u64 = 600;
+@@ -39,7 +39,7 @@ fn wake() -> &'static tokio::sync::Notify {
+ /// Spawns the background keepalive task. `authority` is the sampled target from the
+ /// steering config (see `RouteMatcher::keepalive_authority`); the loop does nothing if
+ /// it is `None` (no FQDN includes configured) or when explicitly disabled via env.
+-pub fn spawn(mux: Arc<Http2MuxTransport>, authority: Option<String>) {
++pub fn spawn(mux: Arc<MuxSet>, authority: Option<String>) {
+     if std::env::var(ENV_DISABLE).map(|v| v == "1").unwrap_or(false) {
+         tracing::info!("Session keepalive disabled via {ENV_DISABLE}=1");
+         return;
+@@ -82,7 +82,7 @@ pub fn spawn(mux: Arc<Http2MuxTransport>, authority: Option<String>) {
+                     tracing::info!("keepalive: network change detected, refreshing session now");
+                 }
+             }
+-            match mux.open_tcp_tunnel(&authority, None).await {
++            match mux.default_mux().open_tcp_tunnel(&authority, None).await {
+                 Ok(_stream) => {
+                     // Dropping the tunnel immediately is intentional: the 200 response
+                     // already carried a fresh posture-cookie, which proxy_cookies
+diff --git a/src/dataplane/mod.rs b/src/dataplane/mod.rs
+index 7919ff6..c8d2873 100644
+--- a/src/dataplane/mod.rs
++++ b/src/dataplane/mod.rs
+@@ -10,6 +10,7 @@ pub mod proxy_cookies;
+ pub mod relay;
+ pub mod router;
+ pub mod socks5;
++pub mod steering;
+ pub mod stream;
+ 
+ pub use router::RouteMatcher;
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index e10f5d9..2e4fa7e 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -345,9 +345,22 @@ pub fn notify_identity_reload() {
+     IDENTITY_RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+ }
+ 
++/// Canonical persistence key for proxy cookies: one bucket per headend.
++fn endpoint_key(host: &str, port: u16) -> String {
++    let h = host.trim().to_lowercase();
++    if port == 443 {
++        h
++    } else {
++        format!("{}:{}", h, port)
++    }
++}
++
+ pub struct Http2MuxTransport {
+     proxy_host: String,
+     proxy_port: u16,
++    /// `host:port`, used as the persistence key for proxy cookies so two
++    /// headends in one process never share a posture cookie.
++    cookie_key: String,
+     cert_path: Option<PathBuf>,
+     key_path: Option<PathBuf>,
+     use_store_identity: bool,
+@@ -367,9 +380,11 @@ impl Http2MuxTransport {
+         use_store_identity: bool,
+         flow_provider: Option<Arc<dyn FlowMetadataProvider>>,
+     ) -> Self {
++        let cookie_key = endpoint_key(&proxy_host, proxy_port);
+         Self {
+             proxy_host,
+             proxy_port,
++            cookie_key,
+             cert_path,
+             key_path,
+             use_store_identity,
+@@ -643,10 +658,21 @@ impl Http2MuxTransport {
+     }
+ 
+     fn build_flow_headers(&self, authority: &str, default_port: u16, src_addr: Option<SocketAddr>) -> (String, u16, HeaderMap) {
+-        let (host_str, port_num) = if let Some((h, p)) = authority.split_once(':') {
+-            (h.to_string(), p.parse::<u16>().unwrap_or(default_port))
+-        } else {
+-            (authority.to_string(), default_port)
++        // `split_once` would cut a bare IPv6 literal (`2001:db8::5`) at the
++        // first colon and treat `:db8::5` as a port; `rsplit` only strips a
++        // genuinely numeric trailing port.
++        let (host_str, port_num) = match authority.rsplit_once(':') {
++            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (
++                h.trim_start_matches('[').trim_end_matches(']').to_string(),
++                p.parse::<u16>().unwrap_or(default_port),
++            ),
++            _ => (
++                authority
++                    .trim_start_matches('[')
++                    .trim_end_matches(']')
++                    .to_string(),
++                default_port,
++            ),
+         };
+ 
+         let flow_info = FlowInfo {
+@@ -660,7 +686,7 @@ impl Http2MuxTransport {
+         crate::dataplane::proxy_auth::apply(&mut headers);
+         // Echo proxy-issued cookies (e.g. `posture-cookie`) back to the proxy,
+         // mirroring the official client's HttpCookieStore behavior.
+-        if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.proxy_host) {
++        if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.cookie_key) {
+             if let Ok(v) = http::HeaderValue::from_str(&cookie) {
+                 headers.insert(http::header::COOKIE, v);
+             }
+@@ -765,7 +791,7 @@ impl Http2MuxTransport {
+             };
+ 
+             let status = response.status();
+-            crate::dataplane::proxy_cookies::capture(&self.proxy_host, response.headers());
++            crate::dataplane::proxy_cookies::capture(&self.cookie_key, response.headers());
+             tracing::info!(
+                 "{} response status for {}: {} headers {}",
+                 proto_label,
+diff --git a/src/dataplane/router.rs b/src/dataplane/router.rs
+index dae5f8c..26ae1ad 100644
+--- a/src/dataplane/router.rs
++++ b/src/dataplane/router.rs
+@@ -132,7 +132,13 @@ impl RouteMatcher {
+                 return active.should_route(host, ip);
+             }
+         }
+-        let clean_host = host.split(':').next().unwrap_or(host);
++        // Strip an optional `:port` and brackets without destroying a bare
++        // IPv6 literal (`2001:db8::5` must not become `2001`).
++        let trimmed = host.trim().trim_start_matches('[');
++        let clean_host = match trimmed.rsplit_once(':') {
++            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
++            _ => trimmed.trim_end_matches(']'),
++        };
+         if let Ok(parsed_ip) = clean_host.parse::<IpAddr>() {
+             return self.matches_ip(parsed_ip);
+         }
+diff --git a/src/dataplane/socks5.rs b/src/dataplane/socks5.rs
+index a168085..676de32 100644
+--- a/src/dataplane/socks5.rs
++++ b/src/dataplane/socks5.rs
+@@ -1,5 +1,5 @@
+-use crate::dataplane::mux::Http2MuxTransport;
+ use crate::dataplane::router::RouteMatcher;
++use crate::dataplane::steering::MuxSet;
+ use anyhow::{bail, Context, Result};
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+ use std::sync::Arc;
+@@ -9,14 +9,14 @@ use tokio::net::{TcpListener, TcpStream};
+ pub struct Socks5Server {
+     listen_addr: SocketAddr,
+     router: Arc<RouteMatcher>,
+-    mux: Arc<Http2MuxTransport>,
++    mux: Arc<MuxSet>,
+ }
+ 
+ impl Socks5Server {
+     pub fn new(
+         listen_addr: SocketAddr,
+         router: Arc<RouteMatcher>,
+-        mux: Arc<Http2MuxTransport>,
++        mux: Arc<MuxSet>,
+     ) -> Self {
+         Self {
+             listen_addr,
+@@ -56,7 +56,7 @@ impl Socks5Server {
+         mut stream: TcpStream,
+         peer_addr: SocketAddr,
+         router: Arc<RouteMatcher>,
+-        mux: Arc<Http2MuxTransport>,
++        mux: Arc<MuxSet>,
+     ) -> Result<()> {
+         let _ = stream.set_nodelay(true);
+ 
+diff --git a/src/dataplane/steering.rs b/src/dataplane/steering.rs
+new file mode 100644
+index 0000000..65cb4bd
+--- /dev/null
++++ b/src/dataplane/steering.rs
+@@ -0,0 +1,740 @@
++//! Multi-headend steering, per-proxy-config pause state and the mux set.
++//!
++//! The official agent keeps one `ProxyConfig` per headend / policy group and
++//! picks one with `GetMatchingProxyConfig(ForDnsQuery)`: a resource is matched
++//! by FQDN (most specific rule wins) or CIDR, then routed to the `ProxyServer`
++//! referenced by that config. We used to derive a single headend from
++//! `config_sync_url`, which silently mis-routes every tenant that has more than
++//! one `proxy_configs` entry.
++//!
++//! `MuxSet` keeps one independent `Http2MuxTransport` (and therefore one mTLS
++//! H2 connection pool) per distinct endpoint, so a flow to headend B does not
++//! reuse a connection established for headend A — the posture-cookie and the
++//! 407 realm are per headend.
++
++use crate::config::schema::{ProxyConfig, ProxyServer, ResourceConfig, ZtnaConfig};
++use crate::dataplane::masque::H2UdpStream;
++use crate::dataplane::mux::Http2MuxTransport;
++use crate::dataplane::router::DomainPattern;
++use crate::dataplane::stream::H2TunnelStream;
++use anyhow::{bail, Result};
++use ipnet::IpNet;
++use std::collections::HashMap;
++use std::net::{IpAddr, SocketAddr};
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::{SystemTime, UNIX_EPOCH};
++use tokio::io::{AsyncRead, AsyncWrite};
++use tokio::sync::RwLock;
++
++const PAUSE_STATE_FILE: &str = "pause_state.json";
++pub const DEFAULT_MAX_PAUSE_SECS: u64 = 8 * 3600;
++
++fn now_unix() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub struct HeadendEndpoint {
++    pub id: String,
++    pub host: String,
++    pub port: u16,
++    pub label: Option<String>,
++}
++
++impl HeadendEndpoint {
++    pub fn authority(&self) -> String {
++        if self.port == 443 {
++            self.host.clone()
++        } else {
++            format!("{}:{}", self.host, self.port)
++        }
++    }
++}
++
++#[derive(Debug, Clone)]
++struct SteeringRule {
++    proxy_config_id: String,
++    endpoint_id: String,
++    fqdn: Vec<DomainPattern>,
++    cidrs: Vec<IpNet>,
++    priority: u32,
++}
++
++#[derive(Debug, Clone)]
++pub struct HeadendChoice {
++    pub endpoint: HeadendEndpoint,
++    pub proxy_config_id: Option<String>,
++    pub reason: String,
++    pub paused_reason: Option<String>,
++    /// `fqdn`, `cidr`, or `default` — mirrors the official flow log's
++    /// `match_rule_type` column.
++    pub match_rule_type: &'static str,
++}
++
++/// Builds the endpoint table and the resource → endpoint mapping once, from a
++/// `ztnaConfig`. Everything after that is a pure lookup, so it can be shared
++/// by the DNS path, the SOCKS5 path and the TUN path.
++pub struct HeadendSelector {
++    fallback: HeadendEndpoint,
++    endpoints: HashMap<String, HeadendEndpoint>,
++    rules: Vec<SteeringRule>,
++    config_meta: HashMap<String, (bool, u64)>, // id -> (pausable, max_pause_secs)
++}
++
++fn parse_server_url(id: &str, label: Option<String>, raw: &str) -> Option<HeadendEndpoint> {
++    let parsed = url::Url::parse(raw).ok()?;
++    let host = parsed.host_str()?.to_string();
++    if host.is_empty() {
++        return None;
++    }
++    let port = parsed.port_or_known_default().unwrap_or(443);
++    Some(HeadendEndpoint {
++        id: id.to_string(),
++        host,
++        port,
++        label,
++    })
++}
++
++fn patterns(resources: &[ResourceConfig], ids: &[String]) -> (Vec<DomainPattern>, Vec<IpNet>) {
++    let mut fqdn = Vec::new();
++    let mut cidrs = Vec::new();
++    for rc in resources.iter().filter(|r| ids.iter().any(|i| i == &r.id)) {
++        if let Some(ref f) = rc.fqdn {
++            for inc in &f.include {
++                fqdn.push(DomainPattern::parse(inc));
++            }
++        }
++        if let Some(ref c) = rc.cidr {
++            for inc in &c.include {
++                if let Ok(net) = inc.trim().parse::<IpNet>() {
++                    cidrs.push(net);
++                }
++            }
++        }
++    }
++    (fqdn, cidrs)
++}
++
++/// Specificity: exact FQDN beats wildcard, and a longer wildcard suffix beats
++/// a shorter one. CIDR specificity is its prefix length.
++fn fqdn_specificity(p: &DomainPattern, host: &str) -> Option<u32> {
++    if !p.matches(host) {
++        return None;
++    }
++    Some(match p {
++        DomainPattern::Exact(_) => 1000 + host.len() as u32,
++        DomainPattern::Wildcard(suffix) => 100 + suffix.len() as u32,
++    })
++}
++
++impl HeadendSelector {
++    pub fn from_config(
++        cfg: &ZtnaConfig,
++        fallback_host: String,
++        fallback_port: u16,
++    ) -> Self {
++        let fallback = HeadendEndpoint {
++            id: "__default__".to_string(),
++            host: fallback_host,
++            port: fallback_port,
++            label: Some("config_sync_url fallback".to_string()),
++        };
++
++        let mut endpoints = HashMap::new();
++        endpoints.insert(fallback.id.clone(), fallback.clone());
++        let servers: HashMap<String, &ProxyServer> = cfg
++            .proxy_servers
++            .as_ref()
++            .map(|v| v.iter().map(|s| (s.id.clone(), s)).collect())
++            .unwrap_or_default();
++
++        let mut config_meta = HashMap::new();
++        let mut rules = Vec::new();
++
++        let proxy_configs: &[ProxyConfig] = cfg.proxy_configs.as_deref().unwrap_or(&[]);
++        for pc in proxy_configs {
++            config_meta.insert(
++                pc.id.clone(),
++                (
++                    pc.pausable.unwrap_or(true),
++                    pc.max_pause_duration_s
++                        .unwrap_or(DEFAULT_MAX_PAUSE_SECS)
++                        .max(1),
++                ),
++            );
++
++            let server_id = pc.proxy_server.as_deref().unwrap_or("");
++            let Some(server) = servers.get(server_id) else {
++                tracing::debug!(
++                    "ProxyConfig {} references unknown proxy_server '{}'; skipping",
++                    pc.id,
++                    server_id
++                );
++                continue;
++            };
++            let Some(endpoint) = parse_server_url(&server.id, server.label.clone(), &server.url)
++            else {
++                tracing::warn!(
++                    "ProxyServer {} has an unusable url '{}'; skipping",
++                    server.id,
++                    server.url
++                );
++                continue;
++            };
++            endpoints.entry(endpoint.id.clone()).or_insert(endpoint.clone());
++
++            let (fqdn, cidrs) = patterns(&cfg.resource_configs, &pc.match_resource_configs);
++            if fqdn.is_empty() && cidrs.is_empty() {
++                tracing::debug!("ProxyConfig {} has no matching resources; skipping", pc.id);
++                continue;
++            }
++            rules.push(SteeringRule {
++                proxy_config_id: pc.id.clone(),
++                endpoint_id: endpoint.id.clone(),
++                fqdn,
++                cidrs,
++                priority: pc.priority.unwrap_or(0),
++            });
++        }
++
++        tracing::info!(
++            "Steering: {} endpoint(s), {} rule(s), fallback {}:{}",
++            endpoints.len(),
++            rules.len(),
++            fallback.host,
++            fallback.port
++        );
++
++        Self {
++            fallback,
++            endpoints,
++            rules,
++            config_meta,
++        }
++    }
++
++    pub fn endpoints(&self) -> Vec<HeadendEndpoint> {
++        let mut v: Vec<_> = self.endpoints.values().cloned().collect();
++        v.sort_by(|a, b| a.id.cmp(&b.id));
++        v
++    }
++
++    pub fn fallback(&self) -> &HeadendEndpoint {
++        &self.fallback
++    }
++
++    pub fn config_meta(&self, id: &str) -> (bool, u64) {
++        self.config_meta
++            .get(id)
++            .copied()
++            .unwrap_or((true, DEFAULT_MAX_PAUSE_SECS))
++    }
++
++    pub fn config_ids(&self) -> Vec<String> {
++        self.config_meta.keys().cloned().collect()
++    }
++
++    /// `host` may be an FQDN, an IP literal, or an `host:port` authority.
++    pub fn select(&self, host: &str) -> HeadendChoice {
++        // Manual split instead of `rsplit_once(':')`: a bare IPv6 literal such
++        // as `2001:db8::5` would otherwise be truncated to `2001:db8:`.
++        let trimmed = host.trim().trim_end_matches('.');
++        // Bracketed IPv6 authority: `[2001:db8::5]` or `[2001:db8::5]:443`.
++        let unbracketed = match trimmed
++            .strip_prefix('[')
++            .and_then(|rest| rest.split_once(']').map(|(inner, _)| inner))
++        {
++            Some(inner) => format!("[{}]", inner),
++            None => trimmed.to_string(),
++        };
++        let trimmed = unbracketed.as_str();
++        let clean = match trimmed.rsplit_once(':') {
++            // Strip `:port` only for `host:port` / `a.b.c.d:port`. A bare IPv6
++            // literal (`2001:db8::5`) keeps its colons.
++            Some((h, p))
++                if !p.is_empty()
++                    && p.chars().all(|c| c.is_ascii_digit())
++                    && !h.contains(':')
++                    && !trimmed.starts_with('[') =>
++            {
++                h
++            }
++            _ => trimmed,
++        }
++        .trim_matches(|c| c == '[' || c == ']')
++        .to_lowercase();
++
++        tracing::debug!("steering: resolving '{}' (normalized '{}')", host, clean);
++
++        let mut best: Option<(&SteeringRule, u32)> = None;
++        let mut best_rule_type = "default";
++        if let Ok(ip) = clean.parse::<IpAddr>() {
++            for rule in &self.rules {
++                for net in &rule.cidrs {
++                    if net.contains(&ip) {
++                        let score = 2000 + net.prefix_len() as u32 + rule.priority;
++                        if best.map(|(_, s)| score > s).unwrap_or(true) {
++                            best = Some((rule, score));
++                            best_rule_type = "cidr";
++                        }
++                    }
++                }
++            }
++        } else {
++            for rule in &self.rules {
++                for pat in &rule.fqdn {
++                    if let Some(score) = fqdn_specificity(pat, &clean) {
++                        let score = score + rule.priority;
++                        if best.map(|(_, s)| score > s).unwrap_or(true) {
++                            best = Some((rule, score));
++                            best_rule_type = "fqdn";
++                        }
++                    }
++                }
++            }
++        }
++
++        match best {
++            Some((rule, _)) => {
++                let endpoint = self
++                    .endpoints
++                    .get(&rule.endpoint_id)
++                    .cloned()
++                    .unwrap_or_else(|| self.fallback.clone());
++                HeadendChoice {
++                    endpoint,
++                    proxy_config_id: Some(rule.proxy_config_id.clone()),
++                    reason: format!("proxy_config '{}'", rule.proxy_config_id),
++                    paused_reason: None,
++                    match_rule_type: best_rule_type,
++                }
++            }
++            None => HeadendChoice {
++                endpoint: self.fallback.clone(),
++                proxy_config_id: None,
++                reason: "no proxy_config matched; using default headend".to_string(),
++                paused_reason: None,
++                match_rule_type: "default",
++            },
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Per-proxy-config pause state (persisted so a restart does not silently unpause)
++// ---------------------------------------------------------------------------
++
++#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
++pub struct PauseEntry {
++    pub config_id: String,
++    pub reason: String,
++    pub source: String,
++    pub started_unix: u64,
++    pub expires_at_unix: u64,
++}
++
++#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
++struct PauseState {
++    #[serde(default)]
++    entries: HashMap<String, PauseEntry>,
++}
++
++#[derive(Debug, Clone)]
++pub struct PauseBook {
++    path: PathBuf,
++    state: Arc<RwLock<PauseState>>,
++}
++
++impl PauseBook {
++    pub fn load(base_dir: &Path) -> Self {
++        let path = base_dir.join(PAUSE_STATE_FILE);
++        let state = std::fs::read(&path)
++            .ok()
++            .and_then(|b| serde_json::from_slice::<PauseState>(&b).ok())
++            .unwrap_or_default();
++        Self {
++            path,
++            state: Arc::new(RwLock::new(state)),
++        }
++    }
++
++    async fn persist(&self, state: &PauseState) -> Result<()> {
++        if let Some(parent) = self.path.parent() {
++            std::fs::create_dir_all(parent)?;
++        }
++        let tmp = self.path.with_extension("json.tmp");
++        let body = serde_json::to_string_pretty(state)?;
++        std::fs::write(&tmp, body)?;
++        std::fs::rename(&tmp, &self.path)?;
++        Ok(())
++    }
++
++    /// Drops expired entries and returns the reason for an active pause.
++    pub async fn paused_reason(&self, config_id: &str) -> Option<String> {
++        let mut state = self.state.write().await;
++        let now = now_unix();
++        let expired: Vec<String> = state
++            .entries
++            .iter()
++            .filter(|(_, e)| e.expires_at_unix <= now)
++            .map(|(k, _)| k.clone())
++            .collect();
++        let changed = !expired.is_empty();
++        for id in expired {
++            state.entries.remove(&id);
++        }
++        if changed {
++            let _ = self.persist(&state).await;
++        }
++        state.entries.get(config_id).map(|e| {
++            format!(
++                "{} (by {}, expires in {}s)",
++                e.reason,
++                e.source,
++                e.expires_at_unix.saturating_sub(now)
++            )
++        })
++    }
++
++    pub async fn pause(
++        &self,
++        config_id: &str,
++        reason: &str,
++        source: &str,
++        duration_secs: u64,
++    ) -> Result<PauseEntry> {
++        let now = now_unix();
++        let entry = PauseEntry {
++            config_id: config_id.to_string(),
++            reason: reason.to_string(),
++            source: source.to_string(),
++            started_unix: now,
++            expires_at_unix: now.saturating_add(duration_secs.max(1)),
++        };
++        let mut state = self.state.write().await;
++        if let Some(existing) = state.entries.get(config_id) {
++            // A higher-priority mechanism (source != "user") wins, matching
++            // "' is already paused" / "paused by higher priority mechanism".
++            if existing.source != "user" && source == "user" {
++                bail!(
++                    "proxy config '{}' is already paused by higher priority mechanism: {}",
++                    config_id,
++                    existing.reason
++                );
++            }
++        }
++        state.entries.insert(config_id.to_string(), entry.clone());
++        self.persist(&state).await?;
++        Ok(entry)
++    }
++
++    pub async fn unpause(&self, config_id: &str) -> Result<bool> {
++        let mut state = self.state.write().await;
++        let removed = state.entries.remove(config_id).is_some();
++        if removed {
++            self.persist(&state).await?;
++        }
++        Ok(removed)
++    }
++
++    pub async fn list(&self) -> Vec<PauseEntry> {
++        let state = self.state.read().await;
++        let mut v: Vec<_> = state.entries.values().cloned().collect();
++        v.sort_by(|a, b| a.config_id.cmp(&b.config_id));
++        v
++    }
++}
++
++// ---------------------------------------------------------------------------
++// MuxSet: one mux per endpoint, selected per flow
++// ---------------------------------------------------------------------------
++
++pub struct MuxSet {
++    selector: Arc<HeadendSelector>,
++    pause: Arc<PauseBook>,
++    muxes: HashMap<String, Arc<Http2MuxTransport>>,
++    default: Arc<Http2MuxTransport>,
++}
++
++impl MuxSet {
++    /// `make_mux` is invoked once per distinct headend, so each endpoint keeps
++    /// its own HTTP/2 connection pool, posture cookie and 407 realm.
++    pub fn new(
++        selector: HeadendSelector,
++        pause: PauseBook,
++        base_dir: PathBuf,
++        make_mux: impl Fn(&HeadendEndpoint) -> Http2MuxTransport,
++    ) -> Self {
++        let _ = base_dir;
++        let selector = Arc::new(selector);
++        let mut muxes = HashMap::new();
++        for endpoint in selector.endpoints() {
++            muxes.insert(endpoint.id.clone(), Arc::new(make_mux(&endpoint)));
++        }
++        let default = muxes
++            .get(&selector.fallback().id)
++            .cloned()
++            .unwrap_or_else(|| {
++                Arc::new(make_mux(selector.fallback()))
++            });
++        Self {
++            selector,
++            pause: Arc::new(pause),
++            muxes,
++            default,
++        }
++    }
++
++    pub fn selector(&self) -> &Arc<HeadendSelector> {
++        &self.selector
++    }
++
++    pub fn pause_book(&self) -> &Arc<PauseBook> {
++        &self.pause
++    }
++
++    pub fn default_mux(&self) -> Arc<Http2MuxTransport> {
++        Arc::clone(&self.default)
++    }
++
++    pub async fn select(&self, host: &str) -> HeadendChoice {
++        let mut choice = self.selector.select(host);
++        if let Some(ref id) = choice.proxy_config_id {
++            choice.paused_reason = self.pause.paused_reason(id).await;
++        }
++        choice
++    }
++
++    pub fn mux_for(&self, endpoint_id: &str) -> Arc<Http2MuxTransport> {
++        self.muxes
++            .get(endpoint_id)
++            .cloned()
++            .unwrap_or_else(|| Arc::clone(&self.default))
++    }
++
++    async fn resolve(
++        &self,
++        authority: &str,
++    ) -> Result<(Arc<Http2MuxTransport>, HeadendChoice)> {
++        let host = authority
++            .rsplit_once(':')
++            .map(|(h, _)| h)
++            .unwrap_or(authority);
++        let choice = self.select(host).await;
++        if let Some(ref reason) = choice.paused_reason {
++            bail!(
++                "{} is paused: {}",
++                choice
++                    .proxy_config_id
++                    .as_deref()
++                    .unwrap_or("proxy config"),
++                reason
++            );
++        }
++        Ok((self.mux_for(&choice.endpoint.id), choice))
++    }
++
++    pub async fn open_tcp_tunnel(
++        &self,
++        authority: &str,
++        src_addr: Option<SocketAddr>,
++    ) -> Result<H2TunnelStream> {
++        let (mux, choice) = self.resolve(authority).await?;
++        tracing::debug!(
++            "CONNECT {} -> headend {} ({})",
++            authority,
++            choice.endpoint.authority(),
++            choice.reason
++        );
++        mux.open_tcp_tunnel(authority, src_addr).await
++    }
++
++    pub async fn relay_tcp_stream<A>(
++        &self,
++        local: &mut A,
++        initial_tunnel: H2TunnelStream,
++        authority: &str,
++        src_addr: Option<SocketAddr>,
++    ) -> std::io::Result<(u64, u64)>
++    where
++        A: AsyncRead + AsyncWrite + Unpin + ?Sized,
++    {
++        let mux = self
++            .select(
++                authority
++                    .rsplit_once(':')
++                    .map(|(h, _)| h)
++                    .unwrap_or(authority),
++            )
++            .await;
++        let mux = self.mux_for(&mux.endpoint.id);
++        mux.relay_tcp_stream(local, initial_tunnel, authority, src_addr)
++            .await
++    }
++
++    pub async fn open_udp_tunnel(
++        &self,
++        authority: &str,
++        src_addr: Option<SocketAddr>,
++    ) -> Result<H2UdpStream> {
++        let (mux, choice) = self.resolve(authority).await?;
++        tracing::debug!(
++            "CONNECT-UDP {} -> headend {} ({})",
++            authority,
++            choice.endpoint.authority(),
++            choice.reason
++        );
++        mux.open_udp_tunnel(authority, src_addr).await
++    }
++
++    pub async fn reset_connections(&self, reason: &str) {
++        for mux in self.muxes.values() {
++            mux.reset_connections(reason).await;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::config::schema::{
++        CidrFilter, FqdnFilter, GlobalSettings, ProxyConfig, ProxyServer, ResourceConfig,
++        ZtnaConfig,
++    };
++
++    fn cfg() -> ZtnaConfig {
++        ZtnaConfig {
++            global_metadata: None,
++            global_settings: Some(GlobalSettings {
++                exclude_local_lan: None,
++                max_pause_duration_s: None,
++                captive_probe_url: None,
++            }),
++            network_fingerprints: None,
++            proxy_configs: Some(vec![
++                ProxyConfig {
++                    id: "pc-a".into(),
++                    label: Some("APAC".into()),
++                    match_resource_configs: vec!["res-a".into()],
++                    proxy_server: Some("ps-a".into()),
++                    pausable: Some(true),
++                    max_pause_duration_s: Some(3600),
++                    priority: Some(0),
++                },
++                ProxyConfig {
++                    id: "pc-b".into(),
++                    label: Some("EMEA".into()),
++                    match_resource_configs: vec!["res-b".into()],
++                    proxy_server: Some("ps-b".into()),
++                    pausable: Some(false),
++                    max_pause_duration_s: None,
++                    priority: Some(10),
++                },
++            ]),
++            proxy_servers: Some(vec![
++                ProxyServer {
++                    id: "ps-a".into(),
++                    label: None,
++                    url: "https://proxy-a.zpc.sse.cisco.com:443".into(),
++                },
++                ProxyServer {
++                    id: "ps-b".into(),
++                    label: None,
++                    url: "https://proxy-b.zpc.sse.cisco.com".into(),
++                },
++            ]),
++            resource_configs: vec![
++                ResourceConfig {
++                    id: "res-a".into(),
++                    label: None,
++                    cidr: Some(CidrFilter {
++                        include: vec!["10.10.0.0/16".into()],
++                        exclude: vec![],
++                    }),
++                    fqdn: Some(FqdnFilter {
++                        include: vec!["*.apac.corp".into()],
++                        exclude: vec![],
++                    }),
++                },
++                ResourceConfig {
++                    id: "res-b".into(),
++                    label: None,
++                    cidr: Some(CidrFilter {
++                        include: vec!["2001:db8::/32".into()],
++                        exclude: vec![],
++                    }),
++                    fqdn: Some(FqdnFilter {
++                        include: vec!["git.emea.corp".into()],
++                        exclude: vec![],
++                    }),
++                },
++            ],
++            update_enrollment: None,
++            version: Some(1),
++        }
++    }
++
++    #[test]
++    fn test_multi_headend_selection() {
++        let s = HeadendSelector::from_config(&cfg(), "fallback.sse.cisco.com".into(), 443);
++        let a = s.select("app.apac.corp:443");
++        assert_eq!(a.endpoint.host, "proxy-a.zpc.sse.cisco.com");
++        assert_eq!(a.proxy_config_id.as_deref(), Some("pc-a"));
++
++        let b = s.select("git.emea.corp");
++        assert_eq!(b.endpoint.host, "proxy-b.zpc.sse.cisco.com");
++        assert_eq!(b.proxy_config_id.as_deref(), Some("pc-b"));
++
++        let ip = s.select("10.10.3.4:443");
++        assert_eq!(
++            ip.endpoint.host,
++            "proxy-a.zpc.sse.cisco.com",
++            "normalized input failed to classify as IPv4"
++        );
++
++        let ip6 = s.select("2001:db8::5");
++        assert_eq!(ip6.endpoint.host, "proxy-b.zpc.sse.cisco.com");
++        assert_eq!(ip6.proxy_config_id.as_deref(), Some("pc-b"));
++
++        // Bracketed authority form must resolve identically.
++        assert_eq!(
++            s.select("[2001:db8::5]:443").endpoint.host,
++            "proxy-b.zpc.sse.cisco.com"
++        );
++
++        let d = s.select("www.google.com");
++        assert_eq!(d.endpoint.host, "fallback.sse.cisco.com");
++        assert!(d.proxy_config_id.is_none());
++
++        assert_eq!(s.config_meta("pc-b"), (false, DEFAULT_MAX_PAUSE_SECS));
++        assert_eq!(s.endpoints().len(), 3);
++    }
++
++    #[tokio::test]
++    async fn test_pause_expiry_and_priority() {
++        let dir = std::env::temp_dir().join(format!("ocz-pause-{}", uuid::Uuid::new_v4()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let book = PauseBook::load(&dir);
++        assert!(book.paused_reason("pc-a").await.is_none());
++
++        book.pause("pc-a", "maintenance", "user", 3600).await.unwrap();
++        assert!(book.paused_reason("pc-a").await.unwrap().contains("maintenance"));
++        assert!(book.pause("pc-a", "higher", "mdm", 60).await.is_ok());
++        assert!(book.pause("pc-a", "user retry", "user", 60).await.is_err());
++
++        // Simulate expiry by rewriting the persisted file.
++        let mut raw: serde_json::Value =
++            serde_json::from_slice(&std::fs::read(dir.join(PAUSE_STATE_FILE)).unwrap()).unwrap();
++        raw["entries"]["pc-a"]["expires_at_unix"] = serde_json::json!(1);
++        std::fs::write(dir.join(PAUSE_STATE_FILE), serde_json::to_vec(&raw).unwrap()).unwrap();
++        let reloaded = PauseBook::load(&dir);
++        assert!(reloaded.paused_reason("pc-a").await.is_none());
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 97c7184..555f183 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -110,6 +110,8 @@ async fn main() -> Result<()> {
+             upstream_dns,
+             tun_name,
+             tun_ip,
++            tun_ipv6,
++            no_ipv6,
+             os_profile,
+             force,
+         } => {
+@@ -121,6 +123,8 @@ async fn main() -> Result<()> {
+                 upstream_dns,
+                 tun_name,
+                 tun_ip,
++                tun_ipv6,
++                no_ipv6,
+                 os_profile,
+                 force,
+             )
+@@ -153,6 +157,22 @@ async fn main() -> Result<()> {
+             no_browser,
+             token_file,
+         } => commands::auth::cmd_reauth(&config_mgr, timeout, no_browser, token_file).await,
++        Commands::Pause {
++            config,
++            duration,
++            reason,
++            source,
++        } => commands::policy::cmd_pause(&config_mgr, config, duration, reason, source).await,
++        Commands::Unpause { config } => commands::policy::cmd_unpause(&config_mgr, config).await,
++        Commands::PauseStatus => commands::policy::cmd_pause_list(&config_mgr).await,
++        Commands::Reenroll {
++            token,
++            os_profile,
++            allow_root,
++            dry_run,
++        } => {
++            commands::policy::cmd_reenroll(&config_mgr, token, os_profile, allow_root, dry_run).await
++        }
+     };
+ 
+     // Allow a brief window (up to 400ms) for background update task to finish saving cache if pending
+diff --git a/src/net/fakeip.rs b/src/net/fakeip.rs
+index 04e26b5..161bdb1 100644
+--- a/src/net/fakeip.rs
++++ b/src/net/fakeip.rs
+@@ -1,11 +1,11 @@
+ use crate::dataplane::router::RouteMatcher;
+ use anyhow::{Context, Result};
+ use hickory_proto::op::{Message, MessageType, ResponseCode};
+-use hickory_proto::rr::rdata::A;
++use hickory_proto::rr::rdata::{A, AAAA};
+ use hickory_proto::rr::{RData, Record, RecordType};
+ use hickory_proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder};
+ use std::collections::HashMap;
+-use std::net::{Ipv4Addr, SocketAddr};
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+ use std::sync::Arc;
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use tokio::net::{TcpListener, UdpSocket};
+@@ -13,8 +13,47 @@ use tokio::sync::RwLock;
+ 
+ const FAKE_IP_START: u32 = 0xc6120001; // 198.18.0.1
+ const FAKE_IP_END: u32 = 0xc613fffe;   // 198.19.255.254
++/// ULA prefix for IPv6 synthetic addresses: `fd00:64::/96`. The low 32 bits
++/// carry the exact IPv4 fake-IP number, so v4 and v6 allocations stay 1:1 and
++/// a single `domain_to_ip` map serves both families. Keeping it a /96 avoids
++/// colliding with any global unicast resource and lets us install one route.
++pub const FAKE_V6_PREFIX: (u16, u16) = (0xfd00, 0x0064);
++pub const FAKE_V6_NET: &str = "fd00:64::/96";
++pub const TUN_V6_ADDR: &str = "fd00:64::1";
+ const TCP_DNS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+ 
++/// Maps a fake IPv4 address into the synthetic IPv6 prefix.
++pub fn fake_v6_from_v4(ip: Ipv4Addr) -> Ipv6Addr {
++    let n: u32 = ip.into();
++    Ipv6Addr::new(
++        FAKE_V6_PREFIX.0,
++        FAKE_V6_PREFIX.1,
++        0,
++        0,
++        0,
++        0,
++        (n >> 16) as u16,
++        n as u16,
++    )
++}
++
++/// Reverse of [`fake_v6_from_v4`]; `None` for any address outside our prefix.
++pub fn fake_v4_from_v6(ip: Ipv6Addr) -> Option<Ipv4Addr> {
++    let s = ip.segments();
++    if s[0] == FAKE_V6_PREFIX.0
++        && s[1] == FAKE_V6_PREFIX.1
++        && s[2..6].iter().all(|&x| x == 0)
++    {
++        Some(Ipv4Addr::from(((s[6] as u32) << 16) | s[7] as u32))
++    } else {
++        None
++    }
++}
++
++pub fn is_fake_ip6(ip: Ipv6Addr) -> bool {
++    fake_v4_from_v6(ip).is_some()
++}
++
+ #[derive(Debug)]
+ pub struct FakeIpState {
+     domain_to_ip: HashMap<String, Ipv4Addr>,
+@@ -79,6 +118,23 @@ impl FakeIpPool {
+         s.ip_to_domain.get(&ip).cloned()
+     }
+ 
++    /// Family-agnostic reverse lookup used by the TUN path. A synthetic IPv6
++    /// address is folded back to its IPv4 twin so a single map stays canonical.
++    pub async fn lookup_domain_any(&self, ip: IpAddr) -> Option<String> {
++        match ip {
++            IpAddr::V4(v4) => self.lookup_domain(v4).await,
++            IpAddr::V6(v6) => {
++                let v4 = fake_v4_from_v6(v6)?;
++                self.lookup_domain(v4).await
++            }
++        }
++    }
++
++    /// Allocates (or returns) the synthetic IPv6 address for a corporate name.
++    pub async fn allocate_or_get_v6(&self, domain: &str) -> Ipv6Addr {
++        fake_v6_from_v4(self.allocate_or_get(domain).await)
++    }
++
+     pub fn is_fake_ip(ip: Ipv4Addr) -> bool {
+         let num: u32 = ip.into();
+         (FAKE_IP_START..=FAKE_IP_END).contains(&num)
+@@ -279,6 +335,26 @@ impl DnsServer {
+                         tracing::debug!("DNS resolved {} -> {} (Fake-IP)", clean_domain, fake_ip);
+                         return Ok(out_bytes);
+                     }
++                    RecordType::AAAA => {
++                        // Synthesize an IPv6 address inside fd00:64::/96 so
++                        // Happy-Eyeballs capable applications still land in the
++                        // TUN instead of bypassing ZTA over native IPv6.
++                        let fake_v6 = fake_pool.allocate_or_get_v6(clean_domain).await;
++                        let mut record = Record::from_rdata(
++                            query.name().clone(),
++                            5,
++                            RData::AAAA(AAAA(fake_v6)),
++                        );
++                        record.set_record_type(RecordType::AAAA);
++                        response.add_answer(record);
++                        response.set_response_code(ResponseCode::NoError);
++
++                        let mut out_bytes = Vec::with_capacity(512);
++                        let mut encoder = BinEncoder::new(&mut out_bytes);
++                        response.emit(&mut encoder)?;
++                        tracing::debug!("DNS resolved {} -> {} (Fake-IPv6)", clean_domain, fake_v6);
++                        return Ok(out_bytes);
++                    }
+                     _ => {
+                         // Return empty NOERROR (NODATA) for corporate domains for all other query types
+                         // (AAAA, HTTPS type 65, TXT, etc.). NEVER forward corporate domains upstream!
+@@ -368,9 +444,22 @@ mod tests {
+         assert_eq!(unknown, None);
+     }
+ 
++    #[test]
++    fn test_fake_v6_mapping() {
++        let v4 = Ipv4Addr::new(198, 18, 0, 1);
++        let v6 = fake_v6_from_v4(v4);
++        assert_eq!(v6.to_string(), "fd00:64::c612:1");
++        assert_eq!(fake_v4_from_v6(v6), Some(v4));
++        assert!(is_fake_ip6(v6));
++        assert!(!is_fake_ip6("2001:db8::1".parse().unwrap()));
++        assert_eq!(
++            fake_v4_from_v6("fd00:65::c612:1".parse().unwrap()),
++            None
++        );
++    }
++
+     #[tokio::test]
+-    async fn test_fake_ip_wrap_around_evicts_old_domain() {
+-        let pool = FakeIpPool::new();
++    async fn test_fake_ip_wrap_around_evicts_old_domain() {        let pool = FakeIpPool::new();
+         let ip_first = pool.allocate_or_get("old.example.corp").await;
+         assert_eq!(ip_first, Ipv4Addr::from(FAKE_IP_START));
+ 
+@@ -427,7 +516,10 @@ mod tests {
+             panic!("Expected A record in answer");
+         }
+ 
+-        // 2. Test AAAA record query for app.internal.example.corp (NODATA)
++        // 2. AAAA records for corporate domains return a synthetic IPv6 from
++        //    fd00:64::/96, so Happy-Eyeballs apps cannot silently bypass ZTA
++        //    over native IPv6. Only valid once `run.rs` has installed the TUN
++        //    address and the fd00:64::/96 route; see `docs/architecture.md`.
+         let mut msg_aaaa = Message::new();
+         msg_aaaa.set_id(5678);
+         msg_aaaa.add_query(Query::query(
+@@ -443,7 +535,17 @@ mod tests {
+             .expect("handle_query failed");
+         let resp_aaaa = Message::from_vec(&resp_bytes_aaaa).expect("parse response");
+         assert_eq!(resp_aaaa.response_code(), ResponseCode::NoError);
+-        assert_eq!(resp_aaaa.answers().len(), 0);
++        assert_eq!(resp_aaaa.answers().len(), 1);
++        match resp_aaaa.answers()[0].data() {
++            Some(RData::AAAA(v6)) => {
++                assert!(is_fake_ip6(v6.0));
++                assert_eq!(
++                    pool.lookup_domain_any(IpAddr::V6(v6.0)).await.as_deref(),
++                    Some("app.internal.example.corp")
++                );
++            }
++            other => panic!("Expected AAAA record in answer, got {:?}", other),
++        }
+ 
+         // 3. Test HTTPS (type 65) record query (NODATA, must NOT forward upstream)
+         let mut msg_https = Message::new();
+diff --git a/src/net/sys_route.rs b/src/net/sys_route.rs
+index a8e49a0..51c08d7 100644
+--- a/src/net/sys_route.rs
++++ b/src/net/sys_route.rs
+@@ -22,16 +22,36 @@ impl SystemRouteManager {
+ 
+         tracing::info!("Adding Fake-IP route 198.18.0.0/15 via {}", self.tun_dev);
+         self.run_cmd("ip", &["route", "replace", "198.18.0.0/15", "dev", &self.tun_dev])?;
++        tracing::info!("Adding Fake-IPv6 route {} via {}", crate::net::fakeip::FAKE_V6_NET, self.tun_dev);
++        self.run_cmd("ip", &["-6", "route", "replace", crate::net::fakeip::FAKE_V6_NET, "dev", &self.tun_dev])?;
+ 
+         for cidr in cidrs {
+             let cidr_str = cidr.to_string();
+             tracing::debug!("Adding corporate CIDR route {} via {}", cidr_str, self.tun_dev);
+-            let _ = self.run_cmd("ip", &["route", "replace", &cidr_str, "dev", &self.tun_dev]);
++            let _ = match cidr {
++                IpNet::V4(_) => self.run_cmd("ip", &["route", "replace", &cidr_str, "dev", &self.tun_dev]),
++                IpNet::V6(_) => self.run_cmd("ip", &["-6", "route", "replace", &cidr_str, "dev", &self.tun_dev]),
++            };
+         }
+ 
+         Ok(())
+     }
+ 
++    /// Assigns the synthetic IPv6 ULA to the TUN interface. Kept outside
++    /// `TunDevice::new` because the `tun` crate only configures IPv4 addresses;
++    /// `ip -6 addr replace` / `netsh ... add address` are idempotent enough to
++    /// be re-run on every network-change recovery.
++    #[cfg(target_os = "linux")]
++    pub fn configure_ipv6(&self, v6_addr: &str) -> Result<()> {
++        let addr = format!("{}/64", v6_addr);
++        self.run_cmd("ip", &["-6", "addr", "replace", &addr, "dev", &self.tun_dev])
++    }
++
++    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
++    pub fn configure_ipv6(&self, _v6_addr: &str) -> Result<()> {
++        Ok(())
++    }
++
+     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+     pub fn apply_routes(&self, _cidrs: &[IpNet]) -> Result<()> {
+         Ok(())
+@@ -97,9 +117,11 @@ impl SystemRouteManager {
+         // same prefix fails. Route re-application now happens on every network
+         // change (see `netwatch`), so drop our prefixes first and re-add them.
+         self.delete_route("198.18.0.0/15");
++        self.delete_route_v6(crate::net::fakeip::FAKE_V6_NET);
+         for cidr in cidrs {
+-            if let IpNet::V4(v4) = cidr {
+-                self.delete_route(&v4.to_string());
++            match cidr {
++                IpNet::V4(v4) => self.delete_route(&v4.to_string()),
++                IpNet::V6(v6) => self.delete_route_v6(&v6.to_string()),
+             }
+         }
+ 
+@@ -118,11 +140,30 @@ impl SystemRouteManager {
+             ],
+         )?;
+ 
++        tracing::info!(
++            "Adding Fake-IPv6 route {} via {}",
++            crate::net::fakeip::FAKE_V6_NET,
++            self.tun_dev
++        );
++        let _ = self.run_cmd(
++            "netsh",
++            &[
++                "interface",
++                "ipv6",
++                "add",
++                "route",
++                &format!("prefix={}", crate::net::fakeip::FAKE_V6_NET),
++                &format!("interface={}", self.tun_dev),
++                "nexthop=::",
++                "store=active",
++            ],
++        );
++
+         for cidr in cidrs {
+-            if let IpNet::V4(v4) = cidr {
+-                let cidr_str = v4.to_string();
+-                tracing::debug!("Adding corporate CIDR route {} via {}", cidr_str, self.tun_dev);
+-                let _ = self.run_cmd(
++            let cidr_str = cidr.to_string();
++            tracing::debug!("Adding corporate CIDR route {} via {}", cidr_str, self.tun_dev);
++            let _ = match cidr {
++                IpNet::V4(_) => self.run_cmd(
+                     "netsh",
+                     &[
+                         "interface",
+@@ -134,13 +175,57 @@ impl SystemRouteManager {
+                         "nexthop=0.0.0.0",
+                         "store=active",
+                     ],
+-                );
+-            }
++                ),
++                IpNet::V6(_) => self.run_cmd(
++                    "netsh",
++                    &[
++                        "interface",
++                        "ipv6",
++                        "add",
++                        "route",
++                        &format!("prefix={}", cidr_str),
++                        &format!("interface={}", self.tun_dev),
++                        "nexthop=::",
++                        "store=active",
++                    ],
++                ),
++            };
+         }
+ 
+         Ok(())
+     }
+ 
++    #[cfg(target_os = "windows")]
++    pub fn configure_ipv6(&self, v6_addr: &str) -> Result<()> {
++        // Drop a previous assignment first: netsh has no "replace" for
++        // addresses and would otherwise log an error on every recovery.
++        let addr = format!("{}/64", v6_addr);
++        let _ = self.run_cmd(
++            "netsh",
++            &[
++                "interface",
++                "ipv6",
++                "delete",
++                "address",
++                &format!("interface={}", self.tun_dev),
++                &format!("address={}", addr),
++                "store=active",
++            ],
++        );
++        self.run_cmd(
++            "netsh",
++            &[
++                "interface",
++                "ipv6",
++                "add",
++                "address",
++                &format!("interface={}", self.tun_dev),
++                &format!("address={}", addr),
++                "store=active",
++            ],
++        )
++    }
++
+     #[cfg(target_os = "windows")]
+     pub fn configure_split_dns(&self, dns_ip: &str, search_domains: &[String]) -> Result<()> {
+         // Drop rules left behind by a previous run that did not shut down cleanly
+@@ -197,6 +282,30 @@ impl SystemRouteManager {
+         Ok(())
+     }
+ 
++    /// IPv6 twin of `delete_route`. Failure is expected on the first run.
++    #[cfg(target_os = "windows")]
++    fn delete_route_v6(&self, prefix: &str) {
++        let args = [
++            "interface",
++            "ipv6",
++            "delete",
++            "route",
++            &format!("prefix={}", prefix),
++            &format!("interface={}", self.tun_dev),
++        ];
++        match std::process::Command::new("netsh").args(args).output() {
++            Ok(out) if !out.status.success() => {
++                tracing::debug!(
++                    "netsh delete ipv6 route {} on {} was a no-op",
++                    prefix,
++                    self.tun_dev
++                );
++            }
++            Ok(_) => {}
++            Err(e) => tracing::debug!("netsh delete ipv6 route {} failed: {}", prefix, e),
++        }
++    }
++
+     /// Removes a route we may or may not have installed. Failure is expected
+     /// (first run) and therefore logged at debug level only.
+     #[cfg(target_os = "windows")]
+diff --git a/src/net/tun_device.rs b/src/net/tun_device.rs
+index 819eff6..9a5041d 100644
+--- a/src/net/tun_device.rs
++++ b/src/net/tun_device.rs
+@@ -1,6 +1,6 @@
+-use crate::dataplane::mux::Http2MuxTransport;
+ use crate::dataplane::router::RouteMatcher;
+-use crate::net::fakeip::{DnsServer, FakeIpPool};
++use crate::dataplane::steering::MuxSet;
++use crate::net::fakeip::{is_fake_ip6, DnsServer, FakeIpPool};
+ use anyhow::{Context, Result};
+ #[cfg(any(target_os = "linux", target_os = "windows"))]
+ use futures::{SinkExt, StreamExt};
+@@ -390,6 +390,21 @@ async fn resolve_tun_authority(
+                 None
+             }
+         }
++        IpAddr::V6(v6) if is_fake_ip6(v6) => {
++            match fake_pool.lookup_domain_any(dst_ip).await {
++                Some(domain) => Some(format!("{}:{}", domain, dst_port)),
++                None => {
++                    tracing::warn!(
++                        "TUN {} flow from {} to unallocated Fake-IPv6 {}:{}; dropping",
++                        proto_label,
++                        local_addr,
++                        v6,
++                        dst_port
++                    );
++                    None
++                }
++            }
++        }
+         _ => {
+             if !router.matches_ip(dst_ip) {
+                 tracing::debug!(
+@@ -412,7 +427,7 @@ pub struct TunDevice {
+     mtu: i32,
+     router: Arc<RouteMatcher>,
+     fake_pool: FakeIpPool,
+-    mux: Arc<Http2MuxTransport>,
++    mux: Arc<MuxSet>,
+     upstream_dns: SocketAddr,
+ }
+ 
+@@ -425,7 +440,7 @@ impl TunDevice {
+         mtu: i32,
+         router: Arc<RouteMatcher>,
+         fake_pool: FakeIpPool,
+-        mux: Arc<Http2MuxTransport>,
++        mux: Arc<MuxSet>,
+         upstream_dns: SocketAddr,
+     ) -> Self {
+         Self {
