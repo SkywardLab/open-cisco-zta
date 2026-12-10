@@ -415,7 +415,8 @@ open-cisco-zta/
 │   │   ├── mod.rs            # ConfigManager (cross-platform path resolution)
 │   │   └── schema.rs         # EnrollmentState, ZtnaConfig, ResourceConfig
 │   ├── control/              # Control plane operations
-│   │   ├── browser.rs        # Automated DevTools SSO token capture
+│   │   ├── browser.rs        # Browser detection/launch and SSO token capture
+│   │   ├── cdp.rs            # Built-in DevTools Protocol WebSocket client
 │   │   ├── enroll.rs         # Bootstrap, device registration, and DHA posture
 │   │   ├── cert_install.rs   # Backup + import a renewed pair into LocalMachine\MY
 │   │   ├── renewal.rs        # Expiry watch, ACME renewal, install, backoff state

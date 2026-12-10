@@ -539,7 +539,9 @@ pub(crate) async fn cmd_enroll(
     println!("You can now run:");
     #[cfg(target_os = "windows")]
     println!("  open-cisco-zta.exe run\n");
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    println!("  open-cisco-zta run --proxy-only\n");
+    #[cfg(all(unix, not(target_os = "macos")))]
     println!("  sudo open-cisco-zta run\n");
 
     Ok(())

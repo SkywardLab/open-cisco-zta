@@ -4,6 +4,9 @@ use std::collections::BTreeSet;
 /// Checks if `enroll` is mistakenly being run with root/sudo privileges.
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn check_enroll_privileges(allow_root: bool) -> Result<()> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = allow_root;
+
     #[cfg(target_os = "linux")]
     {
         let is_root = unsafe { libc::geteuid() == 0 };
@@ -20,6 +23,30 @@ pub fn check_enroll_privileges(allow_root: bool) -> Result<()> {
                    Run without sudo:\n\
                      open-cisco-zta enroll\n\n\
                  If you genuinely intend to enroll as root (e.g. on a headless server), pass `--allow-root`:\n\
+                     sudo open-cisco-zta enroll --allow-root\n"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let is_root = unsafe { libc::geteuid() == 0 };
+        let is_sudo = std::env::var("SUDO_USER").is_ok();
+
+        if (is_root || is_sudo) && !allow_root {
+            bail!(
+                "Running 'open-cisco-zta enroll' as root/sudo is not supported on macOS!\n\n\
+                 The issued mTLS identity is sealed in the *login* Keychain of the user who\n\
+                 runs the enrollment, and the SSO flow needs that user's browser session.\n\
+                 Enrolling as root would place the identity in the root Keychain, where the\n\
+                 client cannot unlock it later.\n\n\
+                 Recommended action:\n\
+                   Run enrollment as your regular user:\n\
+                     open-cisco-zta enroll\n\n\
+                 Then start the proxy without any privileges:\n\
+                     open-cisco-zta run --proxy-only\n\n\
+                 If you really need a root-owned enrollment, pass `--allow-root` and set\n\
+                 ZTA_MACOS_KEYCHAIN=0 so the identity stays in the PEM files instead:\n\
                      sudo open-cisco-zta enroll --allow-root\n"
             );
         }

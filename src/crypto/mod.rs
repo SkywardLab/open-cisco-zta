@@ -4,6 +4,8 @@ pub mod dpop;
 pub mod schannel_identity;
 #[cfg(target_os = "windows")]
 pub mod rustls_cng;
+#[cfg(target_os = "macos")]
+pub mod keychain;
 pub mod server_policy;
 #[cfg(target_os = "windows")]
 pub mod tpm_sign;
@@ -484,22 +486,65 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
     #[cfg(target_os = "windows")]
     load_windows_root_certs(&mut builder);
 
+    // macOS: prefer the identity sealed in the Keychain. Any failure is
+    // non-fatal and falls back to the PEM files written by enrollment.
+    #[cfg(target_os = "macos")]
+    #[allow(unused_assignments)]
+    let mut key_loaded = match crate::crypto::keychain::load() {
+        Ok(Some((cert_pem, key_pem))) => {
+            let result = (|| -> Result<()> {
+                let certs = openssl::x509::X509::stack_from_pem(cert_pem.as_bytes())
+                    .context("Failed to parse Keychain certificate chain")?;
+                if let Some(leaf) = certs.first() {
+                    builder.set_certificate(leaf)?;
+                    for ca in certs.iter().skip(1) {
+                        builder.add_extra_chain_cert(ca.clone())?;
+                    }
+                }
+                let pkey = openssl::pkey::PKey::private_key_from_pem(key_pem.as_bytes())
+                    .context("Failed to parse Keychain private key")?;
+                builder.set_private_key(&pkey)?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => {
+                    tracing::info!("Loaded client identity from macOS Keychain");
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!("Could not use Keychain identity ({:?}); falling back to PEM files", e);
+                    false
+                }
+            }
+        }
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!("Could not read Keychain identity ({:?}); falling back to PEM files", e);
+            false
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    #[allow(unused_mut, unused_assignments)]
+    let mut key_loaded = false;
+
     // Load Client Certificate Chain (Leaf + Intermediate CA)
-    if let Some(ref cert_path) = config.cert_path {
-        if cert_path.exists() {
-            builder
-                .set_certificate_chain_file(cert_path)
-                .with_context(|| {
-                    format!("Failed to load client certificate chain from {:?}", cert_path)
-                })?;
-            tracing::info!("Loaded client certificate chain from {:?}", cert_path);
+    if !key_loaded {
+        if let Some(ref cert_path) = config.cert_path {
+            if cert_path.exists() {
+                builder
+                    .set_certificate_chain_file(cert_path)
+                    .with_context(|| {
+                        format!("Failed to load client certificate chain from {:?}", cert_path)
+                    })?;
+                tracing::info!("Loaded client certificate chain from {:?}", cert_path);
+            }
         }
     }
 
     // Load Client Key
-    // `key_loaded` is only read by the Linux TPM/PKCS#11 fallback below; keep it
-    // cfg-gated so Windows builds have no dead variable.
-    #[cfg(target_os = "linux")]
+    // `key_loaded` is only read by the Linux TPM/PKCS#11 and macOS Keychain
+    // fallbacks below; keep it cfg-gated so Windows has no dead variable.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut key_loaded = false;
     if let Some(ref key_path) = config.key_path {
         if key_path.exists() {
@@ -507,7 +552,7 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
                 .set_private_key_file(key_path, SslFiletype::PEM)
                 .with_context(|| format!("Failed to load client private key from {:?}", key_path))?;
             tracing::info!("Loaded client private key from {:?}", key_path);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 key_loaded = true;
             }

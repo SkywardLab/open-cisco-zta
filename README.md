@@ -2,7 +2,7 @@
 
 **open-cisco-zta** is an open-source, high-performance alternative client for **Cisco Secure Access ZTNA (Zero Trust Network Access)** written in **Rust**. It runs as a standalone userspace binary without requiring proprietary background daemons, kernel extensions, or heavy agents.
 
-It natively supports **Linux** and **Windows**, complete with **OS Posture Spoofing** capabilities. On **macOS**, only unprivileged **SOCKS5h proxy** mode (`--proxy-only`) is available. Building on macOS does not establish that standalone enrollment works with your Cisco Secure Access tenant.
+It natively supports **Linux**, **Windows**, and **macOS**. Linux and Windows add full TUN mode with **OS Posture Spoofing**; macOS runs the unprivileged **SOCKS5h proxy** mode (`--proxy-only`), enrolls through the native browser SSO flow, keeps the issued mTLS identity in the login **Keychain**, and reports a genuine macOS posture profile. Whether a macOS device is admitted still depends on your tenant's posture policy.
 
 ---
 
@@ -93,7 +93,7 @@ sudo pacman -S --needed base-devel pkgconf openssl
 - Windows 10 / Windows 11 (64-bit).
 - For TUN mode: Administrator rights and [`wintun.dll`](https://www.wintun.net/) (amd64) placed next to `open-cisco-zta.exe`. Not needed for `--proxy-only`.
 - Microsoft Edge, Google Chrome, or Brave for browser SSO token capture.
-- Python 3 with `websockets` (`pip install websockets`) for automated SSO cookie capture (optional; manual token entry is always available).
+- No Python runtime is needed: the SSO cookie is captured by the client's built-in DevTools (CDP) WebSocket implementation. If a Python 3 with `websockets` happens to be installed it is used only as an extra fallback.
 
 ---
 
@@ -204,7 +204,7 @@ All packages and checksums will be placed in the `dist/` folder. For release tag
 Enroll your machine with your organization's Cisco Secure Access tenant:
 
 ```bash
-# On Linux (run as your regular user, not sudo):
+# On Linux or macOS (run as your regular user, not sudo):
 open-cisco-zta enroll
 
 # On Windows:
@@ -216,8 +216,8 @@ open-cisco-zta.exe enroll
 > Browser-based SSO authentication opens your desktop browser (Edge, Chrome, Brave) to capture the login cookie. Running under `sudo` will cause browser launch failures (sandbox/display permissions) and leave configuration files owned by root.
 > *(If you need to enroll as root on a headless server, use `sudo open-cisco-zta enroll --allow-root`)*.
 
-#### OS Profile & Posture Spoofing (`--os-profile`)
-If your organization requires a Linux machine or enforces specific OS posture rules, you can spoof your client OS profile:
+#### OS Profile & Posture (`--os-profile`)
+If your organization requires a specific client OS or enforces OS posture rules, select the profile that matches the device you are enrolling:
 
 ```bash
 # Spoof as an authorized Linux client (Ubuntu 22.04 LTS, linux-x86_64):
@@ -225,7 +225,15 @@ open-cisco-zta enroll --os-profile linux
 
 # Or explicitly as Windows:
 open-cisco-zta enroll --os-profile windows
+
+# Native macOS posture (also the `auto` default when enrolled on macOS):
+open-cisco-zta enroll --os-profile macos
 ```
+
+On macOS the issued mTLS identity is additionally sealed into your login Keychain
+(`open-cisco-zta` items) and `run` prefers it over the PEM files. Set
+`ZTA_MACOS_KEYCHAIN=0` to disable this, or `ZTA_MACOS_KEYCHAIN_LABEL` to keep
+multiple enrollments separate.
 
 *(If you already have an SSO JWT token, pass it directly: `open-cisco-zta enroll --token <jwt>`)*.
 
