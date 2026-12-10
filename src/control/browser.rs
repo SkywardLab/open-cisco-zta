@@ -63,6 +63,13 @@ impl AutoCookieCapture {
                 candidates.push(format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf86));
                 candidates.push(format!(r"{}\Google\Chrome\Application\chrome.exe", pf86));
             }
+            // `ProgramFiles(x86)` is not always well-formed: on this host it is
+            // literally `C:\Program Files(x86)` (no space before the paren),
+            // which silently misses every 32-bit install. Add the canonical
+            // spelling as a fallback so a mangled environment variable cannot
+            // hide an installed browser.
+            candidates.push(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string());
+            candidates.push(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string());
             if let Ok(pf) = std::env::var("ProgramFiles") {
                 candidates.push(format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf));
                 candidates.push(format!(r"{}\Google\Chrome\Application\chrome.exe", pf));

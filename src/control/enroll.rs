@@ -1256,6 +1256,24 @@ impl EnrollmentService {
             let renewal_jwt = Self::build_renewal_jwt(&token, x5c, key_container)
                 .context("Failed to build renewal JWT")?;
             println!("  renewal JWT: {}...", renewal_jwt.chars().take(60).collect::<String>());
+            // Opt-in full dump: the truncation above hides the header, and the
+            // header is exactly what has to be compared against the official
+            // agent's generateRenewalJwt output when a challenge is refused.
+            if std::env::var("ZTA_DUMP_RENEWAL_JWT").ok().as_deref() == Some("1") {
+                let parts: Vec<&str> = renewal_jwt.split('.').collect();
+                for (label, idx) in [("header", 0usize), ("payload", 1)] {
+                    if let Some(seg) = parts.get(idx) {
+                        if let Ok(raw) =
+                            base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(seg)
+                        {
+                            println!("  renewal JWT {label}: {}", String::from_utf8_lossy(&raw));
+                        }
+                    }
+                }
+                if let Some(sig) = parts.get(2) {
+                    println!("  renewal JWT signature: {} chars", sig.len());
+                }
+            }
 
             acme.respond_challenge_renewal(&chall.url, &dir.new_nonce, &renewal_jwt, dpop)
                 .await
@@ -1322,7 +1340,15 @@ fn resolve_computer_key() -> Result<(Vec<u8>, Vec<u8>)> {    const DUO_KEYS_DIR:
     for entry in fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))? {
         let entry = entry?;
         if let Some(name) = entry.file_name().to_str() {
-            if name.starts_with("privatekey-") {
+            // `privatekey-zo-selftest-*` is the local TPM self-test key written
+            // by `tpm-create-key`. It is not registered with Duo, so signing a
+            // registration or posture payload with it always fails with
+            // `400001 INVALID_BASE64_PAYLOAD`. It also cannot be relied on to
+            // sort after the real keys, which is how it got picked here: the
+            // selection below takes the oldest blob, and the self-test blob can
+            // carry an older timestamp. Exclude it explicitly rather than
+            // trusting the ordering.
+            if name.starts_with("privatekey-") && !name.contains("selftest") {
                 let mtime = entry
                     .metadata()
                     .and_then(|m| m.modified())
