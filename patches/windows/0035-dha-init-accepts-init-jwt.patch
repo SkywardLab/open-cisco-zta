@@ -1,0 +1,243 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4db610f..2633dcd 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -137,3 +137,8 @@ required-features = ["probes"]
+ name = "tpm_probe"
+ path = "probes/tpm_probe.rs"
+ required-features = ["probes"]
++
++[[test]]
++name = "jkt_probe"
++path = "probes/jkt_probe.rs"
++required-features = ["probes"]
+diff --git a/probes/jkt_probe.rs b/probes/jkt_probe.rs
+new file mode 100644
+index 0000000..e759919
+--- /dev/null
++++ b/probes/jkt_probe.rs
+@@ -0,0 +1,76 @@
++//! Manual probe: check that the persisted enrollment keypairs match the
++//! key hashes recorded in the init JWT.
++//!
++//! `dha-register` fails with `INVALID_BASE64_PAYLOAD: Payload does not match
++//! signature` when the key that signs the payload is not the one the server
++//! bound to the enrollment. The server identifies keys by RFC 7638 thumbprint
++//! (`jkt`), so comparing the local `jkt()` values against the `*_pub_key_hash`
++//! claims says directly whether the right key is being used.
++//!
++//! Gated behind the `probes` feature:
++//!   cargo test --features probes,vendored-openssl --test jkt_probe -- --nocapture
++use open_cisco_zta::crypto::dpop::DpopSigner;
++
++/// Read `init_jwt.txt` and return the two key-hash claims plus a few others.
++fn init_jwt_claims(dir: &std::path::Path) -> Option<serde_json::Value> {
++    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++    use base64::Engine as _;
++
++    let jwt = std::fs::read_to_string(dir.join("init_jwt.txt")).ok()?;
++    let jwt = jwt.trim().trim_matches('"');
++    let payload = jwt.split('.').nth(1)?;
++    let raw = URL_SAFE_NO_PAD.decode(payload).ok()?;
++    serde_json::from_slice(&raw).ok()
++}
++
++#[test]
++fn probe_key_hashes_match_init_jwt() {
++    let dir = std::env::var("ZTA_CONFIG_DIR")
++        .map(std::path::PathBuf::from)
++        .unwrap_or_else(|_| {
++            let appdata = std::env::var("APPDATA").unwrap_or_else(|_| r"C:\Users\Public".to_string());
++            std::path::PathBuf::from(appdata).join("open-cisco-zta")
++        });
++    println!("config dir: {}", dir.display());
++
++    let claims = init_jwt_claims(&dir).expect("cannot read/parse init_jwt.txt");
++    let enroll_hash = claims["enroll_pub_key_hash"].as_str().unwrap_or("");
++    let dha_hash = claims["dha_pub_key_hash"].as_str().unwrap_or("");
++    println!("init jwt enroll_pub_key_hash: {enroll_hash}");
++    println!("init jwt dha_pub_key_hash   : {dha_hash}");
++    println!(
++        "init jwt duo_enrollment_token: {}",
++        claims["duo_enrollment_token"].as_str().unwrap_or("<none>")
++    );
++
++    let mut problems = Vec::new();
++    for (file, want, label) in [
++        ("dpop_key.pem", enroll_hash, "enroll"),
++        ("dha_dpop_key.pem", dha_hash, "dha"),
++    ] {
++        let pem = std::fs::read_to_string(dir.join(file))
++            .unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
++        let signer = DpopSigner::from_pem(&pem).unwrap_or_else(|e| panic!("bad {file}: {e}"));
++        let got = signer.jkt();
++        let ok = !want.is_empty() && got == want;
++        println!(
++            "{file:18} jkt {got} {} ({label})",
++            if ok {
++                "MATCHES"
++            } else if want.is_empty() {
++                "no claim to compare"
++            } else {
++                "DOES NOT MATCH"
++            }
++        );
++        if !want.is_empty() && !ok {
++            problems.push(format!("{file}: jkt {got} != {label}_pub_key_hash {want}"));
++        }
++    }
++
++    assert!(
++        problems.is_empty(),
++        "key/hash mismatch:\n  {}",
++        problems.join("\n  ")
++    );
++}
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index a12355f..f2667bc 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -577,8 +577,8 @@ pub(crate) async fn cmd_dha_init(mgr: &ConfigManager, pubkey: Option<&std::path:
+ 
+     let dha_reg_url = "https://enroll.ztna.sse.cisco.com/dhaEnrollInit";
+     let svc = EnrollmentService::new();
+-    let (dha_jwt, dha_claims, dha_dpop) = svc
+-        .register_dha_with_pubkey(
++    let (dha_jwt, dha_claims, dha_dpop, jwt_type) = svc
++        .register_dha_init_token(
+             dha_reg_url,
+             &sso_jwt,
+             &dr_jwt,
+@@ -597,8 +597,35 @@ pub(crate) async fn cmd_dha_init(mgr: &ConfigManager, pubkey: Option<&std::path:
+ 
+     let init_jwt_path = dir.join("init_jwt.txt");
+     fs::write(&init_jwt_path, &dha_jwt)?;
+-    println!("  dhaEnrollInit OK (ZTNA Device ID: {})",
+-        dha_claims.ztna_device_id.as_deref().unwrap_or("?"));
++    println!(
++        "  dhaEnrollInit OK (ZTNA Device ID: {})",
++        dha_claims.ztna_device_id.as_deref().unwrap_or("?")
++    );
++    println!(
++        "  JWT type            : {}",
++        if jwt_type.is_empty() { "<none>" } else { &jwt_type }
++    );
++    if jwt_type.eq_ignore_ascii_case("dha-enroll-init-jwt") {
++        // The init JWT is legitimate and carries duo_enrollment_token (txid),
++        // which is exactly what `dha-register` needs.
++        println!("  [i] Server returned an INIT jwt, not a done jwt.");
++        println!("      That is expected for the staged flow: it still carries the");
++        println!("      duo_enrollment_token (txid). Continue with `dha-register`.");
++    }
++    // duo_enrollment_token is a top-level claim, not an entry in `identifiers`.
++    {
++        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++        use base64::Engine as _;
++        if let Some(payload) = dha_jwt.split('.').nth(1) {
++            if let Ok(raw) = URL_SAFE_NO_PAD.decode(payload) {
++                if let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&raw) {
++                    if let Some(txid) = claims["duo_enrollment_token"].as_str() {
++                        println!("  duo_enrollment_token: {txid}");
++                    }
++                }
++            }
++        }
++    }
+     println!("  Init JWT saved to {:?}", init_jwt_path);
+     Ok(())
+ }
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index be362f5..51ce67c 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -423,6 +423,90 @@ impl EnrollmentService {
+         Ok(result)
+     }
+ 
++    /// `dhaEnrollInit` counterpart that returns the JWT *and* the server's
++    /// `SSE-Enroll-JWT-Type` marker instead of rejecting an `init` reply.
++    ///
++    /// The full `enroll` flow wants a done JWT and must not silently continue
++    /// on an init response, which is what [`register_dha_with_pubkey`] enforces.
++    /// The staged `dha-init` command is the opposite: its whole job is to
++    /// capture whatever `dhaEnrollInit` hands back — including the init JWT,
++    /// which carries the `duo_enrollment_token` (txid) needed by
++    /// `dha-register` — so the caller can decide what to do with it.
++    pub async fn register_dha_init_token(
++        &self,
++        dha_reg_url: &str,
++        sso_jwt: &str,
++        dr_jwt: &str,
++        dpop: &DpopSigner,
++        os_profile: crate::plugins::OsProfile,
++        dha_enroll_pubkey_override: Option<&str>,
++    ) -> Result<(String, SsoClaims, DpopSigner, String)> {
++        let dha_dpop = DpopSigner::new_random();
++        let dha_enroll_pubkey = match dha_enroll_pubkey_override {
++            Some(pem) => pem.to_string(),
++            None => dha_dpop.public_key_pem()?,
++        };
++        let acidex = crate::plugins::acidex::AcidexPayload::with_profile(os_profile).acidex;
++
++        let body_json = serde_json::json!({
++            "acidex": acidex,
++            "dha_enroll_pubkey": dha_enroll_pubkey,
++        });
++        let body_bytes = serde_json::to_vec(&body_json)?;
++
++        let dpop_proof =
++            dpop.generate_dha_proof("POST", dha_reg_url, sso_jwt, dr_jwt, &body_bytes)?;
++        let auth_header = format!("DPOP {}, DPOP {}", sso_jwt, dr_jwt);
++
++        let client = reqwest::Client::builder()
++            .timeout(std::time::Duration::from_secs(20))
++            .build()?;
++
++        let request_id = uuid::Uuid::new_v4();
++        let resp = client
++            .post(dha_reg_url)
++            .header(AUTHORIZATION, &auth_header)
++            .header("Dpop", &dpop_proof)
++            .header(CONTENT_TYPE, "application/json")
++            .header("x-request-id", request_id.to_string())
++            .body(body_bytes)
++            .send()
++            .await
++            .map_err(reqwest::Error::without_url)
++            .with_context(|| {
++                format!("DHA registration request failed (x-request-id: {request_id})")
++            })?;
++
++        let status = resp.status();
++        let jwt_type = resp
++            .headers()
++            .get("SSE-Enroll-JWT-Type")
++            .and_then(|v| v.to_str().ok())
++            .unwrap_or("")
++            .to_string();
++        let text = resp.text().await.map_err(reqwest::Error::without_url).with_context(|| {
++            format!(
++                "Could not read DHA registration response (HTTP {}, x-request-id: {request_id})",
++                status.as_u16()
++            )
++        })?;
++
++        if !status.is_success() {
++            bail!(
++                "DHA registration rejected (HTTP {}, x-request-id: {request_id})",
++                status.as_u16()
++            );
++        }
++
++        let (dha_jwt, dha_claims) = Self::parse_dha_token(&text).map_err(|_| {
++            anyhow::anyhow!(
++                "Invalid DHA enrollment token response (HTTP {}, x-request-id: {request_id})",
++                status.as_u16()
++            )
++        })?;
++        Ok((dha_jwt, dha_claims, dha_dpop, jwt_type))
++    }
++
+     fn process_dha_response(
+         status: reqwest::StatusCode,
+         request_id: uuid::Uuid,

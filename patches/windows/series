@@ -32,3 +32,4 @@
 0032-probes-out-of-suite.patch
 0033-mux-test-teardown-noise.patch
 0034-probes-runnable.patch
+0035-dha-init-accepts-init-jwt.patch
