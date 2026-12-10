@@ -94,6 +94,12 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "proxy-authenticate",
     "www-authenticate",
     "dpop",
+    // The 407 challenge points at `authorizeurl=…&upn=<user>@<org>` and the
+    // token exchange is scoped to `x-zta-enrollment-id` (the org / device
+    // record). Neither is a credential, but both name the tenant and the
+    // signed-in user, so they are redacted like one.
+    "x-zta-enrollment-id",
+    "x-zta-device-id",
 ];
 
 /// Returns true for credential-bearing headers. Shared by the HTTP/2 proxy
@@ -158,6 +164,49 @@ pub(crate) fn redact_secrets(input: &str) -> String {
         }
     }
     out
+}
+
+/// Mask the signed-in user in a URL or free-text hint.
+///
+/// The `407` `proxy-authenticate` challenge is not on the sensitive-header
+/// list, so its value reaches the log through `redact_secrets`, which only
+/// knows how to mask JWTs and bearer tokens. The challenge nevertheless
+/// carries `upn=li.shaojia%40iwhalecloud.com` — a real person's account name,
+/// which has no business in a log line, a support bundle, or a bug report.
+/// Keep the domain (that identifies the tenant) and mask the local part.
+pub(crate) fn redact_user_in_text(input: &str) -> String {
+    const NEEDLE: &str = "upn=";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(NEEDLE) {
+        let start = pos + NEEDLE.len();
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after
+            .find(|c: char| c == '&' || c == ' ' || c == ',' || c == '"' || c == ';')
+            .unwrap_or(after.len());
+        let raw = &after[..end];
+        out.push_str(&mask_upn(raw));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `li.shaojia%40iwhalecloud.com` -> `***%40iwhalecloud.com`.
+fn mask_upn(raw: &str) -> String {
+    let (local, domain) = match raw.split_once("%40").or_else(|| raw.split_once('@')) {
+        Some(parts) => parts,
+        // No domain at all: the whole token is identifying, drop it.
+        None => return "***".to_string(),
+    };
+    if local.is_empty() && domain.is_empty() {
+        return "***".to_string();
+    }
+    // Preserve the separator the original used, so an encoded URL stays
+    // encoded (the masked form must still be a valid query value).
+    let sep = if raw.contains("%40") { "%40" } else { "@" };
+    format!("***{sep}{domain}")
 }
 
 /// Format headers for logs without leaking credentials or session cookies.
@@ -920,10 +969,21 @@ impl Http2MuxTransport {
     ) -> Result<H2TunnelStream> {
         tracing::info!("Sending HTTP/2 CONNECT to authority {}", authority);
 
+        let first_attempt = std::sync::atomic::AtomicBool::new(true);
         self.open_h2_stream(authority, "CONNECT", || {
             // Rebuild headers per attempt so a replay after `407` carries the
             // freshly refreshed `Proxy-Authorization` token.
-            let (_, _, headers) = self.build_flow_headers(authority, 443, src_addr);
+            let (_, _, mut headers) = self.build_flow_headers(authority, 443, src_addr);
+            if !first_attempt.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                headers.insert(
+                    "x-ztna-retry",
+                    http::header::HeaderValue::from_static("1"),
+                );
+                tracing::info!(
+                    "replaying CONNECT for {} with x-ztna-retry: 1",
+                    authority
+                );
+            }
             let mut req = Request::builder().method(Method::CONNECT).uri(authority);
             for (k, v) in headers.iter() {
                 req = req.header(k, v);
@@ -996,6 +1056,37 @@ impl Http2MuxTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 407 hint must not carry a real account name into the log.
+    #[test]
+    fn redact_user_in_text_masks_the_upn_but_keeps_the_tenant() {
+        let url = "https://login.ztna.sse.cisco.com/oauth2/v1/authorize?org_id=8431660&upn=li.shaojia%40iwhalecloud.com&response_type=code";
+        let out = redact_user_in_text(url);
+        assert!(!out.contains("li.shaojia"), "local part leaked: {out}");
+        assert!(out.contains("***%40iwhalecloud.com"), "domain must survive: {out}");
+        assert!(out.contains("org_id=8431660"), "non-identity params must survive: {out}");
+        assert!(!out.contains("@"), "the masked form must not look like a literal address: {out}");
+    }
+
+    #[test]
+    fn redact_user_in_text_handles_plain_and_bare_forms() {
+        assert_eq!(
+            redact_user_in_text("upn=alice@example.com&x=1"),
+            "upn=***@example.com&x=1"
+        );
+        // A upn with no domain has no safe remainder.
+        assert_eq!(redact_user_in_text("upn=alice,realm=x"), "upn=***,realm=x");
+        // Nothing to redact: the text must come back byte-identical.
+        assert_eq!(redact_user_in_text("no identity here"), "no identity here");
+    }
+
+    #[test]
+    fn tenant_headers_are_treated_as_sensitive() {
+        assert!(is_sensitive_header("x-zta-enrollment-id"));
+        assert!(is_sensitive_header("X-ZTA-Enrollment-Id"));
+        assert!(is_sensitive_header("x-zta-device-id"));
+        assert!(!is_sensitive_header("x-request-id"));
+    }
 
     #[tokio::test]
     async fn test_cached_h2_client_detects_sleep_and_aborts_stuck_connect() {

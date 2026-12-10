@@ -145,8 +145,34 @@ pub fn reauth_url_from_challenge(challenge: &str) -> Option<String> {
 }
 
 fn urlencode(s: &str) -> String {
+    urlencode_bytes(s.as_bytes())
+}
+
+/// Percent-encode raw bytes with no context-specific exemption.
+///
+/// `application/x-www-form-urlencoded` (HTML "URL-encoded form data") is not
+/// RFC 3986: a space becomes `+`, and `+` *must* be escaped as `%2B`. Using
+/// this for a token request body sends `}` unescaped, which some endpoints
+/// (Cisco's `client.ztna.sse.cisco.com/oauth2/v1/token`) answer with an
+/// immediate `400` — which the proxy then surfaces to the data plane as a
+/// bare `407`, i.e. as "your SSO token expired". `reauth` itself exchanges
+/// its code with the form-safe encoder below, so this path is only reachable
+/// by a caller that builds the body by hand.
+fn urlencode_form(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn urlencode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
             _ => out.push_str(&format!("%{:02X}", b)),
@@ -192,8 +218,8 @@ pub async fn exchange_auth_code(
 
     let body = format!(
         "grant_type=authorization_code&code={}&client_id=ztna&redirect_uri={}",
-        urlencode(code),
-        urlencode(redirect_uri)
+        urlencode_form(code),
+        urlencode_form(redirect_uri)
     );
     // TEMP DEBUG HOOKS (removed once the working combination is found):
     //   ZTA_TOKEX_MODE=h1|h2       transport (default h1)
@@ -346,12 +372,12 @@ pub(crate) fn grant_body(
     code: Option<&str>,
     redirect_uri: Option<&str>,
 ) -> String {
-    let mut body = format!("grant_type={}&client_id=ztna", urlencode(grant_type));
+    let mut body = format!("grant_type={}&client_id=ztna", urlencode_form(grant_type));
     if let Some(c) = code {
-        body.push_str(&format!("&code={}", urlencode(c)));
+        body.push_str(&format!("&code={}", urlencode_form(c)));
     }
     if let Some(r) = redirect_uri {
-        body.push_str(&format!("&redirect_uri={}", urlencode(r)));
+        body.push_str(&format!("&redirect_uri={}", urlencode_form(r)));
     }
     body
 }
@@ -514,11 +540,16 @@ pub fn handle_challenge(headers: &HeaderMap) {
         }
     }
     // Persist the raw challenge too: it carries `tokenurl` and `callbackurl`
-    // needed for the authorization_code exchange.
+    // needed for the authorization_code exchange. Only the identity claim is
+    // masked — a plaintext account name on disk outlives the session it was
+    // written for, and nothing downstream needs the local part: the browser
+    // leg re-derives `upn` from whoever actually signs in.
     if let Some(dir) = BASE_DIR.get() {
-        let _ = std::fs::write(dir.join(CHALLENGE_FILE), &challenge);
+        let persisted = crate::dataplane::mux::redact_user_in_text(&challenge);
+        let _ = std::fs::write(dir.join(CHALLENGE_FILE), &persisted);
     }
     let Some(url) = reauth_url_from_challenge(&challenge) else { return };
+    let url = crate::dataplane::mux::redact_user_in_text(&url);
     if let Some(dir) = BASE_DIR.get() {
         let _ = std::fs::write(dir.join(REAUTH_URL_FILE), &url);
     }
@@ -580,8 +611,26 @@ mod tests {
         // authorization_code adds the code and the original callback.
         assert_eq!(
             grant_body("authorization_code", Some("a b+c"), Some("https://x/cb")),
-            "grant_type=authorization_code&client_id=ztna&code=a%20b%2Bc&redirect_uri=https%3A%2F%2Fx%2Fcb"
+            "grant_type=authorization_code&client_id=ztna&code=a+b%2Bc&redirect_uri=https%3A%2F%2Fx%2Fcb"
         );
+    }
+
+    /// A token request body is `application/x-www-form-urlencoded`, not
+    /// generic percent-encoding: a literal `+` in a value must become `%2B`,
+    /// otherwise the endpoint decodes it back into a space. And a `}` must
+    /// never survive raw. Both mistakes turn into a `400` at the token
+    /// endpoint, which the proxy then reports upstream as a `407`.
+    #[test]
+    fn grant_body_never_leaks_form_metacharacters() {
+        let body = grant_body("authorization_code", Some("ab+cd/ef=="), Some("https://h/cb"));
+        assert!(body.contains("code=ab%2Bcd%2Fef%3D%3D"), "raw value leaked: {body}");
+        assert!(!body.contains('+') || body.contains("code=ab%2B"), "unencoded '+' in a value: {body}");
+        // A space and a plus must stay distinguishable after decoding.
+        let spaced = grant_body("authorization_code", Some("a b"), Some("https://h/cb"));
+        assert!(spaced.contains("code=a+b"), "space must encode as '+': {spaced}");
+        let plus = grant_body("authorization_code", Some("a+b"), Some("https://h/cb"));
+        assert!(plus.contains("code=a%2Bb"), "plus must encode as %2B: {plus}");
+        assert_ne!(spaced, plus, "'a b' and 'a+b' must not normalize to the same body");
     }
 
     #[test]
