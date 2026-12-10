@@ -53,7 +53,7 @@ impl NetEvent {
 /// Live registrations plus the channel keep-alive. Drop it to stop watching.
 pub struct WatchGuard {
     _tx: tokio::sync::mpsc::UnboundedSender<NetEvent>,
-    _clock: tokio::task::JoinHandle<()>,
+    clock: tokio::task::JoinHandle<()>,
     #[cfg(target_os = "windows")]
     _win: Option<win::WinWatch>,
     #[cfg(target_os = "linux")]
@@ -62,6 +62,7 @@ pub struct WatchGuard {
 
 impl Drop for WatchGuard {
     fn drop(&mut self) {
+        self.clock.abort();
         #[cfg(target_os = "linux")]
         if let Some(mut child) = self.link.take() {
             let _ = child.start_kill();
@@ -87,7 +88,7 @@ where
 
     Ok(WatchGuard {
         _tx: tx,
-        _clock: clock,
+        clock,
         #[cfg(target_os = "windows")]
         _win: win,
         #[cfg(target_os = "linux")]
