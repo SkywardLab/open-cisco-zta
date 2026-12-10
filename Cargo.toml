@@ -118,3 +118,22 @@ foreign-types = "0.3"
 [features]
 default = []
 vendored-openssl = ["openssl/vendored"]
+# Gates the manual probes under `probes/`. They read Cisco Duo key blobs from
+# `C:\ProgramData\Duo\Keys` and POST signed posture payloads at the real SSE
+# endpoint, so they only make sense on a live enrolled machine and must not run
+# as part of a plain `cargo test`.
+probes = []
+
+# `probes/` holds manual diagnostics, not the test suite. They sit outside
+# `tests/` and are gated behind the `probes` feature so `cargo test` skips them
+# by default. Run one when needed:
+#   cargo test --features probes --test sse_report_probe -- --nocapture
+[[test]]
+name = "sse_report_probe"
+path = "probes/sse_report_probe.rs"
+required-features = ["probes"]
+
+[[test]]
+name = "tpm_probe"
+path = "probes/tpm_probe.rs"
+required-features = ["probes"]

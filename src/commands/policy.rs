@@ -213,8 +213,6 @@ pub(crate) async fn cmd_reenroll(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     /// `--source` defaults to "user"; `PauseBook` compares that exact string to
     /// decide precedence against mdm/policy pauses, so keep them in sync.
     const USER_SOURCE: &str = "user";

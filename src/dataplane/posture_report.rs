@@ -780,7 +780,7 @@ pub(crate) async fn post_attributed(
 /// Synthesize an attributed SSE report entirely from the payload's own
 /// `reporting_identifiers` + a locally generated `txid` — no Duo-memory
 /// `DHA.SSE.Trigger` required. The server accepts a self-made txid (verified
-/// via tests/sse_report_probe.rs), so this keeps the compliance-attribution
+/// via probes/sse_report_probe.rs), so this keeps the compliance-attribution
 /// signal flowing even after the official agent / Duo Desktop stop delivering
 /// fresh triggers. `reporting_identifiers` is preserved byte-for-byte from the
 /// harvested payload; only `txid` is replaced with a fresh UUID.
