@@ -1,0 +1,61 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index d72ef55..4db610f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -118,3 +118,22 @@ foreign-types = "0.3"
+ [features]
+ default = []
+ vendored-openssl = ["openssl/vendored"]
++# Gates the manual probes under `probes/`. They read Cisco Duo key blobs from
++# `C:\ProgramData\Duo\Keys` and POST signed posture payloads at the real SSE
++# endpoint, so they only make sense on a live enrolled machine and must not run
++# as part of a plain `cargo test`.
++probes = []
++
++# `probes/` holds manual diagnostics, not the test suite. They sit outside
++# `tests/` and are gated behind the `probes` feature so `cargo test` skips them
++# by default. Run one when needed:
++#   cargo test --features probes --test sse_report_probe -- --nocapture
++[[test]]
++name = "sse_report_probe"
++path = "probes/sse_report_probe.rs"
++required-features = ["probes"]
++
++[[test]]
++name = "tpm_probe"
++path = "probes/tpm_probe.rs"
++required-features = ["probes"]
+diff --git a/tests/sse_report_probe.rs b/probes/sse_report_probe.rs
+similarity index 100%
+rename from tests/sse_report_probe.rs
+rename to probes/sse_report_probe.rs
+diff --git a/tests/tpm_probe.rs b/probes/tpm_probe.rs
+similarity index 100%
+rename from tests/tpm_probe.rs
+rename to probes/tpm_probe.rs
+diff --git a/src/commands/policy.rs b/src/commands/policy.rs
+index 63a5ca3..2c54e24 100644
+--- a/src/commands/policy.rs
++++ b/src/commands/policy.rs
+@@ -213,8 +213,6 @@ pub(crate) async fn cmd_reenroll(
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::*;
+-
+     /// `--source` defaults to "user"; `PauseBook` compares that exact string to
+     /// decide precedence against mdm/policy pauses, so keep them in sync.
+     const USER_SOURCE: &str = "user";
+diff --git a/src/dataplane/posture_report.rs b/src/dataplane/posture_report.rs
+index c71e65b..64987ea 100644
+--- a/src/dataplane/posture_report.rs
++++ b/src/dataplane/posture_report.rs
+@@ -780,7 +780,7 @@ pub(crate) async fn post_attributed(
+ /// Synthesize an attributed SSE report entirely from the payload's own
+ /// `reporting_identifiers` + a locally generated `txid` — no Duo-memory
+ /// `DHA.SSE.Trigger` required. The server accepts a self-made txid (verified
+-/// via tests/sse_report_probe.rs), so this keeps the compliance-attribution
++/// via probes/sse_report_probe.rs), so this keeps the compliance-attribution
+ /// signal flowing even after the official agent / Duo Desktop stop delivering
+ /// fresh triggers. `reporting_identifiers` is preserved byte-for-byte from the
+ /// harvested payload; only `txid` is replaced with a fresh UUID.
