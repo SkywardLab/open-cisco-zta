@@ -901,6 +901,17 @@ pub(crate) async fn cmd_dha_done(
     println!("  body         : {}...", &text.chars().take(600).collect::<String>());
     let _ = fs::write(dir.join("dha_done_response.txt"), &text);
     if status.is_success() {
+        // `done_jwt.txt` is what `acme` reads, so a staged run must refresh it.
+        // Leaving it stale silently points ACME at the previous device's done
+        // JWT (and at a `dha_pub_key_hash` no local key matches), which looks
+        // like a key/identifier bug rather than a missing write.
+        let trimmed = text.trim().trim_matches('"');
+        if trimmed.split('.').count() == 3 {
+            fs::write(dir.join("done_jwt.txt"), trimmed)?;
+            println!("  done JWT saved to {:?}", dir.join("done_jwt.txt"));
+        } else {
+            println!("  [warn] response is not a 3-segment JWT; done_jwt.txt left untouched");
+        }
         println!("  dhaEnrollDone OK");
     } else {
         anyhow::bail!("dhaEnrollDone rejected with HTTP {}", status);

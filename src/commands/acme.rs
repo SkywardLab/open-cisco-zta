@@ -90,6 +90,30 @@ pub(crate) async fn cmd_acme(mgr: &ConfigManager, reg_sig_key: &str) -> Result<(
         println!("  SAN override: urn:cisco:sse:dhaid = {}", v);
         san_map.insert("urn:cisco:sse:dhaid".to_string(), v);
     }
+    // ---- Experiment X5: whole SAN map override ----
+    // `enroll` has always accepted ZTA_SAN_MAP_FILE; the standalone `acme`
+    // replay did not, which made identifier experiments impossible to run
+    // against an existing done-jwt. Mirror the same contract here so a full
+    // map (including dropping keys) can be tried without re-running DHA.
+    if let Ok(path) = std::env::var("ZTA_SAN_MAP_FILE") {
+        let js = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read ZTA_SAN_MAP_FILE {path}"))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&js).with_context(|| format!("{path} is not valid JSON"))?;
+        let obj = v
+            .as_object()
+            .with_context(|| format!("{path} must contain a JSON object"))?;
+        san_map.clear();
+        for (k, val) in obj {
+            if let Some(sv) = val.as_str() {
+                san_map.insert(k.clone(), sv.to_string());
+            }
+        }
+        println!("  SAN map override from {} ({} entries)", path, san_map.len());
+        if san_map.is_empty() {
+            anyhow::bail!("ZTA_SAN_MAP_FILE {path} produced an empty SAN map");
+        }
+    }
 
     // ACME directory URL from the SSO JWT claims, or the production default.
     let sso_claims: serde_json::Value = {
@@ -121,11 +145,26 @@ pub(crate) async fn cmd_acme(mgr: &ConfigManager, reg_sig_key: &str) -> Result<(
     };
     println!("  Enrollment ID: {}", enrollment_id_guid);
 
+    // Which value goes into `x-zta-enrollment-id`. Historically this was the
+    // numeric device id; the ACME server binds authorizations to the DR-JWT
+    // `module_device_key` GUID, so make that selectable for experiments.
+    let xzta_enrollment_id = match std::env::var("ZTA_ACME_ENROLLMENT_ID").as_deref() {
+        Ok("guid") => {
+            println!("  x-zta-enrollment-id: GUID {}", enrollment_id_guid);
+            enrollment_id_guid.clone()
+        }
+        Ok("device") | Ok("") | Err(_) => device_id.clone(),
+        Ok(other) => {
+            println!("  x-zta-enrollment-id: literal {}", other);
+            other.to_string()
+        }
+    };
+
     let svc = EnrollmentService::new();
     svc.issue_certificate(
         &acme_dir_url,
         &device_id,
-        &device_id, // x-zta-enrollment-id: GUID and device_id both accepted at DPoP layer
+        &xzta_enrollment_id,
         &san_map,
         &auth_jwt,
         &dpop,
