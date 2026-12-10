@@ -354,6 +354,56 @@ pub(crate) async fn cmd_run(
     let split_dns_ip = split_dns_target(tun_ip);
     let _ = route_mgr.configure_split_dns(&split_dns_ip, &search_domains);
 
+    // Step 4: Recover from network changes and system resume.
+    //
+    // The official client owns this via `NetworkChangeService` and
+    // `PowerEventMonitor`. Without it, a Wi-Fi roam / DHCP lease change leaves
+    // the TUN routes and NRPT rules bound to the old interface, and a resume
+    // leaves the cached HTTP/2 mux socket bound to a dead local address —
+    // both surface as "connected but nothing loads" until the next policy sync
+    // happens to arrive. Rebuild all three, then refresh the proxy session so
+    // the posture cookie is re-attached to the new connection.
+    let watch_runtime = tokio::runtime::Handle::current();
+    let watch_router = Arc::clone(&router);
+    let watch_mux = Arc::clone(&mux);
+    let watch_tun = tun_name.clone();
+    let watch_dns_ip = split_dns_ip.clone();
+    let _net_watch = match open_cisco_zta::net::netwatch::spawn(move |event| {
+        let runtime = watch_runtime.clone();
+        let router = Arc::clone(&watch_router);
+        let mux = Arc::clone(&watch_mux);
+        let tun = watch_tun.clone();
+        let dns_ip = watch_dns_ip.clone();
+        runtime.spawn(async move {
+            let reason = match event {
+                open_cisco_zta::net::netwatch::NetEvent::Resumed => {
+                    "system resumed from sleep"
+                }
+                open_cisco_zta::net::netwatch::NetEvent::InterfaceChanged => {
+                    "network interface changed"
+                }
+            };
+            tracing::warn!("{}: rebuilding routes, Split-DNS and proxy connection", reason);
+
+            let route_mgr = SystemRouteManager::new(&tun);
+            let _ = route_mgr.apply_routes(&router.effective_included_cidrs());
+            let _ = route_mgr.configure_split_dns(&dns_ip, &router.pruned_search_domains());
+
+            mux.reset_connections(reason).await;
+            open_cisco_zta::dataplane::keepalive::trigger();
+            open_cisco_zta::dataplane::posture_report::trigger();
+        });
+    }) {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            tracing::warn!(
+                "Network-change recovery disabled: {:#} — routes will only be rebuilt on config sync",
+                e
+            );
+            None
+        }
+    };
+
     println!("Open Cisco ZTNA All-in-One is active!");
     println!("  - Interface : {} ({})", tun_name, tun_ip);
     println!("  - DNS       : {}:53 (UDP/TCP) -> Split-DNS for {:?}", tun_ip, search_domains);

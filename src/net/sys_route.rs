@@ -93,6 +93,16 @@ impl SystemRouteManager {
 
     #[cfg(target_os = "windows")]
     pub fn apply_routes(&self, cidrs: &[IpNet]) -> Result<()> {
+        // `netsh ... add route` is not idempotent: calling it twice for the
+        // same prefix fails. Route re-application now happens on every network
+        // change (see `netwatch`), so drop our prefixes first and re-add them.
+        self.delete_route("198.18.0.0/15");
+        for cidr in cidrs {
+            if let IpNet::V4(v4) = cidr {
+                self.delete_route(&v4.to_string());
+            }
+        }
+
         tracing::info!("Adding Fake-IP route 198.18.0.0/15 via {}", self.tun_dev);
         self.run_cmd(
             "netsh",
@@ -185,6 +195,32 @@ impl SystemRouteManager {
             ],
         );
         Ok(())
+    }
+
+    /// Removes a route we may or may not have installed. Failure is expected
+    /// (first run) and therefore logged at debug level only.
+    #[cfg(target_os = "windows")]
+    fn delete_route(&self, prefix: &str) {
+        let args = [
+            "interface",
+            "ipv4",
+            "delete",
+            "route",
+            &format!("prefix={}", prefix),
+            &format!("interface={}", self.tun_dev),
+        ];
+        match std::process::Command::new("netsh").args(args).output() {
+            Ok(out) if !out.status.success() => {
+                tracing::debug!(
+                    "netsh delete route {} on {} was a no-op ({})",
+                    prefix,
+                    self.tun_dev,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!("netsh delete route {} failed to run: {}", prefix, e),
+        }
     }
 
     #[cfg(target_os = "windows")]

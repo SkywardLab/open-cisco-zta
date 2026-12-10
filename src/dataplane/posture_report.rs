@@ -77,6 +77,18 @@ const OWN_KEYS_DIR: &str = r"C:\ProgramData\open-cisco-zta\posture-keys";
 #[cfg(target_os = "windows")]
 const DUO_KEYS_DIR: &str = r"C:\ProgramData\Duo\Keys";
 
+/// Ask the posture loop to re-report immediately. On a network change the
+/// server-side device-online verdict is tied to the session that just went
+/// away, so waiting for the next tick can leave the device marked offline.
+pub fn trigger() {
+    wake().notify_one();
+}
+
+fn wake() -> &'static tokio::sync::Notify {
+    static WAKE: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    WAKE.get_or_init(tokio::sync::Notify::new)
+}
+
 /// Spawns the background posture self-report task (Windows only, gated on the
 /// `duosign.exe` helper and a frozen payload file being available).
 pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
@@ -187,7 +199,12 @@ pub fn spawn(base_dir: PathBuf, enrollment_org_id: &str) {
             let mut reported_txids: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = wake().notified() => {
+                        tracing::info!("posture: network change detected, re-reporting now");
+                    }
+                }
                 // Fresh content is what keeps the server-side device-online
                 // verdict alive — refresh from Duo Desktop's memory each tick
                 // (best-effort; the frozen file is the fallback).

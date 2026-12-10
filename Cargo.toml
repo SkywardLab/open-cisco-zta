@@ -96,6 +96,14 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Environment",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    # Interface-change notifications (`NotifyIpInterfaceChange`) and
+    # suspend/resume notifications (`PowerRegisterSuspendResumeNotification`)
+    # back the network-change recovery loop in `net/netwatch.rs`.
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Power",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]

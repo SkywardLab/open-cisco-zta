@@ -24,6 +24,18 @@ pub const ENV_INTERVAL_SECS: &str = "ZTA_KEEPALIVE_SECS";
 /// Set to `1` to disable the keepalive loop entirely.
 pub const ENV_DISABLE: &str = "ZTA_KEEPALIVE_DISABLE";
 
+/// Ask the keepalive loop to refresh right away instead of waiting for the
+/// next tick. A network change kills the proxy-side session that the posture
+/// cookie is bound to, so the refresh cannot wait up to a full interval.
+pub fn trigger() {
+    wake().notify_one();
+}
+
+fn wake() -> &'static tokio::sync::Notify {
+    static WAKE: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    WAKE.get_or_init(tokio::sync::Notify::new)
+}
+
 /// Spawns the background keepalive task. `authority` is the sampled target from the
 /// steering config (see `RouteMatcher::keepalive_authority`); the loop does nothing if
 /// it is `None` (no FQDN includes configured) or when explicitly disabled via env.
@@ -64,7 +76,12 @@ pub fn spawn(mux: Arc<Http2MuxTransport>, authority: Option<String>) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first tick fires immediately: establish a fresh session right at startup.
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = wake().notified() => {
+                    tracing::info!("keepalive: network change detected, refreshing session now");
+                }
+            }
             match mux.open_tcp_tunnel(&authority, None).await {
                 Ok(_stream) => {
                     // Dropping the tunnel immediately is intentional: the 200 response

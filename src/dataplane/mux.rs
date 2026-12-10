@@ -7,7 +7,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -333,6 +333,18 @@ pub(crate) fn configure_proxy_tcp_socket(tcp: &TcpStream) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn configure_proxy_tcp_socket(_tcp: &TcpStream) {}
 
+/// Set when a renewed certificate has been installed into the certificate
+/// store. Checked once per connection lookup so every live transport drops a
+/// connection that was negotiated with the previous identity.
+static IDENTITY_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Ask live mux transports to drop their cached connection because the stored
+/// identity changed. The next flow re-negotiates TLS and picks up the new
+/// certificate through `find_ztna_cert`.
+pub fn notify_identity_reload() {
+    IDENTITY_RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+}
+
 pub struct Http2MuxTransport {
     proxy_host: String,
     proxy_port: u16,
@@ -414,6 +426,9 @@ impl Http2MuxTransport {
     }
 
     async fn get_or_create_client(&self) -> Result<(u64, h2::client::SendRequest<Bytes>)> {
+        if IDENTITY_RELOAD_REQUESTED.swap(false, Ordering::SeqCst) {
+            self.reset_connections("certificate identity was renewed").await;
+        }
         if let Some(pair) = self.try_get_viable_client().await {
             return Ok(pair);
         }
@@ -608,6 +623,22 @@ impl Http2MuxTransport {
         let mut w = self.cached_client.write().await;
         if w.as_ref().is_some_and(|c| c.conn_id == conn_id) {
             *w = None;
+        }
+    }
+
+    /// Forgets the cached multiplex connection so the next flow negotiates a
+    /// fresh one. Called after a network change or a resumed sleep: the socket
+    /// is bound to a local address that may no longer exist and its NAT
+    /// binding on the far side is certainly gone, so every queued stream on it
+    /// would fail anyway. Dropping the cached entry aborts the driver task.
+    pub async fn reset_connections(&self, reason: &str) {
+        let mut w = self.cached_client.write().await;
+        if let Some(old) = w.take() {
+            tracing::warn!(
+                "Dropping H2 mux connection #{} ({}); next flow will reconnect",
+                old.conn_id,
+                reason
+            );
         }
     }
 
