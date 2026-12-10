@@ -159,6 +159,26 @@ Neither message says "you are using yesterday's token". `dha-done` now writes
 `done_jwt.txt` on success, guarded on the body really being a three-segment
 JWT so an error page can never overwrite a good token.
 
+### The reader was just as quiet
+
+Fixing the writer was only half of it. `acme` read the file with a bare
+`read_to_string` and then indexed the claims with `unwrap_or("")`, so a bad
+file produced a *degraded request* rather than an error: an empty or truncated
+body decoded to an empty claim set, `device_id` became the literal string
+`"unknown"`, and that string went out as a certificate order. A token with no
+`exp` was treated as good indefinitely.
+
+All ACME entry points now go through one validator that checks shape, claims
+and identity, and refuses an expired token unless the caller explicitly asks
+for tolerance (the posture path only needs the identity). Every run also
+states which token it picked up:
+
+```
+  done-jwt: device 1000000028e96861 | expires in 27m | exp 1796901210
+```
+
+That one line would have ended the earlier investigation in seconds.
+
 ---
 
 ## `rejectedIdentifier` at the challenge step
@@ -250,4 +270,7 @@ again and fails. `openssl dgst -sha256 -verify` over `SHA256(payload)` returns
 | `404 REGISTRATION_PAYLOAD_NOT_FOUND` | Replayed a consumed txid — run `dha-init` again |
 | `400 INVALID_BASE64_PAYLOAD: Payload does not match signature` | Signed with the enroll key — use `--reg-sig dha` |
 | `no DPoP key matches dha_pub_key_hash` | `done_jwt.txt` is stale, or the key was regenerated — check with `jkt_probe` |
+| `done_jwt.txt expired … ago: run 'dha-done' again` | The done JWT lives one hour; re-mint it |
+| `is not a 3-segment JWT (got N segment(s))` | Truncated token — often a captured log line rather than the captured body |
+| `has no ztna_device_id claim` | An init JWT was placed in `done_jwt.txt` |
 | `rejectedIdentifier` at challenge | See the section above; check the device identity is consistent from `dev-reg` onward |
