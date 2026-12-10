@@ -77,6 +77,8 @@ open-cisco-zta run [OPTIONS]
 | `--upstream-dns <IP:PORT>` | SocketAddr | `1.1.1.1:53` | Upstream DNS resolver for non-corporate public domains. |
 | `--tun-name <NAME>` | String | `ztna0` | Virtual TUN interface name (Linux and Windows). |
 | `--tun-ip <IPV4>` | IPv4 | `100.64.0.1` | Local IPv4 address assigned to the TUN interface (Linux and Windows). |
+| `--tun-ipv6 <IPV6>` | IPv6 | `fd00:64::1` | TUN interface's synthetic IPv6 address. Corporate `AAAA` answers are drawn from `fd00:64::/96`, mirroring the IPv4 fake-IP number. |
+| `--no-ipv6` | Flag | `false` | Disable IPv6 takeover: `AAAA` for corporate names returns NODATA and no IPv6 route/address is installed. A warning is logged when the policy contains IPv6 CIDRs. |
 | `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
 
 #### Examples
@@ -345,6 +347,68 @@ open-cisco-zta token-grant [OPTIONS]
 
 ```powershell
 open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" token-grant --grant client_credentials
+```
+
+---
+
+### `pause` / `unpause` / `pause-status`
+
+Per-`proxy_config` pause, matching the official agent's semantics: a pause is
+time-boxed and expires on its own, a config with `pausable = false` refuses
+user pauses, and a pause from a higher-priority source (`mdm`, `policy`,
+`captive-portal`) cannot be overridden by a user pause.
+
+```bash
+open-cisco-zta pause [--config <ID>] [--duration <SECS>] [--reason <TEXT>] [--source user|mdm|policy]
+open-cisco-zta unpause [--config <ID>]
+open-cisco-zta pause-status
+```
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--config <ID>` | String | the only config, if there is exactly one | Proxy config to act on. Refuses to guess when the policy has several. |
+| `--duration <SECS>` | u64 | policy `max_pause_duration_s` | Pause length, clamped to the per-config cap. |
+| `--reason <TEXT>` | String | `manual pause` | Reason shown in `pause-status` and logs. |
+| `--source <SRC>` | String | `user` | Who asked. A `user` pause never overrides an `mdm`/`policy`/`captive-portal` one. |
+
+Pause state lives in `pause_state.json` in the config directory, so it survives
+a restart rather than silently unpausing.
+
+```bash
+# Pause all corporate traffic for an hour
+open-cisco-zta pause --duration 3600 --reason "testing without ZTNA"
+
+# Pause one specific headend
+open-cisco-zta pause --config 7f3c... --duration 600
+
+open-cisco-zta unpause --config 7f3c...
+open-cisco-zta pause-status
+```
+
+---
+
+### `reenroll`
+
+Clears the local identity material and runs the normal enrollment flow again.
+
+```bash
+open-cisco-zta reenroll [OPTIONS]
+```
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--token <JWT>` | String | — | Pass the SSO JWT directly instead of launching a browser. |
+| `--os-profile <PROFILE>` | String | `auto` | OS posture profile used during enrollment. |
+| `--allow-root` | Flag | `false` | Permit enrollment under root/sudo (normally blocked). |
+| `--dry-run` | Flag | `false` | Print what would be removed without changing anything. |
+
+What it removes: `client_cert.pem`, `client_key.pem`, `*_renewed.pem`,
+`acme_account.json`, plus any pause state. The **Windows certificate-store
+identity is never touched** — it belongs to the official client.
+
+```bash
+open-cisco-zta reenroll --dry-run
+open-cisco-zta reenroll
 ```
 
 ---

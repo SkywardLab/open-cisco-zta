@@ -65,17 +65,18 @@ Traditional DNS queries for internal enterprise domains often fail or leak when 
 
 - **Synthetic IPv4 Space:** Allocates addresses dynamically from the benchmarking subnet `198.18.0.0/15` (`198.18.0.1` – `198.19.255.254`).
 - **Instant Response Time:** Responds to corporate `A` record queries locally within milliseconds, avoiding cloud DNS roundtrip delays.
+- **Synthetic IPv6 Space:** Corporate `AAAA` queries are answered from `fd00:64::/96`, whose low 32 bits mirror the IPv4 fake-IP number. Without this, an application with a cached `AAAA`, a browser resolving over DoH, or an IPv6 literal reached the resource **outside** the tunnel — a policy hole, not just a slow path. `--no-ipv6` restores NODATA where a real IPv6 stack cannot be provided.
 - **Strict DNS Isolation & Privacy:**
   - Queries matching corporate domains (`RouteMatcher`) are resolved internally.
-  - Queries for non-A records (`AAAA`, `HTTPS` Type 65, `TXT`, etc.) on corporate domains immediately receive an empty `NOERROR` (NODATA) response. This eliminates latency caused by IPv6 timeout fallbacks and prevents corporate hostname leakage.
-  - Non-corporate domains are transparently forwarded to the upstream resolver (`1.1.1.1:53` by default).
+  - Queries for other record types (`HTTPS` Type 65, `TXT`, etc.) on corporate domains immediately receive an empty `NOERROR` (NODATA) response. This eliminates latency caused by timeout fallbacks and prevents corporate hostname leakage.
+  - Non-corporate domains are forwarded to the upstream resolver (`1.1.1.1:53` by default).
 - **EDNS0 Mirroring:** Request EDNS0 extensions are preserved in responses (`set_dnssec_ok(false)`) to ensure full compatibility with modern resolvers like `systemd-resolved`.
 
 ---
 
 ### 5. Automated System Route & Split-DNS Management (Linux & Windows)
 
-- **System Routing:** Automatically binds routes for `198.18.0.0/15` and all policy-defined corporate CIDRs through the TUN interface (`ip route` on Linux, `netsh interface ipv4 add route` on Windows).
+- **System Routing:** Automatically binds routes for `198.18.0.0/15`, `fd00:64::/96` and all policy-defined IPv4/IPv6 corporate CIDRs through the TUN interface (`ip route` / `ip -6 route` on Linux, `netsh interface ipv4|ipv6 add route` on Windows).
 - **Linux `systemd-resolved` Split-DNS:**
   - Registers the TUN interface with `systemd-resolved` via `resolvectl dns`.
   - Configures routing domains (`~<domain>`) so only relevant internal corporate queries are dispatched to the client's internal DNS resolver.
@@ -114,7 +115,21 @@ Traditional DNS queries for internal enterprise domains often fail or leak when 
 
 ---
 
-### 9. Non-Blocking Update Notifications
+### 9. Multi-Headend Steering & Pause Control
+
+- **Per-config headends:** Each `proxy_configs` entry is mapped to the `proxy_servers` endpoint it names; a flow goes to the most specific matching rule (exact FQDN > longer wildcard > CIDR prefix length, plus the config's `priority`). Every headend keeps its own HTTP/2 pool, posture cookie and `407` realm.
+- **Official pause semantics:** `pause` / `unpause` / `pause-status` operate per `proxy_config`. Pauses are time-boxed and expire on their own, `pausable = false` refuses user pauses, and a pause from a higher-priority source (`mdm`, `policy`, `captive-portal`) cannot be overridden. State persists in `pause_state.json`.
+- **Captive-portal handling:** The client probes the Windows `connecttest.txt` endpoints; while a portal is active, ZTNA interception is suspended (source `captive-portal`) so the login page loads, and lifts automatically once the probe answers correctly.
+- **Re-enrollment:** `reenroll` clears local identity material and re-runs enrollment, never touching the Windows certificate-store identity.
+
+### 10. Observability: Flow Log, Block Alerts, Diagnostics
+
+- **Flow log (`flows.jsonl`):** One JSON object per flow with `verdict`, `dest_fqdn`/`dest_ip`, `synthetic_ip_address`, `match_rule_type`, `process_name`/`process_pid`, byte counts, `duration_ms` and a `traceparent`, written through a bounded channel so a slow disk never stalls the data plane.
+- **Block alerts:** A proxy `403` carries `alert_category` / `alert_code` / messages; these are parsed (plain or base64 JSON), de-duplicated and listed by `status`.
+- **Counters & posture freshness:** `status` reports flow counters, dropped flow-log entries, and whether device posture is stale (with the actionability of the last failure).
+- **`diag-export`:** Bundles all of the above plus a policy summary and log tails into one JSON file for support tickets — with no keys, tokens or cookies.
+
+### 11. Non-Blocking Update Notifications
 
 - Automatically checks GitHub Releases for new updates in the background.
 - Employs a 24-hour disk cache (`.update_cache.json`) to prevent repeated lookups.

@@ -305,6 +305,8 @@ open-cisco-zta sync
 | `sync` | Fetch updated routing rules and policies from Cisco ZTNA cloud proxy. | Any user |
 | `import-official` | Import enrollment/config from an installed official Cisco Secure Client, reusing its TPM mTLS identity. | Administrator |
 | `reauth` | (Windows) Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange. | Regular user (desktop session) |
+| `pause` / `unpause` / `pause-status` | Per-`proxy_config` pause with the official semantics (time-boxed, auto-expiring, `pausable=false` honoured, higher-priority sources win). | Any user |
+| `reenroll` | Clear local identity material and re-run enrollment (never touches the Windows certificate-store identity). | Regular user |
 | `tpm-create-key` | (Windows) Create a TPM-resident Duo-format computer key (DHA registration only; does not solve ACME issuance on new devices). | Administrator |
 
 Additional low-level **protocol-analysis / debug subcommands** (`dev-reg`, `dha-init`, `dha-done`, `dha-register`, `acme`, `acme-renew`, `posture-post`) are retained for reverse-engineering and diagnostics; they are not required for normal operation. See the CLI reference for details.

@@ -132,7 +132,13 @@ impl RouteMatcher {
                 return active.should_route(host, ip);
             }
         }
-        let clean_host = host.split(':').next().unwrap_or(host);
+        // Strip an optional `:port` and brackets without destroying a bare
+        // IPv6 literal (`2001:db8::5` must not become `2001`).
+        let trimmed = host.trim().trim_start_matches('[');
+        let clean_host = match trimmed.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => trimmed.trim_end_matches(']'),
+        };
         if let Ok(parsed_ip) = clean_host.parse::<IpAddr>() {
             return self.matches_ip(parsed_ip);
         }

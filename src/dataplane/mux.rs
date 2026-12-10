@@ -345,9 +345,22 @@ pub fn notify_identity_reload() {
     IDENTITY_RELOAD_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+/// Canonical persistence key for proxy cookies: one bucket per headend.
+fn endpoint_key(host: &str, port: u16) -> String {
+    let h = host.trim().to_lowercase();
+    if port == 443 {
+        h
+    } else {
+        format!("{}:{}", h, port)
+    }
+}
+
 pub struct Http2MuxTransport {
     proxy_host: String,
     proxy_port: u16,
+    /// `host:port`, used as the persistence key for proxy cookies so two
+    /// headends in one process never share a posture cookie.
+    cookie_key: String,
     cert_path: Option<PathBuf>,
     key_path: Option<PathBuf>,
     use_store_identity: bool,
@@ -367,9 +380,11 @@ impl Http2MuxTransport {
         use_store_identity: bool,
         flow_provider: Option<Arc<dyn FlowMetadataProvider>>,
     ) -> Self {
+        let cookie_key = endpoint_key(&proxy_host, proxy_port);
         Self {
             proxy_host,
             proxy_port,
+            cookie_key,
             cert_path,
             key_path,
             use_store_identity,
@@ -643,10 +658,21 @@ impl Http2MuxTransport {
     }
 
     fn build_flow_headers(&self, authority: &str, default_port: u16, src_addr: Option<SocketAddr>) -> (String, u16, HeaderMap) {
-        let (host_str, port_num) = if let Some((h, p)) = authority.split_once(':') {
-            (h.to_string(), p.parse::<u16>().unwrap_or(default_port))
-        } else {
-            (authority.to_string(), default_port)
+        // `split_once` would cut a bare IPv6 literal (`2001:db8::5`) at the
+        // first colon and treat `:db8::5` as a port; `rsplit` only strips a
+        // genuinely numeric trailing port.
+        let (host_str, port_num) = match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (
+                h.trim_start_matches('[').trim_end_matches(']').to_string(),
+                p.parse::<u16>().unwrap_or(default_port),
+            ),
+            _ => (
+                authority
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_string(),
+                default_port,
+            ),
         };
 
         let flow_info = FlowInfo {
@@ -660,7 +686,7 @@ impl Http2MuxTransport {
         crate::dataplane::proxy_auth::apply(&mut headers);
         // Echo proxy-issued cookies (e.g. `posture-cookie`) back to the proxy,
         // mirroring the official client's HttpCookieStore behavior.
-        if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.proxy_host) {
+        if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.cookie_key) {
             if let Ok(v) = http::HeaderValue::from_str(&cookie) {
                 headers.insert(http::header::COOKIE, v);
             }
@@ -765,7 +791,7 @@ impl Http2MuxTransport {
             };
 
             let status = response.status();
-            crate::dataplane::proxy_cookies::capture(&self.proxy_host, response.headers());
+            crate::dataplane::proxy_cookies::capture(&self.cookie_key, response.headers());
             tracing::info!(
                 "{} response status for {}: {} headers {}",
                 proto_label,

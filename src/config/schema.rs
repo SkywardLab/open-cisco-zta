@@ -48,6 +48,10 @@ pub struct EnrollmentState {
     /// imported from an official Cisco Secure Client enrollment.
     #[serde(default)]
     pub cert_source: Option<String>,
+    /// SHA-1 thumbprint of the identity the data plane is using; refreshed by
+    /// `UpdateEnrollmentAfterCertRenewal`-equivalent bookkeeping.
+    #[serde(default)]
+    pub cert_thumbprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +92,12 @@ pub struct GlobalMetadata {
 pub struct GlobalSettings {
     #[serde(default)]
     pub exclude_local_lan: Option<bool>,
+    /// Upper bound for a user-initiated pause, in seconds.
+    #[serde(default)]
+    pub max_pause_duration_s: Option<u64>,
+    /// Captive-portal probe URL; defaults to the official `connecttest.txt`.
+    #[serde(default)]
+    pub captive_probe_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +121,15 @@ pub struct ProxyConfig {
     pub match_resource_configs: Vec<String>,
     #[serde(default)]
     pub proxy_server: Option<String>,
+    /// `false` means a compliance tenant forbids user-initiated pause.
+    #[serde(default)]
+    pub pausable: Option<bool>,
+    /// Per-config cap for `pause`; server/global cap still applies.
+    #[serde(default)]
+    pub max_pause_duration_s: Option<u64>,
+    /// Tie-breaker when two configs match the same resource.
+    #[serde(default)]
+    pub priority: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

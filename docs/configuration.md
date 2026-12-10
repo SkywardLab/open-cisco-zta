@@ -117,6 +117,8 @@ open-cisco-zta/
 ├── .update_cache.json     # Cached latest release version and check timestamp
 ├── renewal_state.json     # Renewal attempts, backoff and last installed thumbprint
 ├── proxy_cookies.json     # Proxy-issued cookies (e.g. posture-cookie) to replay
+├── pause_state.json       # Per-proxy_config pause windows (auto-expiring)
+├── flowlog/flows.jsonl    # JSONL flow log with process attribution (32 MiB x 3)
 └── identity-backup/       # Public ZTNA leaves exported before each re-import
 ```
 
@@ -199,6 +201,82 @@ Contains the cached policy payload received from `config_sync_url`. Contains rou
 ```
 
 - Parsed by `RouteMatcher` to determine which destinations belong to private applications and must be tunneled.
+
+#### Multi-headend steering
+
+When the policy contains more than one `proxy_configs` entry, each is mapped to
+the `proxy_servers` endpoint it names, and a flow is steered by the
+**most specific** matching rule (exact FQDN > longer wildcard > CIDR prefix
+length, plus the config's optional `priority`). Each headend keeps its own
+HTTP/2 connection pool, posture cookie and `407` realm, so one headend's
+connection is never reused for another.
+
+```json
+{
+  "ztnaConfig": {
+    "global_settings": {
+      "max_pause_duration_s": 3600,
+      "captive_probe_url": "http://www.msftconnecttest.com/connecttest.txt"
+    },
+    "proxy_configs": [
+      { "id": "cfg-a", "pausable": true, "priority": 10, "match_resource_configs": ["res-101"] },
+      { "id": "cfg-b", "pausable": false, "match_resource_configs": ["res-202"] }
+    ],
+    "proxy_servers": [
+      { "id": "srv-a", "host": "proxy-1234567.zpc.sse.cisco.com", "port": 443 },
+      { "id": "srv-b", "host": "proxy-eu-1234567.zpc.sse.cisco.com", "port": 443 }
+    ],
+    "resource_configs": [ /* ... */ ]
+  }
+}
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `global_settings.max_pause_duration_s` | Upper bound for a user-initiated `pause`. |
+| `global_settings.captive_probe_url` | Comma-separated captive-portal probes. Defaults to the official `connecttest.txt` pair. |
+| `proxy_configs[].pausable` | `false` makes `open-cisco-zta pause` refuse (the official `pausable` flag). |
+| `proxy_configs[].priority` | Tie-breaker added to the rule specificity score. |
+| `proxy_servers[].host` | The headend this config is steered to. |
+
+#### `pause_state.json`
+
+```json
+{
+  "entries": {
+    "cfg-a": {
+      "config_id": "cfg-a",
+      "reason": "testing without ZTNA",
+      "source": "user",
+      "started_unix": 1765000000,
+      "expires_at_unix": 1765003600
+    }
+  }
+}
+```
+
+Entries expire on their own (`paused_reason` drops them lazily and persists the
+removal). Sources are `user`, `mdm`, `policy` and `captive-portal`; a `user`
+pause can never override a non-`user` one.
+
+#### `flowlog/flows.jsonl`
+
+One JSON object per flow, written through a bounded channel (overflow increments
+the `dropped_entries` counter shown by `status` instead of stalling the data
+plane). Field names follow the official flow-log schema where it exists:
+
+```json
+{"ts_unix":1765000000,"protocol":"tcp","tunnel_type":"h2-connect","verdict":"tunnelled",
+ "dest_fqdn":"app.corp.example","dest_ip":null,"dest_port":443,
+ "synthetic_ip_address":"198.18.0.1","src_port":51024,"match_rule_type":"fqdn",
+ "process_name":"msedge.exe","process_pid":4242,"upload_bytes":1820,"download_bytes":91422,
+ "duration_ms":731,"error":null,"traceparent":"00-<32hex>-<16hex>-01"}
+```
+
+`verdict` is one of `tunnelled`, `direct`, `blocked`, `failed`. Process
+attribution uses `GetExtendedTcpTable` + `QueryFullProcessImageNameW` on
+Windows and `/proc/net/tcp*` + `/proc/*/fd` on Linux; a missing entry yields
+`null` rather than a wrong pid.
 
 ---
 

@@ -319,6 +319,18 @@ pub fn spawn_renewal_watch(base_dir: PathBuf) {
                             Ok(thumbprint) => {
                                 state.installed_thumbprint = Some(thumbprint.clone());
                                 state.installed_unix = now_unix();
+                                // Official parity: `UpdateEnrollmentAfterCertRenewal`.
+                                // Without this the store holds the new leaf while
+                                // `enrollment.json` still advertises the old expiry,
+                                // so `status` lies about the live identity.
+                                if let Err(e) = refresh_enrollment_metadata(&base_dir) {
+                                    tracing::warn!(
+                                        "renew-watch: installed {} but could not refresh \
+                                         enrollment metadata: {:#}",
+                                        thumbprint,
+                                        e
+                                    );
+                                }
                                 tracing::warn!(
                                     "renew-watch: renewed identity installed ({}); \
                                      it takes effect on the next tunnel re-establishment",
@@ -406,6 +418,52 @@ fn install_renewed(base_dir: &Path) -> Result<String> {
         );
     }
     crate::control::cert_install::install_renewed_pair(&cert, &key, base_dir)
+}
+
+/// Official parity for `ZtnaEnrollmentService::UpdateEnrollmentAfterCertRenewal`:
+/// the enrollment file records the certificate now in force.
+fn refresh_enrollment_metadata(base_dir: &Path) -> Result<()> {
+    let mgr = crate::config::ConfigManager::with_dir(base_dir);
+
+    // Re-read the live identity through the same lookup the data plane uses, so
+    // the recorded values are observed rather than assumed.
+    #[allow(unused_mut)]
+    let mut device_id: Option<String> = None;
+    #[allow(unused_mut)]
+    let mut thumbprint: Option<String> = None;
+    #[allow(unused_mut)]
+    let mut not_after: Option<String> = None;
+
+    #[cfg(windows)]
+    {
+        if let Ok(id) = crate::crypto::schannel_identity::locate_ztna_cng_identity(None) {
+            device_id = Some(id.device_id.clone());
+            thumbprint = Some(crate::crypto::sha1_thumbprint_hex(&id.leaf_der));
+            not_after = crate::crypto::not_after_rfc3339(&id.leaf_der).ok();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let pem = base_dir.join("client_cert.pem");
+        if let Ok(bytes) = std::fs::read(&pem) {
+            if let Ok(der) = crate::crypto::cert_pem_to_der(&bytes) {
+                not_after = crate::crypto::not_after_rfc3339(&der).ok();
+            }
+        }
+    }
+
+    let updated = mgr.refresh_enrollment_cert_metadata(
+        device_id.as_deref(),
+        thumbprint.as_deref(),
+        not_after.as_deref(),
+        None,
+    )?;
+    tracing::info!(
+        "renew-watch: enrollment metadata refreshed (expires {}, device {})",
+        updated.certificate_expiration_time.as_deref().unwrap_or("?"),
+        updated.ztna_device_id
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -181,6 +181,39 @@ impl ConfigManager {
         Ok(())
     }
 
+    /// Mirrors the official agent's `UpdateEnrollmentAfterCertRenewal`:
+    /// refreshes the certificate metadata the enrollment file carries so that
+    /// `status` / `diag` / `renewal-status` describe the identity the data
+    /// plane is actually using, not the one that was replaced.
+    ///
+    /// Only the certificate fields are touched; everything else is preserved.
+    pub fn refresh_enrollment_cert_metadata(
+        &self,
+        device_id: Option<&str>,
+        thumbprint: Option<&str>,
+        not_after_rfc3339: Option<&str>,
+        cert_alias: Option<&str>,
+    ) -> Result<EnrollmentState> {
+        let mut state = self.load_enrollment()?;
+        if let Some(id) = device_id {
+            state.ztna_device_id = id.to_string();
+        }
+        if let Some(expiry) = not_after_rfc3339 {
+            state.certificate_expiration_time = Some(expiry.to_string());
+            state.certificate_state = Some("valid".to_string());
+        }
+        if let Some(alias) = cert_alias {
+            state.client_cert_alias = Some(alias.to_string());
+        }
+        // `cert_source` is already authoritative for the data plane; recording
+        // the hash keeps the file self-describing for operators.
+        if let Some(tp) = thumbprint {
+            state.cert_thumbprint = Some(tp.to_string());
+        }
+        self.save_enrollment(&state)?;
+        Ok(state)
+    }
+
     pub fn save_ztna_config(&self, config: &ZtnaConfig) -> Result<()> {
         fs::create_dir_all(&self.base_dir)
             .with_context(|| format!("Failed to create config dir {:?}", self.base_dir))?;

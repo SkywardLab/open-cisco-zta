@@ -672,6 +672,24 @@ pub fn days_until_expiry(leaf_der: &[u8]) -> Result<i64> {
     Ok(-(diff.days as i64))
 }
 
+/// RFC 3339 (UTC) form of the leaf's `notAfter`, used when recording the live
+/// identity in `enrollment.json` after a renewal.
+pub fn not_after_rfc3339(leaf_der: &[u8]) -> Result<String> {
+    let cert = openssl::x509::X509::from_der(leaf_der)
+        .context("not_after_rfc3339: failed to parse leaf DER")?;
+    let not_after = cert.not_after();
+    Ok(not_after
+        .to_string())
+}
+
+/// SHA-1 thumbprint (upper-case hex) of a DER leaf, matching `certutil` output.
+pub fn sha1_thumbprint_hex(leaf_der: &[u8]) -> String {
+    openssl::sha::sha1(leaf_der)
+        .iter()
+        .map(|b| format!("{:02X}", b))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

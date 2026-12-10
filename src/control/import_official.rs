@@ -155,6 +155,7 @@ pub fn import(mgr: &ConfigManager, enrollment: Option<PathBuf>, config: Option<P
     // client cert/key files are intentionally cleared so the data plane and
     // ConfigSync fall back to the Windows certificate-store identity.
     let state = EnrollmentState {
+        cert_thumbprint: None,
         org_id: org_id.clone(),
         duo_device_id: flexible_string(&v, "duo_device_id"),
         ztna_device_id: ztna_device_id.clone(),
@@ -187,6 +188,14 @@ pub fn import(mgr: &ConfigManager, enrollment: Option<PathBuf>, config: Option<P
     let cert_fingerprint = verify_store_identity(&ztna_device_id)?;
 
     // --- 4. Save enrollment.json locally ---
+    // Record the live identity's thumbprint so `status`/`diag` describe the
+    // certificate actually in use (parity with `UpdateEnrollmentAfterCertRenewal`),
+    // rather than leaving it absent until the first renewal.
+    let mut state = state;
+    state.cert_thumbprint = cert_fingerprint
+        .as_deref()
+        .filter(|f| !f.is_empty())
+        .map(str::to_lowercase);
     mgr.save_enrollment(&state)
         .context("Failed to save imported enrollment.json")?;
 

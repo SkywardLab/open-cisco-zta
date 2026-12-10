@@ -33,7 +33,8 @@ Several components interact with Cisco Secure Access cloud endpoints (`*.ztna.ss
 - **Strict Isolation of Corporate DNS Queries (`src/net/fakeip.rs`):**
   - When `RouteMatcher::matches_domain` identifies a domain as corporate:
     - `RecordType::A` queries return a synthetic IPv4 from `198.18.0.0/15` (`0xc6120001..=0xc613fffe`) with a short TTL (`5s`).
-    - **All other query types (`AAAA`, `HTTPS` type 65, `TXT`, etc.) must immediately return an empty `NOERROR` (NODATA) response.**
+    - `RecordType::AAAA` queries return a synthetic IPv6 from `fd00:64::/96` whose low 32 bits mirror the IPv4 fake-IP number, so both families draw from one allocation map. This **must** stay in place: answering NODATA only discouraged IPv6, it did not prevent it — an app with a cached AAAA, a browser using DoH, or an IPv6 literal bypassed ZTA entirely, which is a policy hole rather than a performance issue. Use `--no-ipv6` to restore NODATA (it also logs a warning when the policy contains IPv6 CIDRs).
+    - **All other query types (`HTTPS` type 65, `TXT`, etc.) must immediately return an empty `NOERROR` (NODATA) response.**
     - **Never** forward corporate domain queries to the upstream public DNS resolver; doing so leaks internal hostnames and causes IPv6 connection timeout delays.
   - **EDNS0 Mirroring:** Always mirror the request's EDNS0 extensions (`set_dnssec_ok(false)`) in DNS responses so `systemd-resolved` does not downgrade or reject packets.
 - **Linux & Windows TUN & Split-DNS Routing (`src/commands/run.rs`, `src/net/tun_device.rs`, `src/net/sys_route.rs`):**
@@ -42,7 +43,7 @@ Several components interact with Cisco Secure Access cloud endpoints (`*.ztna.ss
   - Because Windows Wintun assigns the interface IPv4 address asynchronously, binding the DNS listener on `<tun_ip>:53` in `src/commands/run.rs` retries up to 20 times (500 ms intervals) before configuring routes and Split-DNS.
   - DNS listeners run on `127.0.0.1:53` (used as the target for `resolvectl dns <tun> 127.0.0.1` on Linux to avoid `rp_filter` / `firewalld` drops), on `<tun_ip>:53` (used as the target for Windows NRPT rules since NRPT requires a routable address), and inside the userspace `netstack-smoltcp` UDP/TCP port 53 handlers.
   - **Linux (`SystemRouteManager`):** Routes `198.18.0.0/15` plus all policy CIDR subnets through the TUN device via `ip route`, adds the TUN interface to the `firewalld` `trusted` zone (if active), prunes redundant subdomains before passing `~<domain>` routing domains to `resolvectl domain`, and cleans up routes/interfaces on shutdown (`SIGINT` / `SIGTERM`).
-  - **Windows (`SystemRouteManager`):** Routes `198.18.0.0/15` plus policy IPv4 CIDRs via `netsh interface ipv4 add route ... store=active`, configures NRPT Split-DNS via `Add-DnsClientNrptRule` (tagged with `Comment = "open-cisco-zta"`) with both suffix (`'.domain'`) and exact (`'domain'`) namespaces pointing to `<tun_ip>`, flushes the DNS client cache (`Clear-DnsClientCache`), and removes NRPT rules and routes on startup (stale recovery) and shutdown.
+  - **Windows (`SystemRouteManager`):** Routes `198.18.0.0/15` plus policy IPv4 CIDRs via `netsh interface ipv4 add route ... store=active`, and `fd00:64::/96` plus policy IPv6 CIDRs via `netsh interface ipv6 add route` (interface address `fd00:64::1`, assigned by `configure_ipv6` with a delete-then-add so re-running is idempotent), configures NRPT Split-DNS via `Add-DnsClientNrptRule` (tagged with `Comment = "open-cisco-zta"`) with both suffix (`'.domain'`) and exact (`'domain'`) namespaces pointing to `<tun_ip>`, flushes the DNS client cache (`Clear-DnsClientCache`), and removes NRPT rules and routes on startup (stale recovery) and shutdown.
 
 ---
 

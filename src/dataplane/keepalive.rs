@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::dataplane::mux::Http2MuxTransport;
+use crate::dataplane::steering::MuxSet;
 
 /// Default refresh interval (well below the ~15 min server-side session TTL).
 pub const DEFAULT_INTERVAL_SECS: u64 = 600;
@@ -39,7 +39,7 @@ fn wake() -> &'static tokio::sync::Notify {
 /// Spawns the background keepalive task. `authority` is the sampled target from the
 /// steering config (see `RouteMatcher::keepalive_authority`); the loop does nothing if
 /// it is `None` (no FQDN includes configured) or when explicitly disabled via env.
-pub fn spawn(mux: Arc<Http2MuxTransport>, authority: Option<String>) {
+pub fn spawn(mux: Arc<MuxSet>, authority: Option<String>) {
     if std::env::var(ENV_DISABLE).map(|v| v == "1").unwrap_or(false) {
         tracing::info!("Session keepalive disabled via {ENV_DISABLE}=1");
         return;
@@ -82,7 +82,7 @@ pub fn spawn(mux: Arc<Http2MuxTransport>, authority: Option<String>) {
                     tracing::info!("keepalive: network change detected, refreshing session now");
                 }
             }
-            match mux.open_tcp_tunnel(&authority, None).await {
+            match mux.default_mux().open_tcp_tunnel(&authority, None).await {
                 Ok(_stream) => {
                     // Dropping the tunnel immediately is intentional: the 200 response
                     // already carried a fresh posture-cookie, which proxy_cookies

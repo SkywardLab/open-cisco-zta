@@ -7,5 +7,6 @@ pub(crate) mod acme;
 pub(crate) mod auth;
 pub(crate) mod diag;
 pub(crate) mod enrollment;
+pub(crate) mod policy;
 pub(crate) mod run;
 pub(crate) mod tpm;

@@ -223,6 +223,20 @@ pub(crate) enum Commands {
         tun_ip: Ipv4Addr,
 
         #[arg(
+            long = "tun-ipv6",
+            default_value = "fd00:64::1",
+            help = "IPv6 address assigned to the TUN interface (host of the synthetic fd00:64::/96 range)"
+        )]
+        tun_ipv6: std::net::Ipv6Addr,
+
+        #[arg(
+            long = "no-ipv6",
+            default_value_t = false,
+            help = "Keep the AAAA NODATA behaviour: do not assign a synthetic IPv6 range or route"
+        )]
+        no_ipv6: bool,
+
+        #[arg(
             long = "os-profile",
             alias = "spoof-os",
             value_enum,
@@ -311,8 +325,7 @@ pub(crate) enum Commands {
     },
 
     #[command(about = "Re-authenticate the ZTNA proxy via browser SSO: opens a dedicated browser, captures AUTHCODE_SSO_JWT, exchanges it over mTLS, and stores the session token")]
-    Reauth {
-        #[arg(long, default_value_t = 600, help = "Seconds to wait for the browser SSO to finish")]
+    Reauth {        #[arg(long, default_value_t = 600, help = "Seconds to wait for the browser SSO to finish")]
         timeout: u64,
 
         #[arg(long, help = "Skip the browser and paste the cookie manually")]
@@ -320,5 +333,56 @@ pub(crate) enum Commands {
 
         #[arg(long, help = "Read the SSO cookie from this file instead of the browser")]
         token_file: Option<PathBuf>,
+    },
+
+    #[command(about = "Pause one proxy config (time-boxed by max_pause_duration_s; auto-expires so a forgotten pause cannot brick the host)")]
+    Pause {
+        /// Proxy config id (required when the policy has more than one)
+        #[arg(long)]
+        config: Option<String>,
+
+        /// Pause duration in seconds (default and cap come from the policy)
+        #[arg(long)]
+        duration: Option<u64>,
+
+        /// Reason surfaced in logs / status
+        #[arg(long)]
+        reason: Option<String>,
+
+        /// Who asked for the pause: user (default) | mdm | policy. A user pause
+        /// can never override a higher-priority one.
+        #[arg(long, default_value = "user")]
+        source: String,
+    },
+
+    #[command(about = "Resume a paused proxy config")]
+    Unpause {
+        /// Proxy config id (required when the policy has more than one)
+        #[arg(long)]
+        config: Option<String>,
+    },
+
+    #[command(about = "List paused proxy configs (read from pause_state.json)")]
+    PauseStatus,
+
+    #[command(about = "Re-enroll this device: clears local identity material, then runs the normal enrollment flow")]
+    Reenroll {
+        #[arg(long, help = "Pass the SSO JWT token directly (optional)")]
+        token: Option<String>,
+
+        #[arg(
+            long = "os-profile",
+            alias = "spoof-os",
+            value_enum,
+            default_value = "auto",
+            help = "OS profile / posture spoofing (auto, linux, windows)"
+        )]
+        os_profile: OsProfile,
+
+        #[arg(long, help = "Allow running enrollment with root/sudo privileges")]
+        allow_root: bool,
+
+        #[arg(long, help = "Show what would be removed without changing anything")]
+        dry_run: bool,
     },
 }

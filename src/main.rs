@@ -110,6 +110,8 @@ async fn main() -> Result<()> {
             upstream_dns,
             tun_name,
             tun_ip,
+            tun_ipv6,
+            no_ipv6,
             os_profile,
             force,
         } => {
@@ -121,6 +123,8 @@ async fn main() -> Result<()> {
                 upstream_dns,
                 tun_name,
                 tun_ip,
+                tun_ipv6,
+                no_ipv6,
                 os_profile,
                 force,
             )
@@ -153,6 +157,22 @@ async fn main() -> Result<()> {
             no_browser,
             token_file,
         } => commands::auth::cmd_reauth(&config_mgr, timeout, no_browser, token_file).await,
+        Commands::Pause {
+            config,
+            duration,
+            reason,
+            source,
+        } => commands::policy::cmd_pause(&config_mgr, config, duration, reason, source).await,
+        Commands::Unpause { config } => commands::policy::cmd_unpause(&config_mgr, config).await,
+        Commands::PauseStatus => commands::policy::cmd_pause_list(&config_mgr).await,
+        Commands::Reenroll {
+            token,
+            os_profile,
+            allow_root,
+            dry_run,
+        } => {
+            commands::policy::cmd_reenroll(&config_mgr, token, os_profile, allow_root, dry_run).await
+        }
     };
 
     // Allow a brief window (up to 400ms) for background update task to finish saving cache if pending

@@ -52,6 +52,8 @@ pub(crate) async fn cmd_run(
     upstream_dns: SocketAddr,
     tun_name: String,
     tun_ip: Ipv4Addr,
+    tun_ipv6: std::net::Ipv6Addr,
+    no_ipv6: bool,
     os_profile: Option<OsProfile>,
     force: bool,
 ) -> Result<()> {
@@ -103,6 +105,7 @@ pub(crate) async fn cmd_run(
 
     let router = Arc::new(RouteMatcher::from_resource_configs(&ztna_config.resource_configs));
     let fake_pool = FakeIpPool::new();
+
 
     if let Some(latest) = open_cisco_zta::control::get_cached_update(mgr.base_dir()) {
         tracing::warn!(
@@ -236,24 +239,45 @@ pub(crate) async fn cmd_run(
     let cert_path = Some(mgr.cert_path());
     let key_path = Some(mgr.key_path());
 
-    let mux = Arc::new(Http2MuxTransport::new(
+    // One mux (and therefore one mTLS connection pool + posture-cookie bucket)
+    // per headend. `proxy_configs`/`proxy_servers` from the policy decide which
+    // one a given resource uses; the config_sync_url host stays the fallback so
+    // single-headend tenants behave exactly as before.
+    let selector = open_cisco_zta::dataplane::steering::HeadendSelector::from_config(
+        &ztna_config,
         proxy_host,
         proxy_port,
-        cert_path,
-        key_path,
-        store_identity,
-        Some(Arc::new(open_cisco_zta::plugins::DefaultAcidexProvider::with_profile(profile))),
+    );
+    let pause_book = open_cisco_zta::dataplane::steering::PauseBook::load(mgr.base_dir());
+
+
+    let cert_path_for_mux = cert_path.clone();
+    let key_path_for_mux = key_path.clone();
+    let mux = Arc::new(open_cisco_zta::dataplane::steering::MuxSet::new(
+        selector,
+        pause_book,
+        mgr.base_dir().to_path_buf(),
+        move |endpoint| {
+            Http2MuxTransport::new(
+                endpoint.host.clone(),
+                endpoint.port,
+                cert_path_for_mux.clone(),
+                key_path_for_mux.clone(),
+                store_identity,
+                Some(Arc::new(open_cisco_zta::plugins::DefaultAcidexProvider::with_profile(profile))),
+            )
+        },
     ));
 
     // Periodic posture-cookie keepalive: refreshes the server-side device-online
     // session even when no user traffic flows (independent of the official agent).
     open_cisco_zta::dataplane::keepalive::spawn(Arc::clone(&mux), router.keepalive_authority());
-
     // Self-reported Duo SSE posture keepalive: re-posts the frozen, once-accepted
     // health payload with a fresh txid every ~5 min (replay window), signed by the
     // TPM device key via duosign.exe. Keeps device posture alive even when the
     // official Duo Desktop agent is stopped. See docs/posture-keepalive.md.
     open_cisco_zta::dataplane::posture_report::spawn(mgr.base_dir().to_path_buf(), &enrollment.org_id);
+
 
     // Start SOCKS5h server
     let socks_server = Socks5Server::new(socks_addr, Arc::clone(&router), Arc::clone(&mux));
@@ -345,7 +369,40 @@ pub(crate) async fn cmd_run(
     // Step 3: Apply system routing and Split-DNS in systemd-resolved
     let route_mgr = SystemRouteManager::new(&tun_name);
     let included_cidrs = router.effective_included_cidrs();
+
+    // IPv6 takeover. Without the synthetic AAAA range a resource with a real
+    // AAAA record is reached *directly*, bypassing ZTA entirely — a policy hole
+    // even when IPv4 steering looks healthy. Assigning the ULA plus the
+    // fd00:64::/96 route keeps those flows inside the tunnel.
+    let v6_enabled = !no_ipv6;
+    if v6_enabled {
+        if let Err(e) = route_mgr.configure_ipv6(&tun_ipv6.to_string()) {
+            tracing::warn!(
+                "IPv6 takeover disabled: could not assign {} to {}: {:#}",
+                tun_ipv6,
+                tun_name,
+                e
+            );
+        }
+    } else {
+        tracing::info!("IPv6 takeover disabled (--no-ipv6): AAAA for corporate names stays NODATA");
+    }
+
     let _ = route_mgr.apply_routes(&included_cidrs);
+    let v6_cidrs = included_cidrs.iter().filter(|c| matches!(c, ipnet::IpNet::V6(_))).count();
+    if v6_enabled {
+        tracing::info!(
+            "IPv6 takeover active: {}::/96 routes in bind, {} policy IPv6 prefix(es) applied",
+            open_cisco_zta::net::fakeip::FAKE_V6_NET.trim_end_matches("/96"),
+            v6_cidrs
+        );
+    } else if v6_cidrs > 0 {
+        tracing::warn!(
+            "Policy carries {} IPv6 CIDR(s) but --no-ipv6 is set; those prefixes are NOT routed. \
+             Corporate AAAA answers stay NODATA to avoid a silent bypass.",
+            v6_cidrs
+        );
+    }
 
     let search_domains = router.pruned_search_domains();
 
@@ -417,3 +474,4 @@ pub(crate) async fn cmd_run(
 
     Ok(())
 }
+

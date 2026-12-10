@@ -1,5 +1,5 @@
-use crate::dataplane::mux::Http2MuxTransport;
 use crate::dataplane::router::RouteMatcher;
+use crate::dataplane::steering::MuxSet;
 use anyhow::{bail, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -9,14 +9,14 @@ use tokio::net::{TcpListener, TcpStream};
 pub struct Socks5Server {
     listen_addr: SocketAddr,
     router: Arc<RouteMatcher>,
-    mux: Arc<Http2MuxTransport>,
+    mux: Arc<MuxSet>,
 }
 
 impl Socks5Server {
     pub fn new(
         listen_addr: SocketAddr,
         router: Arc<RouteMatcher>,
-        mux: Arc<Http2MuxTransport>,
+        mux: Arc<MuxSet>,
     ) -> Self {
         Self {
             listen_addr,
@@ -56,7 +56,7 @@ impl Socks5Server {
         mut stream: TcpStream,
         peer_addr: SocketAddr,
         router: Arc<RouteMatcher>,
-        mux: Arc<Http2MuxTransport>,
+        mux: Arc<MuxSet>,
     ) -> Result<()> {
         let _ = stream.set_nodelay(true);
 

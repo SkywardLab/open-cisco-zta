@@ -1,6 +1,6 @@
-use crate::dataplane::mux::Http2MuxTransport;
 use crate::dataplane::router::RouteMatcher;
-use crate::net::fakeip::{DnsServer, FakeIpPool};
+use crate::dataplane::steering::MuxSet;
+use crate::net::fakeip::{is_fake_ip6, DnsServer, FakeIpPool};
 use anyhow::{Context, Result};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use futures::{SinkExt, StreamExt};
@@ -390,6 +390,21 @@ async fn resolve_tun_authority(
                 None
             }
         }
+        IpAddr::V6(v6) if is_fake_ip6(v6) => {
+            match fake_pool.lookup_domain_any(dst_ip).await {
+                Some(domain) => Some(format!("{}:{}", domain, dst_port)),
+                None => {
+                    tracing::warn!(
+                        "TUN {} flow from {} to unallocated Fake-IPv6 {}:{}; dropping",
+                        proto_label,
+                        local_addr,
+                        v6,
+                        dst_port
+                    );
+                    None
+                }
+            }
+        }
         _ => {
             if !router.matches_ip(dst_ip) {
                 tracing::debug!(
@@ -412,7 +427,7 @@ pub struct TunDevice {
     mtu: i32,
     router: Arc<RouteMatcher>,
     fake_pool: FakeIpPool,
-    mux: Arc<Http2MuxTransport>,
+    mux: Arc<MuxSet>,
     upstream_dns: SocketAddr,
 }
 
@@ -425,7 +440,7 @@ impl TunDevice {
         mtu: i32,
         router: Arc<RouteMatcher>,
         fake_pool: FakeIpPool,
-        mux: Arc<Http2MuxTransport>,
+        mux: Arc<MuxSet>,
         upstream_dns: SocketAddr,
     ) -> Self {
         Self {

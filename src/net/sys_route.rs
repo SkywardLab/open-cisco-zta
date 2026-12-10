@@ -22,13 +22,33 @@ impl SystemRouteManager {
 
         tracing::info!("Adding Fake-IP route 198.18.0.0/15 via {}", self.tun_dev);
         self.run_cmd("ip", &["route", "replace", "198.18.0.0/15", "dev", &self.tun_dev])?;
+        tracing::info!("Adding Fake-IPv6 route {} via {}", crate::net::fakeip::FAKE_V6_NET, self.tun_dev);
+        self.run_cmd("ip", &["-6", "route", "replace", crate::net::fakeip::FAKE_V6_NET, "dev", &self.tun_dev])?;
 
         for cidr in cidrs {
             let cidr_str = cidr.to_string();
             tracing::debug!("Adding corporate CIDR route {} via {}", cidr_str, self.tun_dev);
-            let _ = self.run_cmd("ip", &["route", "replace", &cidr_str, "dev", &self.tun_dev]);
+            let _ = match cidr {
+                IpNet::V4(_) => self.run_cmd("ip", &["route", "replace", &cidr_str, "dev", &self.tun_dev]),
+                IpNet::V6(_) => self.run_cmd("ip", &["-6", "route", "replace", &cidr_str, "dev", &self.tun_dev]),
+            };
         }
 
+        Ok(())
+    }
+
+    /// Assigns the synthetic IPv6 ULA to the TUN interface. Kept outside
+    /// `TunDevice::new` because the `tun` crate only configures IPv4 addresses;
+    /// `ip -6 addr replace` / `netsh ... add address` are idempotent enough to
+    /// be re-run on every network-change recovery.
+    #[cfg(target_os = "linux")]
+    pub fn configure_ipv6(&self, v6_addr: &str) -> Result<()> {
+        let addr = format!("{}/64", v6_addr);
+        self.run_cmd("ip", &["-6", "addr", "replace", &addr, "dev", &self.tun_dev])
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn configure_ipv6(&self, _v6_addr: &str) -> Result<()> {
         Ok(())
     }
 
@@ -97,9 +117,11 @@ impl SystemRouteManager {
         // same prefix fails. Route re-application now happens on every network
         // change (see `netwatch`), so drop our prefixes first and re-add them.
         self.delete_route("198.18.0.0/15");
+        self.delete_route_v6(crate::net::fakeip::FAKE_V6_NET);
         for cidr in cidrs {
-            if let IpNet::V4(v4) = cidr {
-                self.delete_route(&v4.to_string());
+            match cidr {
+                IpNet::V4(v4) => self.delete_route(&v4.to_string()),
+                IpNet::V6(v6) => self.delete_route_v6(&v6.to_string()),
             }
         }
 
@@ -118,11 +140,30 @@ impl SystemRouteManager {
             ],
         )?;
 
+        tracing::info!(
+            "Adding Fake-IPv6 route {} via {}",
+            crate::net::fakeip::FAKE_V6_NET,
+            self.tun_dev
+        );
+        let _ = self.run_cmd(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "add",
+                "route",
+                &format!("prefix={}", crate::net::fakeip::FAKE_V6_NET),
+                &format!("interface={}", self.tun_dev),
+                "nexthop=::",
+                "store=active",
+            ],
+        );
+
         for cidr in cidrs {
-            if let IpNet::V4(v4) = cidr {
-                let cidr_str = v4.to_string();
-                tracing::debug!("Adding corporate CIDR route {} via {}", cidr_str, self.tun_dev);
-                let _ = self.run_cmd(
+            let cidr_str = cidr.to_string();
+            tracing::debug!("Adding corporate CIDR route {} via {}", cidr_str, self.tun_dev);
+            let _ = match cidr {
+                IpNet::V4(_) => self.run_cmd(
                     "netsh",
                     &[
                         "interface",
@@ -134,11 +175,55 @@ impl SystemRouteManager {
                         "nexthop=0.0.0.0",
                         "store=active",
                     ],
-                );
-            }
+                ),
+                IpNet::V6(_) => self.run_cmd(
+                    "netsh",
+                    &[
+                        "interface",
+                        "ipv6",
+                        "add",
+                        "route",
+                        &format!("prefix={}", cidr_str),
+                        &format!("interface={}", self.tun_dev),
+                        "nexthop=::",
+                        "store=active",
+                    ],
+                ),
+            };
         }
 
         Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn configure_ipv6(&self, v6_addr: &str) -> Result<()> {
+        // Drop a previous assignment first: netsh has no "replace" for
+        // addresses and would otherwise log an error on every recovery.
+        let addr = format!("{}/64", v6_addr);
+        let _ = self.run_cmd(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "delete",
+                "address",
+                &format!("interface={}", self.tun_dev),
+                &format!("address={}", addr),
+                "store=active",
+            ],
+        );
+        self.run_cmd(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "add",
+                "address",
+                &format!("interface={}", self.tun_dev),
+                &format!("address={}", addr),
+                "store=active",
+            ],
+        )
     }
 
     #[cfg(target_os = "windows")]
@@ -195,6 +280,30 @@ impl SystemRouteManager {
             ],
         );
         Ok(())
+    }
+
+    /// IPv6 twin of `delete_route`. Failure is expected on the first run.
+    #[cfg(target_os = "windows")]
+    fn delete_route_v6(&self, prefix: &str) {
+        let args = [
+            "interface",
+            "ipv6",
+            "delete",
+            "route",
+            &format!("prefix={}", prefix),
+            &format!("interface={}", self.tun_dev),
+        ];
+        match std::process::Command::new("netsh").args(args).output() {
+            Ok(out) if !out.status.success() => {
+                tracing::debug!(
+                    "netsh delete ipv6 route {} on {} was a no-op",
+                    prefix,
+                    self.tun_dev
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!("netsh delete ipv6 route {} failed: {}", prefix, e),
+        }
     }
 
     /// Removes a route we may or may not have installed. Failure is expected
