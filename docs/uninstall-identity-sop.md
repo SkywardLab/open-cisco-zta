@@ -188,19 +188,22 @@ r1 起有两层自动机制：
 
 技术边界（已实测，勿重复踩坑）：token 交换无 `refresh_token`（无法标准静默续期）；服务端锁定 `redirect_uri` 为 `login.ztna.sse.cisco.com/callback`（本地回调 400 拒绝）；Edge 158 cookie 库被进程独占锁死、无 CDP 端口（读不到浏览器 cookie）。因此"全自动无人值守"不可行，但写入 inbox 后无需再发 token 或敲命令。
 
-## 证书到期续期（2026-12-09 固化）
-
-证书 `2027-01-11` 到期。客户端新增到期监控（守护进程每 6 小时检查一次，启动即检；默认到期前 30 天开窗口）：
+## 证书到期续期（2026-12-10 更新为自动装回 store）
 
 ```powershell
 # 只读检查（dry-run）
 & 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' renewal-status
 # 手动生成候选证书（写入 client_cert_renewed.pem + client_key_renewed.pem）
 & 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' acme-renew
+# 把候选装回 LocalMachine\MY 并校验（--dry-run 只校验不动 store）
+& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' acme-install --dry-run
+& 'C:\Program Files\open-cisco-zta\open-cisco-zta.exe' -c 'C:\ProgramData\open-cisco-zta\config' acme-install
 ```
 
 **设计边界（勿越界）**：
 1. 续期由 Cisco CA 策略决定，全新设备 `rejectedIdentifier`，只有已有官方证书的 device 有机会。续期是 best-effort，验证前不要替换生产身份。
-2. `acme-renew` 产出的是软件 PEM key/cert，**不是** windows-store 的 CNG/TPM 身份。要让它成为新的 mTLS 身份，须人工把 cer 导入 `LocalMachine\My`、把 PCPKEY blob 放回 `C:\ProgramData\Microsoft\Crypto\PCPKSP\<guid>\`、`certutil -repairstore <指纹>` 看到"通过了签名测试"、再重启服务——即本 SOP「卸载后恢复身份」的逆过程。
-3. 守护进程默认只检测+告警；设 `ZTA_AUTO_RENEW=1` 才自动生成候选（每天最多一次），**永不静默替换在用身份**。`ZTA_RENEW_WINDOW_DAYS` 可调窗口（默认 30）。
-4. 新机器仍需官方登记一次拿证书——`tpm-create-key` 只解决 DHA 注册，不解决 ACME 签发（`docs/tpm-computer-key.md`）。此边界已固化，不再反复攻 ACME。
+2. `acme-renew` 产出的是软件 PEM key/cert，**不是** TPM 身份。`acme-install` 会把这一对以**不可导出**的 PFX 方式导入 `LocalMachine\MY`（`certutil -importpfx My ... NoExport`），私钥落在 Software KSP 里，因此新身份的私钥不再受 TPM 保护——这是拿"自动续期"换来的取舍，安全策略不接受时请设 `ZTA_AUTO_INSTALL_RENEWED=0` 只生成候选。
+3. 安装前会把 store 里所有 ZTNA 叶子证书导出到 `<config>\identity-backup\<unix-time>\`（只有公钥证书可导出）。安装后按数据面同一查找路径校验；新证书没胜出就自动 `certutil -delstore` 回滚，旧身份不受影响。
+4. 守护进程默认只检测+告警；设 `ZTA_AUTO_RENEW=1` 才在窗口内自动续期（退避 30min→12h，状态存 `renewal_state.json`）。`ZTA_AUTO_INSTALL_RENEWED` 默认跟随 `ZTA_AUTO_RENEW`，显式设 `0` 可只生成候选。`ZTA_RENEW_WINDOW_DAYS` 可调窗口（默认 30）。
+5. 新证书在**下一次重建隧道**时生效；守护进程安装成功后会主动丢弃缓存连接，因此不必重启服务。
+6. 新机器仍需官方登记一次拿证书——`tpm-create-key` 只解决 DHA 注册，不解决 ACME 签发（`docs/tpm-computer-key.md`）。此边界已固化，不再反复攻 ACME。

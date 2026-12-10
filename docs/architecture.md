@@ -353,7 +353,7 @@ open-cisco-zta/
 │   ├── main.rs               # Binary entry point: parse args, init shared state, dispatch
 │   ├── cli.rs                # clap definition of the command surface (`--help` lives here)
 │   ├── commands/             # One module per workflow; every dispatch target lives here
-│   │   ├── acme.rs           # acme / acme-renew / acme-create-key
+│   │   ├── acme.rs           # acme / acme-renew / acme-install / acme-create-key
 │   │   ├── auth.rs           # auth / reauth + the background SSO token watcher
 │   │   ├── diag.rs           # status / renewal-status / sync / posture-post / import-official
 │   │   ├── enrollment.rs     # enroll / dev-reg / dha-init / dha-register / dha-done
@@ -366,6 +366,8 @@ open-cisco-zta/
 │   ├── control/              # Control plane operations
 │   │   ├── browser.rs        # Automated DevTools SSO token capture
 │   │   ├── enroll.rs         # Bootstrap, device registration, and DHA posture
+│   │   ├── cert_install.rs   # Backup + import a renewed pair into LocalMachine\MY
+│   │   ├── renewal.rs        # Expiry watch, ACME renewal, install, backoff state
 │   │   ├── sync.rs           # ConfigSync client with ETag validation
 │   │   ├── system_check.rs   # Pre-flight privilege and daemon conflict checks
 │   │   └── update_check.rs   # Background release check & caching
@@ -382,6 +384,7 @@ open-cisco-zta/
 │   │   └── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
 │   ├── net/                  # Network stack and routing
 │   │   ├── fakeip.rs         # Fake-IP pool (198.18.0.0/15) & micro-DNS server
+│   │   ├── netwatch.rs       # Interface-change, suspend/resume and clock-jump notifications
 │   │   ├── sys_route.rs      # System route & Split-DNS manager (Linux systemd-resolved/ip, Windows NRPT/netsh)
 │   │   └── tun_device.rs     # Virtual TUN interface (Linux TUN / Windows Wintun) & netstack-smoltcp bridge
 │   └── plugins/              # Posture and metadata plugins

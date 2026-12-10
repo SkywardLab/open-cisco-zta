@@ -72,6 +72,19 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Commands::AcmeInstall {
+            cert,
+            key,
+            dry_run,
+        } => {
+            commands::acme::cmd_acme_install(
+                &config_mgr,
+                cert.as_deref(),
+                key.as_deref(),
+                dry_run,
+            )
+            .await
+        }
         Commands::PosturePost { device_id } => {
             commands::diag::cmd_posture_post(&config_mgr, device_id.as_deref()).await
         }

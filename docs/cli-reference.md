@@ -177,9 +177,60 @@ open-cisco-zta renewal-status [OPTIONS]
 | Variable | Meaning | Default |
 | :--- | :--- | :--- |
 | `ZTA_RENEW_WINDOW_DAYS` | Days before expiry the window opens | `30` |
-| `ZTA_AUTO_RENEW` | `1` = daemon auto-generates a renewal candidate (never replaces the live identity) | off |
+| `ZTA_AUTO_RENEW` | `1` = daemon renews automatically inside the window | off |
+| `ZTA_AUTO_INSTALL_RENEWED` | `1`/`0` = install the renewed pair into `LocalMachine\MY` | follows `ZTA_AUTO_RENEW` |
 
-The daemon checks expiry every 6 hours (and once at startup). Inside the window it logs a warning; with `ZTA_AUTO_RENEW=1` it spawns `acme-renew` to write `client_cert_renewed.pem` + `client_key_renewed.pem` — installing those back into the store is a manual step (see `docs/uninstall-identity-sop.md`).
+The daemon checks expiry every hour (and once at startup). Inside the window, with `ZTA_AUTO_RENEW=1`, it:
+
+1. spawns `acme-renew` to write `client_cert_renewed.pem` + `client_key_renewed.pem`;
+2. backs up every ZTNA leaf in `LocalMachine\MY` to `<config>/identity-backup/<unix-time>/`;
+3. imports the pair with `certutil -importpfx My ... NoExport`;
+4. re-resolves the store through the data plane's own lookup and deletes the new certificate again if it does not win.
+
+Failures back off exponentially (30 min → 12 h) and are recorded in `<config>/renewal_state.json`, so a restart does not immediately retry a failing renewal. The previous identity stays active throughout: the import is additive, and the newest certificate wins the lookup by `notBefore`.
+
+Installing is the step that makes renewal useful — an uninstalled pair is invisible to the data plane — but it does change which key signs mTLS. Set `ZTA_AUTO_INSTALL_RENEWED=0` to keep generating candidates only, then install one deliberately with `acme-install`.
+
+---
+
+### 3c. `acme-install`
+
+Install a renewed pair into `LocalMachine\MY` and verify it wins the identity lookup. This is the manual/semi-automatic counterpart of the supervisor above.
+
+```bash
+open-cisco-zta acme-install [OPTIONS]
+```
+
+#### Options & Flags
+
+| Flag / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom configuration directory path. |
+| `--cert <PATH>` | Path | `<config>/client_cert_renewed.pem` | Renewed leaf certificate. |
+| `--key <PATH>` | Path | `<config>/client_key_renewed.pem` | Renewed private key. |
+| `--dry-run` | Flag | off | Validate the pair (ZTNA CN, expiry, key match) and stop. |
+
+#### Behaviour
+
+1. Validates the pair without touching the store: the subject CN must carry `urn:cisco:sse:ztna:deviceid:`, the certificate must not be expired, and the private key must match the certificate.
+2. Backs up every ZTNA leaf in `LocalMachine\MY` (public certificates only — TPM keys are not exportable).
+3. Imports the pair as a non-exportable PKCS#12 into `LocalMachine\MY`.
+4. Re-resolves the store the way the data plane does; if the new certificate does not come out on top, it is removed again and the command fails.
+
+The printed rollback command is `certutil -delstore My <thumbprint>`. A running daemon picks the new identity up when the mux connection is re-established: a successful install signals the data plane to drop the cached connection.
+
+#### Example
+
+```text
+  certificate : C:\ProgramData\open-cisco-zta\config\client_cert_renewed.pem
+  private key : C:\ProgramData\open-cisco-zta\config\client_key_renewed.pem
+  device id   : 1000000028d817dd
+  thumbprint  : 3F9A...C41D
+  valid for   : 365 day(s)
+  backup      : C:\ProgramData\open-cisco-zta\config\identity-backup\1765000000
+
+[+] Installed 3F9A...C41D into LocalMachine\MY
+```
 
 ---
 

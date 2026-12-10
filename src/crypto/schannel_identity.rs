@@ -28,16 +28,22 @@ pub fn find_ztna_cert(device_id: Option<&str>) -> Result<CertContext> {
     let store = CertStore::open_local_machine("MY")
         .context("Failed to open LocalMachine\\MY certificate store")?;
 
-    let mut best: Option<(CertContext, bool)> = None; // (cert, time_valid)
+    // (cert, time_valid, parsed X509) — the X509 keeps `notBefore` around so
+    // that renewals can compare issuance times.
+    let mut best: Option<(CertContext, bool, openssl::x509::X509)> = None;
 
     for cert in store.certs() {
-        // schannel has no subject-name accessor; parse the CN from DER via OpenSSL.
-        let cn = match openssl::x509::X509::from_der(cert.to_der()).ok().and_then(|x| {
-            x.subject_name()
-                .entries()
-                .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
-                .and_then(|e| e.data().to_string().ok())
-        }) {
+        // schannel has no subject-name accessor; parse the DER via OpenSSL.
+        let parsed = match openssl::x509::X509::from_der(&cert.to_der()) {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        let cn = match parsed
+            .subject_name()
+            .entries()
+            .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
+            .and_then(|e| e.data().to_string().ok())
+        {
             Some(cn) => cn,
             None => continue,
         };
@@ -49,20 +55,33 @@ pub fn find_ztna_cert(device_id: Option<&str>) -> Result<CertContext> {
                 continue;
             }
         }
+
         let valid = cert.is_time_valid().unwrap_or(false);
-        match &best {
-            None => best = Some((cert, valid)),
-            Some((_, best_valid)) => {
-                if valid && !*best_valid {
-                    best = Some((cert, valid));
+
+        // Prefer a time-valid certificate; among certificates of equal validity
+        // prefer the most recently issued one. Renewal installs a new
+        // certificate next to the old one and the store enumeration order is
+        // not defined, so "first match" would keep serving the expiring
+        // identity after a successful renewal.
+        let prefer = match &best {
+            None => true,
+            Some((_, best_valid, best_x509)) => {
+                if valid != *best_valid {
+                    valid
+                } else {
+                    parsed.not_before().partial_cmp(best_x509.not_before())
+                        == Some(std::cmp::Ordering::Greater)
                 }
             }
+        };
+        if prefer {
+            best = Some((cert, valid, parsed));
         }
     }
 
     match best {
-        Some((cert, true)) => Ok(cert),
-        Some((_, false)) => bail!("Found a Cisco ZTNA certificate but it is not time-valid"),
+        Some((cert, true, _)) => Ok(cert),
+        Some((_, false, _)) => bail!("Found a Cisco ZTNA certificate but it is not time-valid"),
         None => match device_id {
             Some(id) => bail!(
                 "No Cisco ZTNA certificate for device id {} found in LocalMachine\\MY",

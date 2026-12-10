@@ -301,6 +301,7 @@ open-cisco-zta sync
 | `run` | Run the ZTNA client daemon (TUN interface and/or local SOCKS5h proxy). | `sudo` / Administrator (TUN) or Regular user (`--proxy-only`) |
 | `status` | Display current enrollment, active routing rules, and certificate expiration. | Any user |
 | `renewal-status` | Dry-run check of certificate days-to-expiry and renewal window. | Any user |
+| `acme-install` | (Windows) Install a renewed pair into `LocalMachine\MY` with backup, store verification and automatic rollback. | Administrator |
 | `sync` | Fetch updated routing rules and policies from Cisco ZTNA cloud proxy. | Any user |
 | `import-official` | Import enrollment/config from an installed official Cisco Secure Client, reusing its TPM mTLS identity. | Administrator |
 | `reauth` | (Windows) Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange. | Regular user (desktop session) |
@@ -311,6 +312,15 @@ Additional low-level **protocol-analysis / debug subcommands** (`dev-reg`, `dha-
 > 📖 **Full CLI Reference:** For comprehensive option tables, default parameters, environment variables, and usage examples for every command, see the [CLI Reference](docs/cli-reference.md).
 
 > 📁 **Configuration & Architecture:** For details on configuration file formats, state schemas, and system internals, refer to [Configuration & State Persistence](docs/configuration.md) and [System Architecture](docs/architecture.md).
+
+---
+
+## 🔁 Resilience: Network Changes, Sleep, and Certificate Renewal
+
+Two failure modes account for most "it stopped working" reports, and each now has a dedicated recovery loop:
+
+- **Network changes and resume from sleep.** The daemon subscribes to interface-change notifications (`NotifyIpInterfaceChange` on Windows, `ip monitor link` on Linux), to Windows suspend/resume notifications, and to a wall-clock jump watchdog that covers hypervisors which never deliver a power event. After a three-second debounce it rebuilds the TUN routes and Split-DNS rules, drops the cached HTTP/2 mux connection bound to the dead address, and re-runs the keepalive and posture report so the new connection carries a fresh `posture-cookie`.
+- **Certificate expiry.** `renewal-status` stays a dry run. With `ZTA_AUTO_RENEW=1` the daemon renews inside the window, backs up every ZTNA leaf in `LocalMachine\MY`, imports the renewed pair as a non-exportable PKCS#12, verifies that the store now resolves to it through the same lookup the data plane uses, and deletes it again if it does not. Failures back off from 30 minutes to 12 hours and are persisted across restarts. `ZTA_AUTO_INSTALL_RENEWED=0` keeps generating candidates without touching the live identity.
 
 ---
 

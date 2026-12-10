@@ -320,6 +320,52 @@ pub(crate) async fn cmd_acme_renew(
     Ok(())
 }
 
+/// Install `client_cert_renewed.pem` + `client_key_renewed.pem` into
+/// `LocalMachine\MY` so the running data plane picks the renewed identity up.
+pub(crate) async fn cmd_acme_install(
+    mgr: &ConfigManager,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    dry_run: bool,
+) -> Result<()> {
+    let dir = mgr.base_dir();
+    let cert_path = cert
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dir.join("client_cert_renewed.pem"));
+    let key_path = key
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dir.join("client_key_renewed.pem"));
+
+    let info = open_cisco_zta::control::cert_install::inspect_renewed_pair(&cert_path, &key_path)
+        .context("renewed pair failed validation")?;
+
+    println!("  certificate : {}", cert_path.display());
+    println!("  private key : {}", key_path.display());
+    println!("  device id   : {}", info.device_id);
+    println!("  thumbprint  : {}", info.thumbprint);
+    println!("  valid for   : {} day(s)", info.days_remaining);
+
+    if dry_run {
+        println!("\n[=] Dry run: the pair is valid and would be installed into LocalMachine\\MY.");
+        return Ok(());
+    }
+
+    let backup = open_cisco_zta::control::cert_install::backup_store_identities(dir)
+        .context("failed to back up the current certificate-store identities")?;
+    println!("  backup      : {}", backup.display());
+
+    let thumbprint = open_cisco_zta::control::cert_install::install_renewed_pair(
+        &cert_path, &key_path, dir,
+    )
+    .context("failed to install the renewed identity")?;
+
+    println!("\n[+] Installed {} into LocalMachine\\MY", thumbprint);
+    println!("    Roll back with: certutil -delstore My {}", thumbprint);
+    println!("    The new identity is used the next time the tunnel is re-established");
+    println!("    (a running `run` picks it up automatically; otherwise restart it).");
+    Ok(())
+}
+
 /// Cisco's ACME server binds orders to the `module_device_key` GUID from the
 /// DR JWT (`x-zta-enrollment-id`), while the certificate CN/SANs use the
 /// numeric ztna device id. Passing the numeric id yields rejectedIdentifier.

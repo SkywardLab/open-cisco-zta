@@ -138,6 +138,21 @@ pub(crate) enum Commands {
         output_dir: Option<PathBuf>,
     },
 
+    #[command(about = "Install a renewed certificate pair into LocalMachine\\MY (backs up the current ZTNA leaves first; rolls back if the store does not resolve to the new certificate)")]
+    AcmeInstall {
+        /// Renewed leaf certificate PEM (default: <config>/client_cert_renewed.pem)
+        #[arg(long, default_value = None)]
+        cert: Option<PathBuf>,
+
+        /// Renewed private key PEM (default: <config>/client_key_renewed.pem)
+        #[arg(long, default_value = None)]
+        key: Option<PathBuf>,
+
+        /// Validate the pair and show what would be installed, without touching the store
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     #[command(about = "Send a single DHA posture attestation POST directly (replaces the DHA.SSE.Trigger pipe round-trip; no Duo Desktop needed at runtime)")]
     PosturePost {
         /// ztnaDeviceId whose Duo computer key signs the payload (default: auto-discover)
