@@ -58,8 +58,7 @@ WARN posture_report: posture: report failed: HTTP 400 Bad Request:
 2. `done_jwt` 只有 1 小时有效期，过期后 `posture_report` 是否会用
    `enrollment.identity` 重建 `reporting_identifiers`（代码看是），但**校验器
    那一侧用什么判定设备身份尚未确认**，这是下一步唯一要查的点。
-3. 本文不修改任何代码。姿态签名三条路径（software / tpm / subprocess）的一致性
-   已有测试钉住，问题不在那里。
+3. 本文不修改任何代码。签名三条路径的一致性已有测试钉住，问题不在那里。
 
 ## 5. 复现命令
 
